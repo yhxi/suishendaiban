@@ -96,6 +96,8 @@ function Open-TaskProfile([string]$path) {
         }
     }
     $tasks = if ($state) { $state.tasks } else { Read-Tasks $path }
+    $script:syncGeneration = 1 + [int]$script:syncGeneration
+    $script:afterSyncMode = $null
     $script:dataFile = $path
     $script:syncPath = $syncPath
     $script:syncState = $state
@@ -121,92 +123,163 @@ function New-SyncOperation([string]$method, [string]$path, [hashtable]$body) {
     [pscustomobject]@{ method = $method; path = $path; body = $body }
 }
 
-function Adopt-LegacyCloud($session) {
-    if ($script:attemptedLegacy -eq $session.accountId) { return }
-    $legacyPath = Join-Path $dataDirectory 'sync-key.dpapi'
-    try {
-        $proof = Read-ProtectedCloudValue $legacyPath
-        if ($proof) {
-            [void](Invoke-CloudTasks $session.token 'POST' '/v1/auth/adopt-legacy' @{ proof = $proof })
-            [IO.File]::Delete($legacyPath)
-        }
-    } catch {
-        if ($_.Exception.Data['httpStatus'] -notin @(403, 409)) { return }
-    }
-    $script:attemptedLegacy = $session.accountId
-}
-
 function Request-MainSync([string]$mode = 'Auto') {
     if (-not $script:quickSyncTimer) { return }
     if (-not $script:quickSyncTimer.IsEnabled -or $mode -ne 'Auto') { $script:quickSyncMode = $mode }
     $script:quickSyncTimer.Start()
 }
 
-function Sync-MainTasks([ValidateSet('Auto', 'Upload', 'Download')] [string]$mode = 'Auto') {
-    if (-not $script:syncState -or $script:syncBusy) { return }
-    $script:syncBusy = $true
-    $received = $false
-    $sent = 0
+# Only this function runs on the worker. It never reads UI or writes a profile.
+function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$legacyProof, $appliedRevision) {
+    $result = [pscustomobject]@{ sent=0; snapshot=$null; seen=$null; errorStatus=$null; legacyHandled=$false; legacyAdopted=$false }
     try {
-        if (-not $script:syncSession) { $script:syncSession = Get-CloudSession }
-        if (-not $script:syncSession -or $script:syncState.owner -ne $script:syncSession.accountId) {
-            Set-MainSyncStatus '登录账号后自动同步'
-            return
-        }
-        $token = $script:syncSession.token
-        for ($batch = 0; $batch -lt 4 -and $script:syncState.pending.Count; $batch++) {
-            $op = $script:syncState.pending[0]
+        foreach ($op in $batch) {
             $body = @{}
-            if ($op.body -is [Collections.IDictionary]) { $body = $op.body }
-            else { foreach ($property in $op.body.PSObject.Properties) { $body[$property.Name] = $property.Value } }
-            [void](Invoke-CloudTasks $token $op.method $op.path $body)
-            $remaining = @($script:syncState.pending | Select-Object -Skip 1)
-            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $script:tasks; lists = $script:lists; supportsLists = $script:supportsLists; pending = $remaining; revision = $null }
-            $sent++
+            if ($op.body -is [Collections.IDictionary]) { $body=$op.body }
+            elseif ($op.body) { foreach ($field in $op.body.PSObject.Properties) { $body[$field.Name]=$field.Value } }
+            [void](Invoke-CloudTasks $session.token $op.method $op.path $body)
+            $result.sent++
         }
-        if ($script:syncState.pending.Count) {
-            Set-MainSyncStatus "正在上传 · 剩余 $($script:syncState.pending.Count) 项"
-            Request-MainSync $mode
-            return
-        }
-        Adopt-LegacyCloud $script:syncSession
-        if ($mode -eq 'Upload') {
-            Set-MainSyncStatus $(if ($sent) { '待办已上传到云端' } else { '当前没有待上传的修改' })
-            return
-        }
-        $snapshot = Invoke-CloudTasks $token 'GET' '/v1/tasks'
-        if ($null -eq $snapshot.tasks -or $null -eq $snapshot.revision) { throw '服务器没有返回待办数据。' }
-        if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snapshot.revision -or ($null -ne $snapshot.PSObject.Properties['lists'] -and -not $script:supportsLists)) {
-            $tasks = @($snapshot.tasks)
-            if ($null -ne $snapshot.PSObject.Properties['lists']) {
-                $script:supportsLists = $true
-                $script:lists = @($snapshot.lists | Where-Object { $_ })
+        if ($legacyProof) {
+            try {
+                [void](Invoke-CloudTasks $session.token 'POST' '/v1/auth/adopt-legacy' @{ proof=$legacyProof })
+                $result.legacyHandled=$true
+                $result.legacyAdopted=$true
+            } catch {
+                $result.legacyHandled=($_.Exception.Data['httpStatus'] -in @(403,409))
             }
-            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $tasks; lists = $script:lists; supportsLists = $script:supportsLists; pending = @(); revision = $snapshot.revision }
-            $script:tasks = $tasks
-            $script:syncNeedsRefresh = $false
-            Refresh-Views
         }
-        $received = $true
-        $seen = Invoke-CloudTasks $token 'POST' '/v1/sync/ack' @{ revision = $snapshot.revision }
-        if ($seen.revision -ne $snapshot.revision) {
-            Set-MainSyncStatus '云端有新变化 · 即将拉取'
-            Request-MainSync
+        if ($mode -ne 'Upload') {
+            # An acknowledgement refers only to a snapshot already persisted by this profile.
+            if ($null -ne $appliedRevision) {
+                $result.seen=Invoke-CloudTasks $session.token 'POST' '/v1/sync/ack' @{ revision=$appliedRevision }
+            }
+            $snap = Invoke-CloudTasks $session.token 'GET' '/v1/tasks'
+            if ($null -eq $snap.tasks -or $null -eq $snap.revision) { throw '无效待办快照。' }
+            $result.snapshot=$snap
+
         }
-        elseif ($mode -eq 'Download') { Set-MainSyncStatus '已从云端拉取最新待办' }
-        elseif ($seen.windows -and $seen.harmony -and $seen.windows.revision -eq $seen.revision -and $seen.harmony.revision -eq $seen.revision) {
-            Set-MainSyncStatus '两端数据已同步'
-        } else { Set-MainSyncStatus '已保存到云端，等待鸿蒙' }
     } catch {
-        $count = $script:syncState.pending.Count
-        if ($_.Exception.Data['httpStatus'] -eq 401) { Set-MainSyncStatus '登录已过期，请重新登录' }
-        elseif ($count) { Set-MainSyncStatus "$count 项待上传 · 已保存在本机" }
-        elseif ($received) { Set-MainSyncStatus '已收到云端待办 · 双端确认待更新' }
-        elseif ($sent) { Set-MainSyncStatus '已上传 · 暂时无法拉取云端待办' }
-        else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' }
-    } finally { $script:syncBusy = $false }
+        $result.errorStatus=[int]$_.Exception.Data['httpStatus']
+    }
+    return $result
 }
 
+function New-SyncWorker([string]$source, $session, [object[]]$batch, [string]$mode, [string]$proof,
+        [string]$profile, [int]$generation, $appliedRevision) {
+    $engine = [PowerShell]::Create()
+    try {
+        [void]$engine.AddScript({
+            param($source,$session,$batch,$mode,$proof,$appliedRevision)
+            $ErrorActionPreference='Stop'
+            . ([scriptblock]::Create($source))
+            Invoke-SyncBatch $session $batch $mode $proof $appliedRevision
+        }.ToString()).AddArgument($source).AddArgument($session).AddArgument($batch).AddArgument($mode).AddArgument($proof).AddArgument($appliedRevision)
+        [pscustomobject]@{ engine=$engine; call=$engine.BeginInvoke(); profile=$profile; generation=$generation; session=$session; batch=$batch; mode=$mode }
+    } catch { $engine.Dispose(); throw }
+}
+
+function Sync-MainTasks([ValidateSet('Auto','Upload','Download')][string]$mode='Auto') {
+    if (-not $script:syncState) { return }
+    if ($script:syncWorker) {
+        if ($mode -ne 'Auto') { $script:afterSyncMode=$mode }
+        return
+    }
+    if (-not $script:syncSession) { $script:syncSession=Get-CloudSession }
+    if (-not $script:syncSession -or $script:syncState.owner -ne $script:syncSession.accountId) {
+        Set-MainSyncStatus '登录账号后自动同步'
+        return
+    }
+    $batch=@($script:syncState.pending | Select-Object -First 4)
+    $proof=$null
+    if ($script:attemptedLegacy -ne $script:syncSession.accountId) {
+        try { $proof=Read-ProtectedCloudValue (Join-Path $dataDirectory 'sync-key.dpapi') } catch {}
+    }
+    $workerMode=if ($script:syncState.pending.Count -gt $batch.Count) { 'Upload' } else { $mode }
+    try {
+        if (-not $script:cloudWorkerSource) { $script:cloudWorkerSource=Read-AppResource 'CloudTasks.ps1' }
+        $script:syncWorker=New-SyncWorker $script:cloudWorkerSource $script:syncSession $batch $workerMode $proof $script:syncPath $script:syncGeneration $(if (-not $batch.Count) { $script:syncState.revision })
+        $script:syncWorker.mode=$mode
+        $script:syncResultTimer.Start()
+        if ($mode -ne 'Auto' -or $batch.Count) { Set-MainSyncStatus '正在后台同步…' }
+        # The packaged smoke harness expects completed assertions immediately; never wait in the live UI.
+        if ($SmokeDirectory) {
+            [void]$script:syncWorker.call.AsyncWaitHandle.WaitOne(12000)
+            Complete-MainSync
+        }
+    } catch { Set-MainSyncStatus '暂时无法启动同步，本机内容仍已保存' }
+}
+
+function Complete-MainSync {
+    $worker=$script:syncWorker
+    if (-not $worker -or -not $worker.call.IsCompleted) { return }
+    $script:syncResultTimer.Stop()
+    $script:syncWorker=$null
+    $requested=$script:afterSyncMode
+    $script:afterSyncMode=$null
+    $result=$null
+    try {
+        $out=$worker.engine.EndInvoke($worker.call)
+        if ($out.Count -eq 1 -and -not $worker.engine.HadErrors) { $result=$out[0] }
+    } catch {} finally { $worker.engine.Dispose() }
+    if (-not $script:syncState -or $worker.generation -ne $script:syncGeneration -or
+        $worker.profile -ne $script:syncPath -or $worker.session.token -cne $script:syncSession.token) {
+        if ($script:syncState) { Request-MainSync }
+        return
+    }
+    if (-not $result) { Set-MainSyncStatus '暂时无法连接 · 显示本机缓存'; return }
+    try {
+        # Only remove the exact FIFO prefix the worker sent. New local edits are appended and win over its snapshot.
+        $pending=@($script:syncState.pending)
+        $sent=[int]$result.sent
+        if ($sent -gt $pending.Count -or $sent -gt $worker.batch.Count) { return }
+        for ($i=0; $i -lt $sent; $i++) {
+            if (-not [object]::ReferenceEquals($pending[$i],$worker.batch[$i])) { return }
+        }
+        $remaining=@($pending | Select-Object -Skip $sent)
+        if ($sent) {
+            Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$script:tasks; lists=$script:lists; supportsLists=$script:supportsLists; pending=$remaining; revision=$null }
+        }
+        if ($result.legacyHandled) {
+            $script:attemptedLegacy=$worker.session.accountId
+            if ($result.legacyAdopted) { [IO.File]::Delete((Join-Path $dataDirectory 'sync-key.dpapi')) }
+        }
+        if (-not $remaining.Count -and $result.snapshot) {
+            $snap=$result.snapshot
+            if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snap.revision -or
+                ($null -ne $snap.PSObject.Properties['lists'] -and -not $script:supportsLists)) {
+                $tasks=@($snap.tasks)
+                $supports=$null -ne $snap.PSObject.Properties['lists']
+                $lists=if ($supports) { @($snap.lists | Where-Object { $_ }) } else { @($script:lists) }
+                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$tasks; lists=@($lists); supportsLists=$supports; pending=@(); revision=$snap.revision }
+                $script:tasks=$tasks
+                $script:lists=@($lists)
+                $script:supportsLists=$supports
+                $script:syncNeedsRefresh=$false
+                Refresh-Views
+            }
+        }
+        if ($null -ne $result.errorStatus) {
+            if ($result.errorStatus -eq 401) { Set-MainSyncStatus '登录已过期，请重新登录' }
+            elseif ($remaining.Count) { Set-MainSyncStatus "$($remaining.Count) 项待上传 · 已保存在本机" }
+            elseif ($result.snapshot) { Set-MainSyncStatus '已收到云端待办 · 双端确认待更新' }
+            else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' }
+            return
+        }
+        if ($remaining.Count) { Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项等待同步"; Request-MainSync $(if($requested){$requested}else{$worker.mode}); return }
+        if ($requested) { Request-MainSync $requested }
+        if ($worker.mode -eq 'Upload') { Set-MainSyncStatus $(if ($sent) { '待办已上传到云端' } else { '当前没有待上传的修改' }); return }
+        $seen=$result.seen
+        if (-not $seen -or $seen.revision -ne $result.snapshot.revision -or $seen.windows.revision -ne $result.snapshot.revision) {
+            Set-MainSyncStatus $(if ($worker.mode -eq 'Download') { '已从云端拉取最新待办' } else { '已保存到云端，等待鸿蒙' })
+            if (-not $SmokeDirectory) { Request-MainSync }
+            return
+        }
+        if ($worker.mode -eq 'Download') { Set-MainSyncStatus '已从云端拉取最新待办' }
+        elseif ($seen.windows -and $seen.harmony -and $seen.windows.revision -eq $seen.revision -and $seen.harmony.revision -eq $seen.revision) { Set-MainSyncStatus '两端数据已同步' }
+        else { Set-MainSyncStatus '已保存到云端，等待鸿蒙' }
+    } catch { Set-MainSyncStatus '待办已保留，暂时无法更新同步状态' }
+}
 function Start-MainSync($session) {
     if ($script:syncState.owner -and $script:syncState.owner -ne $session.accountId) {
         throw '这份本机清单已经连接其他云端账号。'
@@ -214,9 +287,6 @@ function Start-MainSync($session) {
     if (-not $script:syncState.owner) {
         $pending = @()
         if ($script:lists.Count -or @($script:tasks | Where-Object { $_.listId -or $_.repeat -in @('daily','weekly','monthly') }).Count) {
-            $probe = Invoke-CloudTasks $session.token 'GET' '/v1/tasks'
-            if ($null -eq $probe.PSObject.Properties['lists']) { throw '云端尚不支持同步自定义清单或重复待办，本机数据仍保留。' }
-            $script:supportsLists = $true
             foreach ($list in $script:lists) { $pending += New-SyncOperation 'POST' '/v1/lists' @{ id = $list.id; name = $list.name } }
         }
         for ($start = 0; $start -lt $script:tasks.Count; $start += 40) {
@@ -244,8 +314,7 @@ function Start-MainSync($session) {
 function Invoke-ManualSync([ValidateSet('Upload', 'Download')] [string]$mode) {
     if (-not $script:account) { Open-Account; return }
     if ($script:syncState -and (Get-CloudSession)) {
-        Sync-MainTasks $mode
-        if ($main.FindName('MainSyncStatus').Text -notmatch '过期|登录账号') { return }
+        if ($main.FindName('MainSyncStatus').Text -notmatch '过期') { Sync-MainTasks $mode; return }
     }
     Open-Account -Reauthenticate
 }

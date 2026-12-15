@@ -11,8 +11,8 @@ import { TodoDrawer } from './TodoDrawer';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
-  isOverdue, matchingTasks, monthTitle, moveMonth, TaskDay, taskDays, taskDayTitle,
-  pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate } from './TaskViews';
+  isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
+  pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates
@@ -31,6 +31,15 @@ struct Index {
   @State private drawerOpen: boolean = false;
   @State private filter: string = '全部';
   @State private query: string = '';
+  @State private browseQuery: string = '';
+  private viewCache: TaskViewCache = new TaskViewCache();
+  private listScroller: Scroller = new Scroller();
+  private calendarScroller: Scroller = new Scroller();
+  private timelineScroller: Scroller = new Scroller();
+  private listOffset: number = 0;
+  private calendarOffset: number = 0;
+  private timelineOffset: number = 0;
+  private cardOffsets: Map<string, number> = new Map<string, number>();
   @State private today: string = dateKey(new Date());
   @State private selectedDay: string = dateKey(new Date());
   @State private browseCards: boolean = true;
@@ -117,7 +126,8 @@ struct Index {
     this.today = dateKey(new Date());
     if (this.clock < 0) {
       this.clock = setInterval(() => {
-        this.today = dateKey(new Date());
+        const today = dateKey(new Date());
+        if (today !== this.today) { this.today = today; this.updateWidget(); }
         this.refresh();
       }, 15000);
     }
@@ -147,8 +157,14 @@ struct Index {
   }
 
   private display(store: TaskStore): void {
-    this.tasks = store.visible();
-    this.lists = store.lists;
+    const nextTasks = store.visible();
+    const changed = !sameVisibleTasks(this.tasks, nextTasks);
+    if (changed) { this.tasks = nextTasks; }
+    const nextLists = store.lists;
+    if (this.lists.length !== nextLists.length ||
+      !this.lists.every((list: TodoList, index: number) => list.id === nextLists[index].id && list.name === nextLists[index].name)) {
+      this.lists = nextLists;
+    }
     this.listSupport = store.listSupport;
     if (this.selectedList && !this.lists.some((list: TodoList) => list.id === this.selectedList)) {
       this.selectedList = '';
@@ -156,8 +172,9 @@ struct Index {
     this.pending = store.pendingCount;
     this.failed = store.failedCount;
     this.lastSyncAt = store.lastSyncAt;
+    const wasReady = this.ready;
     this.ready = true;
-    this.updateWidget();
+    if (changed || !wasReady) { this.updateWidget(); }
     this.reconcileReminders();
   }
 
@@ -268,6 +285,14 @@ struct Index {
     this.quickError = '';
     this.editorOpen = false;
     this.query = '';
+    this.browseQuery = '';
+    this.listOffset = 0;
+    this.calendarOffset = 0;
+    this.timelineOffset = 0;
+    this.cardOffsets.clear();
+    this.browseKey = this.today;
+    this.selectedDay = this.today;
+    this.viewCache = new TaskViewCache();
     this.filter = '全部';
     this.page = '清单';
     this.pending = 0;
@@ -334,9 +359,6 @@ struct Index {
   private addLocal(store: TaskStore, fields: TaskFields): string {
     const id = util.generateRandomUUID();
     store.enqueue({ kind: 'add', taskId: id, time: new Date().toISOString(), fields: fields });
-    if (this.page === '清单') {
-      this.query = '';
-    }
     return id;
   }
 
@@ -595,7 +617,7 @@ struct Index {
   }
 
   private countsFor(day: string): number {
-    return this.tasks.filter((task: Todo) => task.dueDate === day && !task.completedAt).length;
+    return this.viewCache.count(this.tasks, day);
   }
 
   private completedToday(): number {
@@ -609,13 +631,8 @@ struct Index {
   }
 
   private visibleTasks(): Todo[] {
-    const tasks = this.page === '日历'
-      ? this.tasks.filter((task: Todo) => task.dueDate === this.selectedDay)
-      : matchingTasks(this.query.trim() || !this.selectedList ? this.tasks :
-        this.tasks.filter((task: Todo) => task.listId === this.selectedList),
-        this.query.trim() ? '全部' : this.filter, this.query, this.today);
-    return tasks.sort((first: Todo, second: Todo) => Number(!!first.completedAt) - Number(!!second.completedAt) ||
-      compareTasks(first, second));
+    return this.viewCache.list(this.tasks, this.page === '日历' ? this.selectedDay : '',
+      this.filter, this.query, this.today, this.selectedList);
   }
 
   private selectDay(day: CalendarDay): void {
@@ -627,9 +644,7 @@ struct Index {
   }
 
   private browseDays(): TaskDay[] {
-    return taskDays(matchingTasks(this.tasks, '全部', this.query, this.today).sort(
-      (first: Todo, second: Todo) => Number(!!first.completedAt) - Number(!!second.completedAt) ||
-        compareTasks(first, second)), this.today);
+    return this.viewCache.browse(this.tasks, this.browseQuery, this.today);
   }
 
   private browseIndex(): number {
@@ -795,11 +810,39 @@ struct Index {
     }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
   }
 
+  private rememberOffset(scroller: Scroller, destination: string): void {
+    const position = scroller.currentOffset().yOffset;
+    if (!Number.isFinite(position) || position < 0) { return; }
+    if (destination === '日历') { this.calendarOffset = position; }
+    else if (destination === '浏览') { this.timelineOffset = position; }
+    else { this.listOffset = position; }
+  }
+
+  private restoreOffset(scroller: Scroller, destination: string): void {
+    const offset = destination === '日历' ? this.calendarOffset :
+      destination === '浏览' ? this.timelineOffset : this.listOffset;
+    if (offset <= 0) { return; }
+    setTimeout(() => {
+      if (this.page === destination && !this.editorOpen && this.screen === AppSection.Main &&
+        (destination !== '浏览' || !this.browseCards)) {
+        scroller.scrollTo({ xOffset: 0, yOffset: offset, animation: false });
+      }
+    }, 0);
+  }
+
+  private changePage(label: string): void {
+    if (this.page === label) { return; }
+    if (this.page === '日历') { this.rememberOffset(this.calendarScroller, this.page); }
+    else if (this.page === '清单') { this.rememberOffset(this.listScroller, this.page); }
+    else if (!this.browseCards) { this.rememberOffset(this.timelineScroller, this.page); }
+    this.page = label;
+  }
+
   @Builder
-  private workList() {
+  private workList(section: string, scroller: Scroller) {
     Refresh({ refreshing: $$this.refreshing }) {
-      List({ space: 8 }) {
-        if (this.page === '日历') {
+      List({ space: 8, scroller: scroller }) {
+        if (section === '日历') {
           ListItem() { this.calendar() }
           if (this.dayDescription(this.selectedDay)) {
             ListItem() {
@@ -837,6 +880,8 @@ struct Index {
           }, (task: Todo) => task.id + ':' + task.updatedAt)
         }
       }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
+        .onAppear(() => { this.restoreOffset(scroller, section); })
+        .onScrollStop(() => { this.rememberOffset(scroller, section); })
     }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
   }
 
@@ -875,17 +920,55 @@ struct Index {
       .borderRadius(11).backgroundColor(day.key === this.today ? '#E1EFE4' : '#F2F6F0')
   }
 
+  private restoreCardOffset(key: string, scroller: Scroller): void {
+    const offset = this.cardOffsets.get(key) ?? 0;
+    if (offset <= 0) { return; }
+    setTimeout(() => {
+      if (this.page === '浏览' && this.browseCards) {
+        scroller.scrollTo({ xOffset: 0, yOffset: offset, animation: false });
+      }
+    }, 0);
+  }
+
+  private rememberCardOffset(key: string, scroller: Scroller): void {
+    const offset = scroller.currentOffset().yOffset;
+    if (!Number.isFinite(offset) || offset < 0) { return; }
+    this.cardOffsets.delete(key);
+    if (offset > 0) { this.cardOffsets.set(key, offset); }
+    if (this.cardOffsets.size > 64) {
+      for (const oldKey of this.cardOffsets.keys()) {
+        this.cardOffsets.delete(oldKey);
+        break;
+      }
+    }
+  }
+
+  @Builder
+  private cardList(day: TaskDay, scroller: Scroller) {
+    List({ space: 6, scroller: scroller }) {
+      ForEach(day.tasks, (task: Todo) => {
+        ListItem() { this.taskRow(task) }
+          .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
+      }, (task: Todo) => task.id + ':' + task.updatedAt)
+    }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+      .onAppear(() => { this.restoreCardOffset(day.key, scroller); })
+      .onScrollStop(() => { this.rememberCardOffset(day.key, scroller); })
+  }
+
   @Builder
   private browseContent() {
-    TextInput({ placeholder: '搜索全部标题和备注（含已完成）', text: this.query })
+    TextInput({ placeholder: '搜索全部标题和备注（含已完成）', text: this.browseQuery })
       .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
-      .onChange((value: string) => { this.query = value; })
+      .onChange((value: string) => { this.browseQuery = value; })
     Row({ space: 6 }) {
       ForEach(['卡片', '时间轴'], (label: string) => {
         Button(label, { type: ButtonType.Normal }).height(37).borderRadius(9)
           .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#21614E')
           .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : '#EAF1E9')
-          .onClick(() => { this.browseCards = label === '卡片'; })
+          .onClick(() => {
+            if (!this.browseCards) { this.rememberOffset(this.timelineScroller, '浏览'); }
+            this.browseCards = label === '卡片';
+          })
       }, (label: string) => label)
       Blank()
       if (this.browseCards) {
@@ -907,12 +990,7 @@ struct Index {
             Column({ space: 6 }) {
               this.browseHeader(day)
               if (day.tasks.length > 0) {
-                List({ space: 6 }) {
-                  ForEach(day.tasks, (task: Todo) => {
-                    ListItem() { this.taskRow(task) }
-                      .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
-                  }, (task: Todo) => task.id + ':' + task.updatedAt)
-                }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+                this.cardList(day, new Scroller())
               }
             }.width('100%').height(browseCardHeight(day.tasks.length)).constraintSize({ maxHeight: '100%' })
               .padding(8).borderRadius(15).backgroundColor('#EAF1E9').clip(true)
@@ -925,7 +1003,7 @@ struct Index {
         .onChange((index: number) => { this.selectBrowseIndex(index); })
     } else {
       Refresh({ refreshing: $$this.refreshing }) {
-        List({ space: 7 }) {
+        List({ space: 7, scroller: this.timelineScroller }) {
           ForEach(this.browseDays(), (day: TaskDay) => {
             ListItemGroup() {
               ListItem() { this.timelineHeader(day) }
@@ -940,6 +1018,8 @@ struct Index {
             }
           }, (day: TaskDay) => day.key + ':' + day.tasks.map((task: Todo) => task.id + task.updatedAt).join(','))
         }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
+          .onAppear(() => { this.restoreOffset(this.timelineScroller, '浏览'); })
+          .onScrollStop(() => { this.rememberOffset(this.timelineScroller, '浏览'); })
       }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
     }
   }
@@ -1158,7 +1238,7 @@ struct Index {
           .fontColor(this.page === label ? '#174F3F' : '#526F60')
           .fontWeight(this.page === label ? FontWeight.Bold : FontWeight.Regular)
           .backgroundColor(this.page === label ? '#DDEAE0' : '#FFFFFF')
-          .onClick(() => { this.page = label; })
+          .onClick(() => { this.changePage(label); })
       }, (label: string) => label)
     }.width('100%').padding(5).backgroundColor('#FFFFFF').borderRadius(14)
   }
@@ -1197,7 +1277,7 @@ struct Index {
   }
 
   private showDrawerFilter(value: string): void {
-    this.page = '清单';
+    this.changePage('清单');
     this.selectedList = value.startsWith('list:') ? value.slice(5) : '';
     this.filter = this.selectedList ? '全部' : value;
     this.query = '';
@@ -1250,8 +1330,10 @@ struct Index {
             Column({ space: 8 }) {
               if (this.page === '浏览') {
                 this.browseContent()
+              } else if (this.page === '日历') {
+                this.workList('日历', this.calendarScroller)
               } else {
-                this.workList()
+                this.workList('清单', this.listScroller)
               }
             }.height('100%').width('100%')
             if (!this.quickOpen) {

@@ -65,12 +65,8 @@
                             <Button x:Name="OpenFilter" Content="待完成" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
                             <StackPanel Margin="4,6">
-                                <ComboBox x:Name="ListNav" DisplayMemberPath="name" SelectedValuePath="id" ToolTip="自定义清单"/>
-                                <WrapPanel Margin="0,4,0,0">
-                                    <Button x:Name="NewList" Content="新建" Margin="0,0,4,0"/>
-                                    <Button x:Name="RenameList" Content="改名" Margin="0,0,4,0"/>
-                                    <Button x:Name="DeleteList" Content="删除"/>
-                                </WrapPanel>
+                                <ComboBox x:Name="ListNav" DisplayMemberPath="name" SelectedValuePath="id" ToolTip="查看已有清单；在鸿蒙端管理清单"/>
+
                             </StackPanel>
                             <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
                             <TextBlock Text="日历" Style="{DynamicResource SectionLabel}" Margin="10,15,0,5"/>

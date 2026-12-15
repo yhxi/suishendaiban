@@ -235,6 +235,10 @@ function Set-Account($account) {
     Open-TaskProfile $newDataFile
     $script:account = $account
     $script:filter = 'AllFilter'
+    $script:viewOffsets=@{}
+    $script:paintedView=$null
+    $script:paintedScroll=$null
+    $searchBox.Clear()
     $button = $main.FindName('Account')
     $button.Content = '登录'
     $button.ToolTip = $null
@@ -682,65 +686,24 @@ function Set-ListControls {
     try {
         $choices = @([pscustomobject]@{ id = ''; name = '未分类' }) + @($script:lists | Sort-Object name)
         $editorList = $main.FindName('TaskList')
-        $selected = [string]$editorList.SelectedValue
-        $editorList.ItemsSource = $choices
-        $editorList.SelectedValue = $selected
-        if ($editorList.SelectedIndex -lt 0) { $editorList.SelectedIndex = 0 }
         $nav = $main.FindName('ListNav')
-        $nav.ItemsSource = @([pscustomobject]@{ id = '-'; name = '自定义清单' }) + $choices
-        $nav.SelectedValue = if ($script:filter -eq 'CustomList') { [string]$script:activeList } else { '-' }
+        $key = ConvertTo-Json -InputObject $choices -Compress
+        if ($key -cne $script:listControlKey) {
+            $selected = [string]$editorList.SelectedValue
+            $editorList.ItemsSource = $choices
+            $editorList.SelectedValue = $selected
+            if ($editorList.SelectedIndex -lt 0) { $editorList.SelectedIndex = 0 }
+            $nav.ItemsSource = @([pscustomobject]@{ id = '-'; name = '自定义清单' }) + $choices
+            $script:listControlKey = $key
+        }
+        $target = if ($script:filter -eq 'CustomList') { [string]$script:activeList } else { '-' }
+        if ([string]$nav.SelectedValue -cne $target) { $nav.SelectedValue = $target }
         if ($nav.SelectedIndex -lt 0) { $nav.SelectedIndex = 0 }
         $can = Can-UseLists
         $nav.IsEnabled = $can
         $editorList.IsEnabled = $can
         $main.FindName('TaskRepeat').IsEnabled = $can
-        $main.FindName('NewList').IsEnabled = $can
-        $hasList = $can -and $script:filter -eq 'CustomList' -and [bool]$script:activeList
-        $main.FindName('RenameList').IsEnabled = $hasList
-        $main.FindName('DeleteList').IsEnabled = $hasList
     } finally { $script:populatingLists = $false }
-}
-
-function Edit-List([string]$action) {
-    if (-not (Can-UseLists)) { return }
-    $existing = $script:lists | Where-Object id -eq $script:activeList | Select-Object -First 1
-    if ($action -ne 'new' -and -not $existing) { return }
-    $items = @($script:tasks)
-    $lists = @($script:lists)
-    if ($action -eq 'delete') {
-        if ([Windows.MessageBox]::Show($main, "删除「$($existing.name)」？待办会留在未分类。", '删除清单', 'YesNo', 'Question') -ne 'Yes') { return }
-        $lists = @($lists | Where-Object id -ne $existing.id)
-        $items = @(foreach ($item in $items) {
-            if ($item.listId -eq $existing.id) {
-                $copy = $item.PSObject.Copy()
-                $copy.listId = $null
-                $copy
-            } else { $item }
-        })
-        $op = New-SyncOperation 'DELETE' ("/v1/lists/" + $existing.id) @{}
-        $nextId = ''
-    } else {
-        Add-Type -AssemblyName Microsoft.VisualBasic
-        $name = [Microsoft.VisualBasic.Interaction]::InputBox('输入清单名称（最多 40 个字符）', '随身待办', [string]$existing.name).Trim()
-        if (-not $name) { return }
-        if ($name.Length -gt 40 -or @($lists | Where-Object { $_.name -eq $name -and $_.id -ne $existing.id }).Count) {
-            Set-Status '清单名称过长或已存在。'
-            return
-        }
-        $nextId = if ($action -eq 'new') { [guid]::NewGuid().ToString() } else { [string]$existing.id }
-        $lists = @($lists | Where-Object id -ne $nextId)
-        $lists += [pscustomobject]@{ id = $nextId; name = $name }
-        $op = if ($action -eq 'new') {
-            New-SyncOperation 'POST' '/v1/lists' @{ id = $nextId; name = $name }
-        } else { New-SyncOperation 'PATCH' ("/v1/lists/" + $nextId) @{ name = $name } }
-    }
-    try {
-        Save-Tasks $items $op $lists
-        $script:filter = 'CustomList'
-        $script:activeList = $nextId
-        Refresh-Views
-        if (-not $script:editingId) { $main.FindName('TaskList').SelectedValue = $nextId }
-    } catch { Set-Status ('保存清单失败。' + $_.Exception.Message) }
 }
 
 function Get-NextMonday([datetime]$today) {
@@ -892,7 +855,11 @@ function New-Brush([string]$color) {
 }
 
 function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
-    $panel.Children.Clear()
+    $cached = @{}
+    foreach ($child in $panel.Children) {
+        if ($child.Tag -and $child.Tag.id) { $cached[[string]$child.Tag.id] = $child }
+    }
+    $wanted = [Collections.Generic.List[Windows.UIElement]]::new()
     if ($items.Count -eq 0) {
         $empty = [Windows.Controls.TextBlock]::new()
         $empty.Text = '还没有待办，添加一条开始吧。'
@@ -904,11 +871,21 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         if (-not $compact -and $searchBox.Text.Trim()) { $empty.Text = '当前清单中没有匹配的待办。' }
         $empty.Foreground = New-Brush '#586F65'
         $empty.Margin = [Windows.Thickness]::new(8, 18, 8, 8)
-        [void]$panel.Children.Add($empty)
+        $wanted.Add($empty)
     }
 
+    $day=[datetime]::Today.ToString('yyyy-MM-dd')
     foreach ($task in $items) {
+
+        $reuse=$cached[[string]$task.id]
+        if ($reuse -and $reuse.Tag.day -ceq $day -and $reuse.Tag.title -ceq $task.title -and
+            $reuse.Tag.dueDate -ceq $task.dueDate -and $reuse.Tag.completed -eq [bool]$task.completedAt -and
+            $reuse.Tag.notes -ceq $task.notes -and $reuse.Tag.priority -eq $task.priority) {
+            $wanted.Add($reuse)
+            continue
+        }
         $row = [Windows.Controls.Border]::new()
+        $row.Tag = @{ id=[string]$task.id; day=$day; title=$task.title; dueDate=$task.dueDate; completed=[bool]$task.completedAt; notes=$task.notes; priority=$task.priority }
         $row.Background = New-Brush '#FAFCFA'
         $row.BorderBrush = New-Brush '#E2EBE5'
         $row.BorderThickness = [Windows.Thickness]::new(1)
@@ -1031,7 +1008,20 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         })
         [void]$layout.Children.Add($checkbox)
         $row.Child = $layout
-        [void]$panel.Children.Add($row)
+        $wanted.Add($row)
+    }
+    # Keep unchanged row controls (and their focus) in place, rather than rebuilding the list on each sync.
+    $keep = [Collections.Generic.HashSet[Windows.UIElement]]::new()
+    foreach ($row in $wanted) { [void]$keep.Add($row) }
+    for ($i=$panel.Children.Count-1; $i -ge 0; $i--) {
+        if (-not $keep.Contains($panel.Children[$i])) { $panel.Children.RemoveAt($i) }
+    }
+    for ($i=0; $i -lt $wanted.Count; $i++) {
+        $row=$wanted[$i]
+        if ($i -lt $panel.Children.Count -and [object]::ReferenceEquals($panel.Children[$i],$row)) { continue }
+        $existing=$panel.Children.IndexOf($row)
+        if ($existing -ge 0) { $panel.Children.RemoveAt($existing) }
+        $panel.Children.Insert($i,$row)
     }
 }
 
@@ -1050,6 +1040,17 @@ function Refresh-Views {
     $bar.Maximum = [Math]::Max(1, $script:tasks.Count)
     $bar.Value = $done.Count
 
+    $viewKey = switch ($script:filter) {
+        'CustomList' { 'CustomList/' + [string]$script:activeList }
+        'CalendarFilter' { 'CalendarFilter/' + $script:calendarDate.ToString('yyyy-MM-dd') }
+        'BrowseFilter' { 'BrowseFilter/' + [string]$script:browseCards }
+        default { $script:filter }
+    }
+    $currentScroll = if ($script:filter -eq 'BrowseFilter') { $main.FindName('BrowseScroll') } else { $main.FindName('MainTaskScroll') }
+    if (-not $script:viewOffsets) { $script:viewOffsets=@{} }
+    if ($script:paintedView -and $script:paintedScroll) {
+        $script:viewOffsets[$script:paintedView] = $script:paintedScroll.VerticalOffset
+    }
     $calendarOpen = $script:filter -eq 'CalendarFilter'
     $browseOpen = $script:filter -eq 'BrowseFilter'
     $main.FindName('MainCalendarPanel').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
@@ -1074,7 +1075,8 @@ function Refresh-Views {
     }
     $query = $searchBox.Text.Trim()
     if ($query) {
-        $visibleTasks = @($pending + $done) | Where-Object {
+        $searchScope = if ($calendarOpen -or $browseOpen -or $script:filter -eq 'CustomList') { @($visibleTasks) } else { @($pending + $done) }
+        $visibleTasks = $searchScope | Where-Object {
             ([string]$_.title).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
             ([string]$_.notes).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
         }
@@ -1097,12 +1099,23 @@ function Refresh-Views {
     }
     if ($query) { $main.FindName('ViewTitle').Text = '搜索结果' }
     $visible = @($visibleTasks | Where-Object { $null -ne $_ })
-    if ($browseOpen) { Show-BrowseTasks $visible }
+    if ($browseOpen) {
+        $browseKey = "$($script:browseCards)|$($script:browseKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+        if ($main.FindName('BrowseRows').Tag -cne $browseKey) {
+            Show-BrowseTasks $visible
+            $main.FindName('BrowseRows').Tag = "$($script:browseCards)|$($script:browseKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+        }
+    }
     else { Add-TaskRows ($main.FindName('TaskRows')) $visible $false }
     if ($calendarOpen) {
         $main.FindName('CalendarSelectionSummary').Text = "$($script:calendarDate.ToString('M月d日'))到期 · $($visible.Count) 项"
         Show-Calendar $main $true
     }
+    if ($script:viewOffsets.ContainsKey($viewKey)) {
+        $currentScroll.ScrollToVerticalOffset([double]$script:viewOffsets[$viewKey])
+    } elseif ($script:paintedView -ne $viewKey) { $currentScroll.ScrollToTop() }
+    $script:paintedView=$viewKey
+    $script:paintedScroll=$currentScroll
 
     if ($script:mini) {
         $script:mini.FindName('MiniSummary').Text = "$($pending.Count) 项待完成"
@@ -1573,7 +1586,7 @@ try {
     $priorityInput = $main.FindName('TaskPriority')
     $searchBox = $main.FindName('TaskSearch')
     $searchBox.Add_TextChanged({
-        if ($searchBox.Text.Trim() -and $script:filter -in @('BrowseFilter','CalendarFilter')) { $script:filter = 'AllFilter' }
+
         Refresh-Views
     })
     $main.FindName('ListNav').Add_SelectionChanged({
@@ -1582,12 +1595,8 @@ try {
         $script:activeList = [string]$sender.SelectedItem.id
         $script:filter = if ($script:activeList -eq '-') { 'AllFilter' } else { 'CustomList' }
         if (-not $script:editingId) { $main.FindName('TaskList').SelectedValue = if ($script:filter -eq 'CustomList') { $script:activeList } else { '' } }
-        $searchBox.Clear()
         Refresh-Views
     })
-    $main.FindName('NewList').Add_Click({ Edit-List 'new' })
-    $main.FindName('RenameList').Add_Click({ Edit-List 'rename' })
-    $main.FindName('DeleteList').Add_Click({ Edit-List 'delete' })
     $main.FindName('ShowTaskDetails').Add_Click({
         $panel = $main.FindName('TaskDetails')
         $panel.Visibility = if ($panel.Visibility -eq 'Collapsed') { 'Visible' } else { 'Collapsed' }
@@ -1631,6 +1640,9 @@ try {
     $syncTimer.Interval = [TimeSpan]::FromSeconds(10)
     $syncTimer.Add_Tick({ Sync-MainTasks })
     $syncTimer.Start()
+    $script:syncResultTimer = [Windows.Threading.DispatcherTimer]::new()
+    $script:syncResultTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $script:syncResultTimer.Add_Tick({ Complete-MainSync })
     $script:quickSyncTimer = [Windows.Threading.DispatcherTimer]::new()
     $script:quickSyncTimer.Interval = [TimeSpan]::FromMilliseconds(350)
     $script:quickSyncTimer.Add_Tick({
@@ -1715,7 +1727,6 @@ try {
                 $main.FindName('TaskList').SelectedIndex = 0
             }
             $script:filter = $sender.Name
-            $searchBox.Clear()
             Refresh-Views
         })
     }
@@ -1738,6 +1749,9 @@ try {
         $dayTimer.Stop()
         $syncTimer.Stop()
         $script:quickSyncTimer.Stop()
+        $script:syncResultTimer.Stop()
+        # The worker never writes files; unconfirmed operations remain durable if the app closes.
+        if ($script:syncWorker -and $script:syncWorker.call.IsCompleted) { $script:syncWorker.engine.Dispose() }
         if ($script:trayIcon) {
             $script:trayIcon.Dispose()
             $script:trayMenu.Dispose()

@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages
 const compiled = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS,target: ts.ScriptTarget.ES2021}}).outputText;
 const m = {exports:{}};
 new Function('module','exports','require',compiled)(m,m.exports,require);
-const {browseCardHeight,cardDateLabel,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate} = m.exports;
+const {browseCardHeight,cardDateLabel,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,TaskViewCache,sameVisibleTasks,compareTasks} = m.exports;
 const today = '2026-12-15';
 const t = (id, dueDate, priority, completedAt = null) => ({id,dueDate,priority,completedAt,title:id,notes:''});
 const tasks = [
@@ -31,3 +31,49 @@ assert.equal(quickRescheduleDate('2026-12-28', 2), '2027-01-04');
 assert.equal(quickRescheduleDate('2026-12-31', 1), '2027-01-01');
 assert.equal(quickRescheduleDate(today, 0), today);
 console.log('Browse, completed search, uncategorized and quick reschedule passed.');
+const { performance } = require('node:perf_hooks');
+const order = (a,b) => Number(!!a.completedAt)-Number(!!b.completedAt)||compareTasks(a,b);
+const dates = Array.from({length:42}, (_,i)=>new Date(Date.UTC(2026,11,i-4)).toISOString().slice(0,10));
+const fixture = n => Array.from({length:n}, (_,i)=>({
+  ...t(String(i),i%9 ? dates[i%42] : null,i%3,i%4 ? null : '2026-12-15T09:13:00Z'),
+  title:'Task '+i,notes:i%5 ? '' : 'sample', updatedAt:'2026-12-15T09:14:00Z',
+  createdAt:'2026-12-15T09:00:00Z', listId:i%2 ? 'work' : null
+}));
+function cycleCold(rows, query) {
+  let sum=0;
+  for(let i=0;i<3;i++) sum+=matchingTasks(rows,'全部',query,today).sort(order).length;
+  for(let i=0;i<7;i++) sum+=taskDays(matchingTasks(rows,'全部',query,today).sort(order),today).length;
+  for(const date of dates) sum+=rows.filter(task=>task.dueDate===date&&!task.completedAt).length;
+  return sum;
+}
+function cycleCached(cache,rows,query) {
+  let sum=0;
+  for(let i=0;i<3;i++) sum+=cache.list(rows,'','全部',query,today,'').length;
+  for(let i=0;i<7;i++) sum+=cache.browse(rows,query,today).length;
+  for(const date of dates) sum+=cache.count(rows,date);
+  return sum;
+}
+for(const n of [50,500]){
+  let rows=fixture(n);
+  const cache=new TaskViewCache();
+  const query='sample';
+  assert.equal(cycleCold(rows,query),cycleCached(cache,rows,query));
+  assert.strictEqual(cache.list(rows,'','全部',query,today,''),cache.list(rows,'','全部',query,today,''));
+  assert.strictEqual(cache.browse(rows,query,today),cache.browse(rows,query,today));
+  assert(sameVisibleTasks(rows,structuredClone(rows)));
+  assert(!sameVisibleTasks(rows,rows.map((row,i)=>i===0?{...row,listId:'work'}:row)));
+  const before=cache.browse(rows,query,today);
+  rows=rows.map((row,i)=>i===0?{...row,notes:'removed'}:row);
+  assert.notStrictEqual(cache.browse(rows,query,today),before);
+  assert.equal(cycleCold(rows,query),cycleCached(cache,rows,query));
+  assert.equal(cache.list(rows,'','全部','',today,'work').length,rows.filter(x=>x.listId==='work').length);
+  const run=(fn, loops)=>{ const t=performance.now();for(let i=0;i<loops;i++)fn(i);return (performance.now()-t)/loops; };
+  const rows2=rows.map((r,i)=>i===1?{...r,notes:' sample '}:r);
+  const rowSet=[rows,rows2];
+  const cold=()=>cycleCold(rows,query);
+  const warm=()=>cycleCached(cache,rows,query);
+  const changed=i=>cycleCached(cache,rowSet[i%2],query);
+  run(cold,30); run(warm,50); run(changed,30);
+  console.log(n+' tasks (JS model only, ms per render-like cycle): previous '+run(cold,300).toFixed(4)+
+    ', unchanged '+run(warm,300).toFixed(4)+', one task changed '+run(changed,300).toFixed(4));
+}

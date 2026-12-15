@@ -132,6 +132,72 @@ export function browseCardHeight(count: number): number {
   return count === 0 ? 165 : 132 + Math.min(count, 5) * 74;
 }
 
+export function sameVisibleTasks(left: Todo[], right: Todo[]): boolean {
+  if (left.length !== right.length) { return false; }
+  return left.every((a: Todo, index: number) => {
+    const b = right[index];
+    return a.id === b.id && a.title === b.title && a.dueDate === b.dueDate &&
+      a.notes === b.notes && a.priority === b.priority && a.listId === b.listId && a.repeat === b.repeat &&
+      a.completedAt === b.completedAt && a.updatedAt === b.updatedAt && a.createdAt === b.createdAt;
+  });
+}
+
+export function pendingDayCounts(tasks: Todo[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const task of tasks) {
+    if (task.dueDate && !task.completedAt) {
+      counts.set(task.dueDate, (counts.get(task.dueDate) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function displayOrder(first: Todo, second: Todo): number {
+  return Number(!!first.completedAt) - Number(!!second.completedAt) || compareTasks(first, second);
+}
+
+export class TaskViewCache {
+  private listSource: Todo[] | null = null;
+  private listKey: string = '';
+  private rows: Todo[] = [];
+  private browseSource: Todo[] | null = null;
+  private browseQuery: string = '';
+  private browseToday: string = '';
+  private days: TaskDay[] = [];
+  private countSource: Todo[] | null = null;
+  private counts: Map<string, number> = new Map<string, number>();
+
+  list(tasks: Todo[], day: string, filter: string, query: string, today: string, listId: string): Todo[] {
+    const key = JSON.stringify([day, filter, query, today, listId]);
+    if (this.listSource !== tasks || this.listKey !== key) {
+      this.rows = (day ? tasks.filter((task: Todo) => task.dueDate === day) :
+        matchingTasks(query.trim() || !listId ? tasks : tasks.filter((task: Todo) => task.listId === listId),
+          query.trim() ? '全部' : filter, query, today)).sort(displayOrder);
+      this.listSource = tasks;
+      this.listKey = key;
+    }
+    return this.rows;
+  }
+
+  browse(tasks: Todo[], query: string, today: string): TaskDay[] {
+    if (this.browseSource !== tasks || this.browseQuery !== query || this.browseToday !== today) {
+      this.days = taskDays(matchingTasks(tasks, '全部', query, today).sort(displayOrder), today);
+      this.browseSource = tasks;
+      this.browseQuery = query;
+      this.browseToday = today;
+    }
+    return this.days;
+  }
+
+  count(tasks: Todo[], day: string): number {
+    if (this.countSource !== tasks) {
+      this.counts = pendingDayCounts(tasks);
+      this.countSource = tasks;
+    }
+    return this.counts.get(day) ?? 0;
+  }
+}
+
 export function compareTasks(first: Todo, second: Todo): number {
   return second.priority - first.priority || (first.dueDate ?? '9999').localeCompare(second.dueDate ?? '9999');
 }
