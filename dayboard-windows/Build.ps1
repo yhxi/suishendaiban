@@ -1,4 +1,4 @@
-﻿param([string]$OutputName)
+﻿param([string]$OutputName, [switch]$ShowUiSmoke)
 
 $ErrorActionPreference = 'Stop'
 
@@ -33,6 +33,17 @@ try {
         $staging = (New-Item -Path $destination -Name ('.verify-' + [guid]::NewGuid().ToString('N')) -ItemType Directory).FullName
         $compiledPath = Join-Path $staging $OutputName
     }
+    if (-not $ShowUiSmoke) {
+        foreach ($scriptName in @('Dayboard.ps1','CloudTasks.ps1','Updates.ps1')) {
+            $tokens = $null; $parseErrors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $scriptName),[ref]$tokens,[ref]$parseErrors)
+            if ($parseErrors.Count) { throw ('Invalid ' + $scriptName + ': ' + $parseErrors[0].Message) }
+        }
+        foreach ($xaml in @('Main.xaml','Settings.xaml')) {
+            [void][xml]([IO.File]::ReadAllText((Join-Path $PSScriptRoot $xaml)))
+        }
+    }
+
     $assemblyInfo = Join-Path ([IO.Path]::GetTempPath()) ("suishen-version-$([guid]::NewGuid().ToString('N')).cs")
     [IO.File]::WriteAllText($assemblyInfo, @"
 using System.Reflection;
@@ -60,12 +71,12 @@ using System.Reflection;
         ('/reference:' + (Join-Path $framework 'WPF\WindowsBase.dll'))
         ('/reference:' + (Join-Path $framework 'System.Xaml.dll'))
     )
-    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'Holidays.json')) {
+    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'Holidays.json')) {
         $arguments += '/resource:' + (Join-Path $PSScriptRoot $name) + ',' + $name
     }
     & $compiler @arguments (Join-Path $PSScriptRoot 'Launcher.cs') (Join-Path $PSScriptRoot 'InstanceHandoff.cs') $assemblyInfo
     if ($LASTEXITCODE) { throw "Build failed with exit code $LASTEXITCODE." }
-    if ($release) {
+    if ($release -and $ShowUiSmoke) {
         $smokePath = Join-Path $staging 'smoke'
         $readyFile = Join-Path $staging 'email-ready.txt'
         $outbox = Join-Path $staging 'test-outbox'
@@ -128,6 +139,9 @@ using System.Reflection;
             }
             $mailServer.Dispose()
         }
+    }
+    if ($release) {
+        if (-not $ShowUiSmoke) { Write-Verbose 'Background build: interactive UI smoke was not run.' }
         [IO.File]::Move($compiledPath, $outputPath)
         [IO.File]::WriteAllText($versionFile, "$version" + [Environment]::NewLine)
     }

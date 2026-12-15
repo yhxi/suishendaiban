@@ -1,7 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { Snapshot, Todo, TaskFields } from './Cloud';
+import { Snapshot, Todo, TaskFields, TodoList } from './Cloud';
 
 export interface PendingChange {
   kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore';
@@ -16,6 +16,7 @@ export interface PendingChange {
 interface TaskDocument {
   version: number;
   tasks: Todo[];
+  lists?: TodoList[];
   pending: PendingChange[];
   lastSyncAt?: string;
   revision?: number;
@@ -47,6 +48,10 @@ export class TaskStore {
       this.document = document;
     }
   }
+
+  get lists(): TodoList[] { return this.document.lists ?? []; }
+
+  get listSupport(): boolean { return Array.isArray(this.document.lists); }
 
   get pendingCount(): number {
     return this.document.pending.length;
@@ -112,7 +117,7 @@ export class TaskStore {
     }
     const pending = confirmed ? this.document.pending.filter((item: PendingChange) => item !== confirmed)
       : this.document.pending;
-    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision);
+    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists);
   }
 
   visible(): Todo[] {
@@ -135,7 +140,7 @@ export class TaskStore {
         tasks.set(change.taskId, {
           id: change.taskId, title: fields.title ?? '', completedAt: null, createdAt: change.time,
           updatedAt: change.time, dueDate: fields.dueDate ?? null, notes: fields.notes ?? '',
-          priority: fields.priority ?? 0
+          priority: fields.priority ?? 0, listId: fields.listId ?? null, repeat: fields.repeat ?? 'none'
         });
       } else if (original && change.kind !== 'add') {
         const completedAt = change.kind === 'complete'
@@ -145,7 +150,9 @@ export class TaskStore {
           id: original.id, createdAt: original.createdAt, updatedAt: change.time, completedAt: completedAt,
           title: fields.title ?? original.title, notes: fields.notes ?? original.notes,
           dueDate: fields.dueDate === undefined ? original.dueDate : fields.dueDate,
-          priority: fields.priority ?? original.priority
+          priority: fields.priority ?? original.priority,
+          listId: fields.listId === undefined ? original.listId : fields.listId,
+          repeat: fields.repeat ?? original.repeat
         });
       }
     }
@@ -154,9 +161,9 @@ export class TaskStore {
   }
 
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
-    revision: number = this.revision): void {
+    revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists): void {
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
-      revision: revision >= 0 ? revision : undefined };
+      lists: lists, revision: revision >= 0 ? revision : undefined };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

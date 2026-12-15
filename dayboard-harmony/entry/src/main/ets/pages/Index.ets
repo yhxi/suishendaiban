@@ -1,7 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
-  SyncState, TaskFields } from '../sync/Cloud';
+  SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
 import { TodoWidget } from '../widget/TodoWidget';
 import { TaskStore } from '../sync/TaskStore';
 import { SyncEngine } from '../sync/SyncEngine';
@@ -12,7 +12,7 @@ import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   isOverdue, matchingTasks, monthTitle, moveMonth, TaskDay, taskDays, taskDayTitle,
-  pendingFilterCount, cardDateLabel, browseCardHeight } from './TaskViews';
+  pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates
@@ -22,6 +22,11 @@ enum AppSection {
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
+  @State private lists: TodoList[] = [];
+  @State private listSupport: boolean = false;
+  @State private selectedList: string = '';
+  @State private editorList: string = '';
+  @State private editorRepeat: RepeatRule = 'none';
   @State private page: string = '清单';
   @State private drawerOpen: boolean = false;
   @State private filter: string = '全部';
@@ -143,6 +148,11 @@ struct Index {
 
   private display(store: TaskStore): void {
     this.tasks = store.visible();
+    this.lists = store.lists;
+    this.listSupport = store.listSupport;
+    if (this.selectedList && !this.lists.some((list: TodoList) => list.id === this.selectedList)) {
+      this.selectedList = '';
+    }
     this.pending = store.pendingCount;
     this.failed = store.failedCount;
     this.lastSyncAt = store.lastSyncAt;
@@ -245,6 +255,9 @@ struct Index {
     this.ready = false;
     this.drawerOpen = false;
     this.tasks = [];
+    this.lists = [];
+    this.listSupport = false;
+    this.selectedList = '';
     this.syncState = null;
     this.lastSyncAt = '';
     this.undoTask = null;
@@ -293,7 +306,9 @@ struct Index {
     this.editorTitle = task?.title ?? '';
     this.editorNotes = task?.notes ?? '';
     this.editorPriority = task?.priority ?? 0;
-    this.editorDate = task ? task.dueDate ?? '' : this.page === '日历' ? this.selectedDay : '';
+    this.editorDate = task ? task.dueDate ?? '' : this.newTaskDate() ?? '';
+    this.editorList = task ? task.listId ?? '' : this.newTaskList();
+    this.editorRepeat = task?.repeat ?? 'none';
     this.showDatePicker = false;
     this.pickerReminder = false;
     this.editorReminder = task ? (this.reminders?.timeFor(task.id) ?? '') : '';
@@ -301,7 +316,16 @@ struct Index {
     this.editorOpen = true;
   }
 
+  private newTaskList(): string {
+    return this.page === '清单' ? this.selectedList : '';
+  }
+
+  private listName(id: string): string {
+    return this.lists.find((list: TodoList) => list.id === id)?.name ?? '未分类';
+  }
+
   private newTaskDate(): string | null {
+    if (this.page === '清单' && this.filter === '今天') { return this.today; }
     if (this.page === '日历') { return this.selectedDay; }
     if (this.page === '浏览' && this.browseCards && this.browseKey !== '~') { return this.browseKey; }
     return null;
@@ -311,7 +335,6 @@ struct Index {
     const id = util.generateRandomUUID();
     store.enqueue({ kind: 'add', taskId: id, time: new Date().toISOString(), fields: fields });
     if (this.page === '清单') {
-      this.filter = '全部';
       this.query = '';
     }
     return id;
@@ -322,7 +345,8 @@ struct Index {
     const title = this.quickTitle.trim();
     if (!store || !title) { return; }
     try {
-      this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0 });
+      this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
+        listId: this.newTaskList() || undefined });
       this.display(store);
       this.quickOpen = false;
       this.quickTitle = '';
@@ -357,6 +381,10 @@ struct Index {
     const original = this.original;
     const reminders = this.reminders;
     const dueDate = this.editorDate || null;
+    if (this.editorRepeat !== 'none' && !dueDate) {
+      this.editorError = '重复待办需要到期日期。';
+      return;
+    }
     const reminder = dueDate && !original?.completedAt ? this.editorReminder : '';
     const previousReminder = original ? reminders?.timeFor(original.id) ?? '' : '';
     const schedulingChange = reminder !== previousReminder ||
@@ -366,7 +394,9 @@ struct Index {
       return;
     }
     const fields: TaskFields = {
-      title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority
+      title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority,
+      listId: this.listSupport ? this.editorList || null : undefined,
+      repeat: this.listSupport ? this.editorRepeat : undefined
     };
     this.busy = true;
     this.reminderApplying = true;
@@ -379,6 +409,8 @@ struct Index {
         if (original.dueDate !== fields.dueDate) { changes.dueDate = fields.dueDate; }
         if ((original.notes ?? '') !== fields.notes) { changes.notes = fields.notes; }
         if (original.priority !== fields.priority) { changes.priority = fields.priority; }
+        if (fields.listId !== undefined && (original.listId ?? null) !== fields.listId) { changes.listId = fields.listId; }
+        if (fields.repeat !== undefined && (original.repeat ?? 'none') !== fields.repeat) { changes.repeat = fields.repeat; }
         if (Object.keys(changes).length) {
           store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
         }
@@ -423,6 +455,49 @@ struct Index {
     } catch (_) {
       this.display(store);
       this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，请重试。' });
+    }
+  }
+
+  private reschedule(task: Todo, choice: number): void {
+    const store = this.store;
+    if (!store || this.busy || task.completedAt) { return; }
+    const due = quickRescheduleDate(this.today, choice);
+    if (task.dueDate === due) { return; }
+    try {
+      store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
+      this.display(store);
+      const reminder = this.reminders?.timeFor(task.id) ?? '';
+      if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
+        this.reminderMessage = '已改期；原提醒时刻已过，可在待办中重新设置。';
+      }
+      this.refresh();
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '改期未保存，请重试。' });
+    }
+  }
+
+  private async changeList(id: string, name: string, removing: boolean): Promise<string> {
+    const cloud = this.cloud;
+    const store = this.store;
+    if (!cloud || !store || this.busy || this.syncAuthRequired) { return '请先登录并连接云端。'; }
+    this.busy = true;
+    try {
+      await this.loading;
+      if (this.cloud !== cloud) { return '账号已切换。'; }
+      const snapshot = removing ? await cloud.removeList(id) :
+        await cloud.saveList(id || util.generateRandomUUID(), name.trim(), !id);
+      if (this.cloud !== cloud || !Array.isArray(snapshot.lists)) { return '未能确认清单操作。'; }
+      store.accept(snapshot);
+      this.syncState = null;
+      this.display(store);
+      return '';
+    } catch (error) {
+      if (error instanceof CloudHttpError && error.status === 409) { return '清单重名或已达到数量上限。'; }
+      if ((error as Error).message === LOGIN_REQUIRED) { this.syncAuthRequired = true; return LOGIN_REQUIRED; }
+      return '未能确认清单操作，请联网刷新后再试。';
+    } finally {
+      this.busy = false;
+      this.refresh();
     }
   }
 
@@ -536,7 +611,9 @@ struct Index {
   private visibleTasks(): Todo[] {
     const tasks = this.page === '日历'
       ? this.tasks.filter((task: Todo) => task.dueDate === this.selectedDay)
-      : matchingTasks(this.tasks, this.filter, this.query, this.today);
+      : matchingTasks(this.query.trim() || !this.selectedList ? this.tasks :
+        this.tasks.filter((task: Todo) => task.listId === this.selectedList),
+        this.query.trim() ? '全部' : this.filter, this.query, this.today);
     return tasks.sort((first: Todo, second: Todo) => Number(!!first.completedAt) - Number(!!second.completedAt) ||
       compareTasks(first, second));
   }
@@ -595,7 +672,7 @@ struct Index {
         Text('查看今日 ›').fontSize(13).fontColor('#FFEAC5')
       }.width('100%')
     }.padding({ left: 18, right: 18, top: 16, bottom: 14 }).width('100%').borderRadius(19)
-      .backgroundColor('#214839').onClick(() => { this.filter = '今天'; this.query = ''; })
+      .backgroundColor('#214839').onClick(() => { this.selectedList = ''; this.filter = '今天'; this.query = ''; })
   }
 
   @Builder
@@ -607,7 +684,7 @@ struct Index {
             .fontSize(13).padding({ left: 11, right: 11 })
             .fontColor(this.filter === label ? '#FFFFFF' : '#365549')
             .backgroundColor(this.filter === label ? '#21614E' : '#E9EFE8')
-            .onClick(() => { this.filter = label; })
+            .onClick(() => { this.selectedList = ''; this.filter = label; this.query = ''; })
         }, (label: string) => label)
       }.padding({ top: 2, bottom: 3 })
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
@@ -640,6 +717,11 @@ struct Index {
           Text(dueLabel(task, this.today)).fontSize(12)
             .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
         }
+        if (task.listId || (task.repeat && task.repeat !== 'none')) {
+          Text((task.listId ? this.listName(task.listId) : '') +
+            (task.repeat && task.repeat !== 'none' ? (task.listId ? ' · ' : '') + '重复待办' : ''))
+            .fontSize(11).fontColor('#526F60').maxLines(1)
+        }
         if (task.notes) {
           Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -647,6 +729,14 @@ struct Index {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         .padding({ top: 12, bottom: 12, right: 13 })
         .onClick(() => { this.openEditor(task); })
+      if (!task.completedAt) {
+        Button('改期', { type: ButtonType.Normal }).fontSize(11).height(32)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').margin({ right: 6 })
+          .enabled(!this.busy).accessibilityText('改期 ' + task.title)
+          .bindMenu([{ value: '今天', action: () => { this.reschedule(task, 0); } },
+            { value: '明天', action: () => { this.reschedule(task, 1); } },
+            { value: '下周一', action: () => { this.reschedule(task, 2); } }])
+      }
     }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
   }
 
@@ -720,7 +810,7 @@ struct Index {
         } else {
           ListItem() { this.todaySummary() }
           ListItem() {
-            TextInput({ placeholder: '搜索标题和备注', text: this.query })
+            TextInput({ placeholder: '搜索全部标题和备注（含已完成）', text: this.query })
               .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
               .onChange((value: string) => { this.query = value; })
           }
@@ -728,7 +818,8 @@ struct Index {
         }
         ListItem() {
           Row() {
-            Text(this.page === '日历' ? dayTitle(this.selectedDay) + '到期' : this.filter === '全部' ? '全部待办' : this.filter)
+            Text(this.page === '日历' ? dayTitle(this.selectedDay) + '到期' : this.query.trim() ? '搜索结果' :
+              this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
             Text(this.visibleTasks().length.toString() + ' 项').fontSize(13).fontColor('#526F60')
           }.width('100%').padding({ top: 8, bottom: 3 })
@@ -786,7 +877,7 @@ struct Index {
 
   @Builder
   private browseContent() {
-    TextInput({ placeholder: '搜索标题和备注', text: this.query })
+    TextInput({ placeholder: '搜索全部标题和备注（含已完成）', text: this.query })
       .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
       .onChange((value: string) => { this.query = value; })
     Row({ space: 6 }) {
@@ -910,6 +1001,15 @@ struct Index {
     }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
   }
 
+  private repeatAt(index: number): RepeatRule {
+    switch (index) {
+      case 1: return 'daily';
+      case 2: return 'weekly';
+      case 3: return 'monthly';
+      default: return 'none';
+    }
+  }
+
   @Builder
   private editor() {
     Row({ space: 8 }) {
@@ -926,6 +1026,32 @@ struct Index {
         Text('备注').fontSize(13).fontColor('#526F60').width('100%')
         TextArea({ placeholder: '补充细节', text: this.editorNotes }).maxLength(1000).height(90)
           .onChange((value: string) => { this.editorNotes = value; })
+        if (this.listSupport) {
+          Text('所属清单 · ' + this.listName(this.editorList)).fontSize(13).fontColor('#526F60').width('100%')
+          Scroll() {
+            Row({ space: 7 }) {
+              Button('未分类', { type: ButtonType.Normal }).height(34)
+                .backgroundColor(!this.editorList ? '#21614E' : '#EAF1E9')
+                .fontColor(!this.editorList ? '#FFFFFF' : '#21614E')
+                .onClick(() => { this.editorList = ''; })
+              ForEach(this.lists, (list: TodoList) => {
+                Button(list.name, { type: ButtonType.Normal }).height(34)
+                  .backgroundColor(this.editorList === list.id ? '#21614E' : '#EAF1E9')
+                  .fontColor(this.editorList === list.id ? '#FFFFFF' : '#21614E')
+                  .onClick(() => { this.editorList = list.id; })
+              }, (list: TodoList) => list.id)
+            }
+          }.scrollable(ScrollDirection.Horizontal).width('100%')
+          Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
+          Row({ space: 5 }) {
+            ForEach(['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
+              Button(label, { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(12)
+                .backgroundColor(this.editorRepeat === this.repeatAt(index) ? '#21614E' : '#EAF1E9')
+                .fontColor(this.editorRepeat === this.repeatAt(index) ? '#FFFFFF' : '#21614E')
+                .onClick(() => { this.editorRepeat = this.repeatAt(index); })
+            }, (label: string) => label)
+          }.width('100%')
+        }
         Text('优先级').fontSize(13).fontColor('#526F60').width('100%')
         Row({ space: 7 }) {
           ForEach(['普通', '重要', '紧急'], (label: string, index: number) => {
@@ -1010,6 +1136,9 @@ struct Index {
       Row({ space: 8 }) {
         Text(this.newTaskDate() ? '到期 ' + dayTitle(this.newTaskDate() ?? this.today) : '不设到期日')
           .fontSize(12).fontColor('#526F60').layoutWeight(1)
+        if (this.newTaskList()) {
+          Text(this.listName(this.newTaskList())).fontSize(12).fontColor('#526F60').maxLines(1)
+        }
         Button('更多', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
           .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.expandQuick(); })
         Button('关闭', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
@@ -1069,7 +1198,8 @@ struct Index {
 
   private showDrawerFilter(value: string): void {
     this.page = '清单';
-    this.filter = value;
+    this.selectedList = value.startsWith('list:') ? value.slice(5) : '';
+    this.filter = this.selectedList ? '全部' : value;
     this.query = '';
     this.drawerOpen = false;
   }
@@ -1148,7 +1278,11 @@ struct Index {
         Row().width('100%').height('100%').backgroundColor('#66153026')
           .onClick(() => { this.drawerOpen = false; }).accessibilityText('关闭待办筛选')
         TodoDrawer({
-          selected: this.filter,
+          selected: this.selectedList ? 'list:' + this.selectedList : this.filter,
+          lists: this.lists,
+          listSupport: this.listSupport,
+          tasks: this.tasks,
+          onChangeList: (id: string, name: string, removing: boolean): Promise<string> => this.changeList(id, name, removing),
           allCount: pendingFilterCount(this.tasks, '全部', this.today),
           todayCount: pendingFilterCount(this.tasks, '今天', this.today),
           overdueCount: pendingFilterCount(this.tasks, '逾期', this.today),

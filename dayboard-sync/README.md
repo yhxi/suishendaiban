@@ -9,3 +9,10 @@ Windows 和 HarmonyOS 登录同一账号后共享待办，每个账号有独立�
 在本地运行 python -B smoke_todo.py 并指定一个空的临时目录，可以在隔离数据库中验证账号隔离、新增、勾选、会话退出、旧数据导入和两端确认。
 
 鸿蒙 v0.2.5 新增账户授权的 `DELETE /v1/tasks/{id}` 和 `POST /v1/tasks/{id}/restore`，成功返回完整清单。删除标记不出现在旧客户端的清单中；旧客户端补传同 ID 的编辑或导入不会复活任务。部署新版服务前备份数据库及原服务文件，并先运行 `python smoke_todo.py`。请先升级服务再分发新版 HAP。
+
+## 自定义清单与重复待办（0.2.8 / 1.0.14）
+
+- `GET /v1/tasks` 返回自定义 `lists`；`POST /v1/lists` 创建，`PATCH /v1/lists/{id}` 改名，`DELETE /v1/lists/{id}` 解散清单，不删除待办。
+- 待办支持 `listId` 和 `repeat`（`none`、`daily`、`weekly`、`monthly`）。完成当期后服务端在同一事务创建下一期；重复请求不多建，重新打开已完成的当期也不会删除下一期。每月按原日期计算，短月用最后一天。
+- 清单与重复设置保存在独立的新表中，不改旧待办表结构。自建同步服务须替换服务端代码并检查 `/healthz` 的 `customLists` 和 `recurringTasks`。
+- 回归测试：`python -B test_organizer.py` 和 `python -B smoke_todo.py <空临时目录>`。

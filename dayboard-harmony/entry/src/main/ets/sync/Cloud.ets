@@ -2,7 +2,18 @@ import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
 
+export type RepeatRule = 'none' | 'daily' | 'weekly' | 'monthly';
+export interface TodoList {
+  id: string;
+  name: string;
+}
+interface ListMutation {
+  id?: string;
+  name: string;
+}
 export interface Todo {
+  listId?: string | null;
+  repeat?: RepeatRule;
   id: string;
   title: string;
   dueDate: string | null;
@@ -26,9 +37,12 @@ export interface SyncState {
 
 export interface Snapshot extends SyncState {
   tasks: Todo[];
+  lists?: TodoList[];
 }
 
 export interface TaskFields {
+  listId?: string | null;
+  repeat?: RepeatRule;
   title?: string;
   dueDate?: string | null;
   notes?: string;
@@ -183,7 +197,8 @@ export class Cloud {
 
   async add(id: string, fields: TaskFields): Promise<Snapshot> {
     const body: NewTodo = {
-      id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority
+      id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority,
+      listId: fields.listId, repeat: fields.repeat
     };
     return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
   }
@@ -203,6 +218,16 @@ export class Cloud {
 
   async restore(id: string): Promise<Snapshot> {
     return JSON.parse(await this.request('POST', '/v1/tasks/' + encodeURIComponent(id) + '/restore')) as Snapshot;
+  }
+
+  async saveList(id: string, name: string, creating: boolean): Promise<Snapshot> {
+    const body: ListMutation = creating ? { id: id, name: name } : { name: name };
+    const path = creating ? '/v1/lists' : '/v1/lists/' + encodeURIComponent(id);
+    return JSON.parse(await this.request(creating ? 'POST' : 'PATCH', path, JSON.stringify(body))) as Snapshot;
+  }
+
+  async removeList(id: string): Promise<Snapshot> {
+    return JSON.parse(await this.request('DELETE', '/v1/lists/' + encodeURIComponent(id))) as Snapshot;
   }
 
   async seen(revision: number): Promise<SyncState> {

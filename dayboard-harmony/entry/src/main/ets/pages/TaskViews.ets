@@ -91,6 +91,13 @@ export function dueLabel(task: Todo, today: string): string {
   return (isOverdue(task, today) ? '已逾期 · ' : '到期 · ') + dayTitle(task.dueDate);
 }
 
+export function quickRescheduleDate(today: string, choice: number): string {
+  const day = fromDateKey(today);
+  const offset = choice === 2 ? ((8 - day.getDay()) % 7 || 7) : choice;
+  day.setDate(day.getDate() + offset);
+  return dateKey(day);
+}
+
 export function matchingTasks(tasks: Todo[], filter: string, query: string, today: string): Todo[] {
   const keyword = query.trim().toLowerCase();
   return tasks.filter((task: Todo) => {
@@ -99,6 +106,7 @@ export function matchingTasks(tasks: Todo[], filter: string, query: string, toda
     }
     switch (filter) {
       case '今天': return task.dueDate === today;
+      case '未分类': return !task.listId;
       case '待完成': return !task.completedAt;
       case '逾期': return isOverdue(task, today);
       case '紧急': return task.priority === 2 && !task.completedAt;

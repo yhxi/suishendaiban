@@ -1,3 +1,4 @@
+import calendar
 import hashlib
 import hmac
 import json
@@ -10,7 +11,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -64,7 +65,34 @@ def fields(body, creating=False):
         if type(priority) is not int or priority not in (0, 1, 2):
             raise ApiError("400 Bad Request", "优先级无效。")
         result["priority"] = priority
+    if creating or "listId" in body:
+        value = body.get("listId")
+        result["listId"] = task_id(value) if value is not None else None
+    if creating or "repeat" in body:
+        value = body.get("repeat", "none")
+        if value not in ("none", "daily", "weekly", "monthly"):
+            raise ApiError("400 Bad Request", "重复频率无效。")
+        result["repeat"] = value
     return result
+
+
+def list_name(body):
+    name = body.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
+        raise ApiError("400 Bad Request", "清单名称须为 1–40 个字符。")
+    return name.strip()
+
+
+def next_due_date(due, interval, anchor):
+    current = date.fromisoformat(due)
+    try:
+        if interval == "monthly":
+            year, month0 = divmod(current.year * 12 + current.month, 12)
+            month = month0 + 1
+            return date(year, month, min(anchor, calendar.monthrange(year, month)[1])).isoformat()
+        return (current + timedelta(days=1 if interval == "daily" else 7)).isoformat()
+    except (OverflowError, ValueError):
+        raise ApiError("400 Bad Request", "无法生成下一次日期。") from None
 
 
 def imported_timestamp(value, *, required):
@@ -99,6 +127,14 @@ class Workspace:
                 CREATE TABLE IF NOT EXISTS deleted_tasks (
                     id TEXT PRIMARY KEY, deletedAt TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS lists (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS deleted_lists (id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS task_organization (
+                    id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS task_organization_list ON task_organization (listId);
                 CREATE TABLE IF NOT EXISTS clients (
                     platform TEXT PRIMARY KEY, revision INTEGER NOT NULL, checkedAt TEXT NOT NULL
                 );
@@ -108,6 +144,7 @@ class Workspace:
                 db.execute("ALTER TABLE tasks ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
             if "priority" not in columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            # Keep the old tasks schema intact: an older service can still read and write it.
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -131,13 +168,68 @@ class Workspace:
         if include_tasks:
             snapshot["tasks"] = [
                 dict(row) for row in db.execute(
-                    "SELECT * FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks) ORDER BY completedAt IS NOT NULL, createdAt DESC, id"
+                    """SELECT t.*, o.listId, COALESCE(o.repeat, 'none') AS repeat
+                       FROM tasks t LEFT JOIN task_organization o ON t.id=o.id
+                       WHERE t.id NOT IN (SELECT id FROM deleted_tasks)
+                       ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id"""
                 )
             ]
+            snapshot["lists"] = [dict(row) for row in db.execute("SELECT id, name FROM lists ORDER BY name, id")]
         return snapshot
 
     def get(self):
         with self.transaction() as db:
+            return self.snapshot(db, include_tasks=True)
+
+    @staticmethod
+    def valid_list(db, identifier):
+        return identifier if identifier and db.execute("SELECT 1 FROM lists WHERE id=?", (identifier,)).fetchone() else None
+
+    @staticmethod
+    def ensure_capacity(db):
+        if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] >= 3000:
+            raise ApiError("409 Conflict", "测试工作区已达到任务数量上限。")
+
+    @staticmethod
+    def organize(db, identifier, list_id, repeat, anchor):
+        if list_id is None and repeat == "none":
+            db.execute("DELETE FROM task_organization WHERE id=?", (identifier,))
+        else:
+            db.execute("""INSERT INTO task_organization (id,listId,repeat,repeatAnchor) VALUES (?,?,?,?)
+                          ON CONFLICT(id) DO UPDATE SET listId=excluded.listId,
+                            repeat=excluded.repeat, repeatAnchor=excluded.repeatAnchor""",
+                       (identifier, list_id, repeat, anchor))
+
+    def mutate_list(self, identifier, method, body=None):
+        identifier = task_id(identifier)
+        name = list_name(body) if method != "DELETE" else None
+        with self.transaction(write=True) as db:
+            current = db.execute("SELECT name FROM lists WHERE id=?", (identifier,)).fetchone()
+            changed = False
+            if method == "POST":
+                if current is None:
+                    if db.execute("SELECT 1 FROM deleted_lists WHERE id=?", (identifier,)).fetchone():
+                        raise ApiError("409 Conflict", "这份清单已删除，请重新创建。")
+                    if db.execute("SELECT COUNT(*) FROM lists").fetchone()[0] >= 100:
+                        raise ApiError("409 Conflict", "自定义清单最多 100 份。")
+                    db.execute("INSERT INTO lists (id,name) VALUES (?,?)", (identifier, name))
+                    changed = True
+            elif method == "PATCH":
+                if current is None:
+                    raise ApiError("404 Not Found", "这份清单不存在。")
+                if current["name"] != name:
+                    db.execute("UPDATE lists SET name=? WHERE id=?", (name, identifier))
+                    changed = True
+            elif current is not None:
+                db.execute("""UPDATE tasks SET updatedAt=?
+                              WHERE id IN (SELECT id FROM task_organization WHERE listId=?)""", (now(), identifier))
+                db.execute("DELETE FROM task_organization WHERE listId=? AND repeat='none'", (identifier,))
+                db.execute("UPDATE task_organization SET listId=NULL WHERE listId=?", (identifier,))
+                db.execute("DELETE FROM lists WHERE id=?", (identifier,))
+                db.execute("INSERT OR IGNORE INTO deleted_lists (id) VALUES (?)", (identifier,))
+                changed = True
+            if changed:
+                db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
     def create(self, body):
@@ -146,11 +238,16 @@ class Workspace:
         with self.transaction(write=True) as db:
             current = db.execute("SELECT * FROM tasks WHERE id = ?", (identifier,)).fetchone()
             if not current:
-                if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] >= 3000:
-                    raise ApiError("409 Conflict", "测试工作区已达到任务数量上限。")
+                self.ensure_capacity(db)
+                due, repeat = data["dueDate"], data["repeat"]
+                if repeat != "none" and not due:
+                    raise ApiError("400 Bad Request", "重复待办须设置日期。")
                 timestamp = now()
-                db.execute("INSERT INTO tasks VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
-                           (identifier, data["title"], data["dueDate"], timestamp, timestamp, data["notes"], data["priority"]))
+                anchor = date.fromisoformat(due).day if repeat == "monthly" else None
+                db.execute("""INSERT INTO tasks (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
+                              VALUES (?,?,?,NULL,?,?,?,?)""",
+                           (identifier, data["title"], due, timestamp, timestamp, data["notes"], data["priority"]))
+                self.organize(db, identifier, self.valid_list(db, data["listId"]), repeat, anchor)
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
@@ -170,13 +267,41 @@ class Workspace:
             done = data.get("completed", current["completedAt"] is not None)
             notes = data.get("notes", current["notes"])
             priority = data.get("priority", current["priority"])
-            if (title, due_date, done, notes, priority) != (
-                current["title"], current["dueDate"], current["completedAt"] is not None, current["notes"], current["priority"]
+            metadata = db.execute("SELECT * FROM task_organization WHERE id=?", (identifier,)).fetchone()
+            current_list = metadata["listId"] if metadata else None
+            current_repeat = metadata["repeat"] if metadata else "none"
+            list_id = self.valid_list(db, data["listId"]) if "listId" in data else current_list
+            repeat = data.get("repeat", current_repeat)
+            # Old clients can still remove dates. Clearing the date disables recurrence if no rule was sent.
+            if "dueDate" in data and due_date is None and "repeat" not in data:
+                repeat = "none"
+            if repeat != "none" and not due_date:
+                raise ApiError("400 Bad Request", "重复待办须设置日期。")
+            anchor = None
+            if repeat == "monthly":
+                anchor = metadata["repeatAnchor"] if metadata and due_date == current["dueDate"] else None
+                anchor = anchor or date.fromisoformat(due_date).day
+            was_done = current["completedAt"] is not None
+            if (title, due_date, done, notes, priority, list_id, repeat) != (
+                current["title"], current["dueDate"], was_done, current["notes"], current["priority"],
+                current_list, current_repeat
             ):
                 timestamp = now()
                 completed = (current["completedAt"] or timestamp) if done else None
-                db.execute("UPDATE tasks SET title=?, dueDate=?, completedAt=?, updatedAt=?, notes=?, priority=? WHERE id=?",
+                if done and not was_done and repeat != "none":
+                    # The next ID depends on this occurrence only, not client, time, or mutable fields.
+                    # Reopening a completed occurrence never deletes or duplicates the next task.
+                    next_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + identifier))
+                    if not db.execute("SELECT 1 FROM tasks WHERE id=?", (next_id,)).fetchone():
+                        self.ensure_capacity(db)
+                        following = next_due_date(due_date, repeat, anchor)
+                        db.execute("""INSERT INTO tasks (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
+                                      VALUES (?,?,?,NULL,?,?,?,?)""",
+                                   (next_id, title, following, timestamp, timestamp, notes, priority))
+                        self.organize(db, next_id, list_id, repeat, anchor)
+                db.execute("""UPDATE tasks SET title=?, dueDate=?, completedAt=?, updatedAt=?, notes=?, priority=? WHERE id=?""",
                            (title, due_date, completed, timestamp, notes, priority, identifier))
+                self.organize(db, identifier, list_id, repeat, anchor)
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
@@ -212,11 +337,20 @@ class Workspace:
                 imported_timestamp(entry.get("completedAt"), required=False),
                 imported_timestamp(entry.get("createdAt"), required=True),
                 imported_timestamp(entry.get("updatedAt"), required=True),
-                data["notes"], data["priority"],
+                data["notes"], data["priority"], data["listId"], data["repeat"],
             ))
         with self.transaction(write=True) as db:
             changes = db.total_changes
-            db.executemany("INSERT OR IGNORE INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            for row in rows:
+                identifier, _, due, _, _, _, _, _, list_id, repeat = row
+                if repeat != "none" and not due:
+                    raise ApiError("400 Bad Request", "重复待办须设置日期。")
+                inserted = db.execute("""INSERT OR IGNORE INTO tasks
+                                      (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
+                                      VALUES (?,?,?,?,?,?,?,?)""", row[:8])
+                if inserted.rowcount:
+                    anchor = date.fromisoformat(due).day if repeat == "monthly" else None
+                    self.organize(db, identifier, self.valid_list(db, list_id), repeat, anchor)
             if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] > 3000:
                 raise ApiError("409 Conflict", "合并后待办数量超出工作区上限。")
             if db.total_changes > changes:
@@ -348,7 +482,7 @@ def create_application(path=None, token_hash=None):
             path = environ["PATH_INFO"]
             method = environ["REQUEST_METHOD"]
             if path == "/healthz" and method == "GET":
-                result = {"ready": True, "accountSync": True}
+                result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -373,6 +507,12 @@ def create_application(path=None, token_hash=None):
                     result = workspace.set_deleted(path.split("/")[3], deleted=False)
                 elif path.startswith("/v1/tasks/") and method == "PATCH":
                     result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ))
+                elif path == "/v1/lists" and method == "POST":
+                    body = read_body(environ)
+                    result = workspace.mutate_list(body.get("id"), method, body)
+                elif re.fullmatch(r"/v1/lists/[^/]+", path) and method in ("PATCH", "DELETE"):
+                    result = workspace.mutate_list(path.rsplit("/", 1)[1], method,
+                                                   read_body(environ) if method == "PATCH" else None)
                 elif path == "/v1/sync/ack" and method == "POST":
                     result = workspace.acknowledge(environ.get("HTTP_X_DEVICE_KIND"), read_body(environ).get("revision"))
                 else:

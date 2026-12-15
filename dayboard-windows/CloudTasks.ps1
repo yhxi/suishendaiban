@@ -100,6 +100,14 @@ function Open-TaskProfile([string]$path) {
     $script:syncPath = $syncPath
     $script:syncState = $state
     $script:tasks = @($tasks | Where-Object { $null -ne $_ })
+    $script:activeList = ''
+    $script:lists = @()
+    $script:supportsLists = [bool]$state.supportsLists
+    if ($state) { $script:lists = @($state.lists | Where-Object { $_ }) }
+    elseif ([IO.File]::Exists($path)) {
+        $local = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $script:lists = @($local.lists | Where-Object { $_ })
+    }
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
 }
@@ -153,7 +161,7 @@ function Sync-MainTasks([ValidateSet('Auto', 'Upload', 'Download')] [string]$mod
             else { foreach ($property in $op.body.PSObject.Properties) { $body[$property.Name] = $property.Value } }
             [void](Invoke-CloudTasks $token $op.method $op.path $body)
             $remaining = @($script:syncState.pending | Select-Object -Skip 1)
-            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $script:tasks; pending = $remaining; revision = $null }
+            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $script:tasks; lists = $script:lists; supportsLists = $script:supportsLists; pending = $remaining; revision = $null }
             $sent++
         }
         if ($script:syncState.pending.Count) {
@@ -168,9 +176,13 @@ function Sync-MainTasks([ValidateSet('Auto', 'Upload', 'Download')] [string]$mod
         }
         $snapshot = Invoke-CloudTasks $token 'GET' '/v1/tasks'
         if ($null -eq $snapshot.tasks -or $null -eq $snapshot.revision) { throw '服务器没有返回待办数据。' }
-        if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snapshot.revision) {
+        if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snapshot.revision -or ($null -ne $snapshot.PSObject.Properties['lists'] -and -not $script:supportsLists)) {
             $tasks = @($snapshot.tasks)
-            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $tasks; pending = @(); revision = $snapshot.revision }
+            if ($null -ne $snapshot.PSObject.Properties['lists']) {
+                $script:supportsLists = $true
+                $script:lists = @($snapshot.lists | Where-Object { $_ })
+            }
+            Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $tasks; lists = $script:lists; supportsLists = $script:supportsLists; pending = @(); revision = $snapshot.revision }
             $script:tasks = $tasks
             $script:syncNeedsRefresh = $false
             Refresh-Views
@@ -201,6 +213,12 @@ function Start-MainSync($session) {
     }
     if (-not $script:syncState.owner) {
         $pending = @()
+        if ($script:lists.Count -or @($script:tasks | Where-Object { $_.listId -or $_.repeat -in @('daily','weekly','monthly') }).Count) {
+            $probe = Invoke-CloudTasks $session.token 'GET' '/v1/tasks'
+            if ($null -eq $probe.PSObject.Properties['lists']) { throw '云端尚不支持同步自定义清单或重复待办，本机数据仍保留。' }
+            $script:supportsLists = $true
+            foreach ($list in $script:lists) { $pending += New-SyncOperation 'POST' '/v1/lists' @{ id = $list.id; name = $list.name } }
+        }
         for ($start = 0; $start -lt $script:tasks.Count; $start += 40) {
             $end = [Math]::Min($start + 39, $script:tasks.Count - 1)
             $batch = @(
@@ -209,12 +227,13 @@ function Start-MainSync($session) {
                         id = $task.id; title = $task.title; dueDate = $task.dueDate
                         createdAt = $task.createdAt; updatedAt = $task.updatedAt; completedAt = $task.completedAt
                         notes = [string]$task.notes; priority = [int]$task.priority
+                        listId = $task.listId; repeat = $(if ($task.repeat) { $task.repeat } else { 'none' })
                     }
                 }
             )
             $pending += New-SyncOperation 'POST' '/v1/tasks/merge' @{ tasks = $batch }
         }
-        Write-MainSyncState @{ schemaVersion = 1; owner = $session.accountId; tasks = $script:tasks; pending = $pending; revision = $null }
+        Write-MainSyncState @{ schemaVersion = 1; owner = $session.accountId; tasks = $script:tasks; lists = $script:lists; supportsLists = $script:supportsLists; pending = $pending; revision = $null }
     }
     $script:syncSession = $session
     Write-CloudSession $session

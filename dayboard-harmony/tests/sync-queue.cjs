@@ -92,5 +92,16 @@ const snap = (revision, tasks) => ({ revision, tasks, windows: null, harmony: nu
     assert.equal(store.next().taskId, 'z');
   }
   assert.throws(() => store.accept(snap(0, [])));
+  assert.equal(store.listSupport, false);
+  store.accept({...snap(store.revision + 1, tasks), lists: [{id:'work',name:'Work'}]});
+  store.enqueue({ ...change('z', 'Z'), kind:'edit', fields:{listId:'work',repeat:'weekly',dueDate:'2026-12-15'} });
+  store = new TaskStore('/mock', account);
+  assert.equal(store.listSupport, true);
+  assert.deepEqual(store.lists, [{id:'work',name:'Work'}]);
+  assert.equal(store.visible().find(t => t.id === 'z').listId, 'work');
+  assert.equal(store.visible().find(t => t.id === 'z').repeat, 'weekly');
+  store.enqueue({ ...change('z', 'Z'), kind:'edit', fields:{listId:null,repeat:'none'} });
+  assert.equal(store.visible().find(t => t.id === 'z').listId, null);
+  assert.equal(store.visible().find(t => t.id === 'z').repeat, 'none');
   console.log('PASS: v1 migration, retained optimistic changes, same-ID ordering, independent flush, restart, retry, ack race, transient errors, stale snapshot');
 })().catch(error => { console.error(error); process.exitCode = 1; });
