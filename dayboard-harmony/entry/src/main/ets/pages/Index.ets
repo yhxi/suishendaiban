@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, SyncState, Todo,
   Acknowledgement } from '../sync/Cloud';
+import { UpdatePanel } from './UpdatePanel';
 
 @Entry
 @Component
@@ -11,6 +12,7 @@ struct Index {
   @State private password: string = '';
   @State private signedIn: boolean = false;
   @State private settingsOpen: boolean = false;
+  @State private updatesOpen: boolean = false;
   @State private busy: boolean = false;
   @State private ready: boolean = false;
   @State private status: string = '正在连接';
@@ -220,10 +222,13 @@ struct Index {
     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
   }
 
-  build() {
-    Column({ space: 14 }) {
-      Row() {
+  @Builder
+  private todoPage() {
+      Row({ space: 8 }) {
         Text('随身待办').fontSize(31).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+        Button('更新', { type: ButtonType.Normal })
+          .borderRadius(10).fontColor('#17604E').backgroundColor('#E8EEE7').height(36)
+          .onClick(() => { this.updatesOpen = true; })
         Button(this.settingsOpen && this.signedIn ? '返回' : '账号', { type: ButtonType.Normal })
           .borderRadius(10).fontColor('#17604E').backgroundColor('#E8EEE7').height(36)
           .enabled(!this.busy).onClick(() => { this.settingsOpen = !this.settingsOpen || !this.signedIn; })
@@ -307,6 +312,15 @@ struct Index {
             }, (task: Todo) => task.id + task.updatedAt)
           }.width('100%').layoutWeight(1)
         }
+      }
+  }
+
+  build() {
+    Column({ space: 14 }) {
+      if (this.updatesOpen) {
+        UpdatePanel({ onClose: () => { this.updatesOpen = false; } })
+      } else {
+        this.todoPage()
       }
     }.width('100%').height('100%').padding({ top: 22, bottom: 16, left: 18, right: 18 })
       .backgroundColor('#F3F6F0').alignItems(HorizontalAlign.Start)

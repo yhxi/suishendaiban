@@ -1,0 +1,127 @@
+import { common } from '@kit.AbilityKit';
+import { downloadUpdate, findUpdate, installedVersion, saveUpdate, shareUpdate, UpdatePackage } from '../sync/Updates';
+
+@Component
+export struct UpdatePanel {
+  @State private version: string = '';
+  @State private status: string = '正在读取版本…';
+  @State private update: UpdatePackage | null = null;
+  @State private percent: number = 0;
+  @State private checking: boolean = false;
+  @State private downloading: boolean = false;
+  @State private transferOpen: boolean = false;
+  @State private downloaded: string = '';
+  onClose: () => void = () => {};
+
+  aboutToAppear(): void {
+    this.check();
+  }
+
+  private context(): common.UIAbilityContext {
+    return this.getUIContext().getHostContext() as common.UIAbilityContext;
+  }
+
+  private async check(): Promise<void> {
+    this.checking = true;
+    this.status = '正在检查 GitHub 更新…';
+    this.update = null;
+    this.downloaded = '';
+    this.percent = 0;
+    try {
+      this.version = installedVersion();
+      const update = await findUpdate(this.version);
+      this.update = update;
+      this.status = update ? '发现新版本 v' + update.version : '当前已是最新版本';
+    } catch (error) {
+      this.status = this.errorMessage(error as Error, '无法连接 GitHub，请检查网络后重试。');
+    } finally {
+      this.checking = false;
+    }
+  }
+
+  private errorMessage(error: Error, fallback: string): string {
+    return /[\u4e00-\u9fff]/.test(error.message) ? error.message : fallback;
+  }
+
+  private async download(): Promise<void> {
+    const update = this.update;
+    if (!update || this.downloading || this.downloaded) {
+      return;
+    }
+    this.downloading = true;
+    this.status = '正在下载更新…';
+    this.percent = 0;
+    try {
+      this.downloaded = await downloadUpdate(this.context(), update, (value: number) => {
+        this.percent = Math.max(this.percent, value);
+        if (value === 99) {
+          this.status = '正在校验安装包…';
+        }
+      });
+      this.status = '下载完成，可导出未签名 HAP';
+    } catch (error) {
+      this.percent = 0;
+      this.status = this.errorMessage(error as Error, '下载失败，请检查网络后重试。');
+    } finally {
+      this.downloading = false;
+    }
+  }
+
+  private async transfer(share: boolean): Promise<void> {
+    if (!this.downloaded || !this.update || this.transferOpen) {
+      return;
+    }
+    this.transferOpen = true;
+    try {
+      if (share) {
+        await shareUpdate(this.context(), this.downloaded);
+      } else if (await saveUpdate(this.context(), this.downloaded, this.update.fileName)) {
+        this.status = '安装包已保存';
+      }
+    } catch (_) {
+      this.status = share ? '无法打开分享面板，可尝试保存到文件。' : '无法保存安装包，请重试。';
+    } finally {
+      this.transferOpen = false;
+    }
+  }
+
+  build() {
+    Column({ space: 16 }) {
+      Row() {
+        Text('版本更新').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+        Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(10)
+          .fontColor('#17604E').backgroundColor('#E8EEE7')
+          .enabled(!this.downloading && !this.transferOpen).onClick(() => { this.onClose(); })
+      }.width('100%')
+      Column({ space: 12 }) {
+        if (this.version) {
+          Text('当前版本 v' + this.version).fontSize(13).fontColor('#566D60').width('100%')
+        }
+        Text(this.status).fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        if (this.downloading || this.downloaded) {
+          Row({ space: 12 }) {
+            Progress({ value: this.percent, total: 100, type: ProgressType.Linear }).layoutWeight(1)
+              .color('#17604E').style({ strokeWidth: 6 })
+            Text(this.percent.toString() + '%').fontSize(13).fontColor('#566D60')
+          }.width('100%')
+        }
+        if (this.downloaded) {
+          Text('将 HAP 保存或发送到电脑，再用华为签名工具签名。').fontSize(13)
+            .fontColor('#566D60').width('100%')
+          Row({ space: 8 }) {
+            Button('保存到文件').layoutWeight(1).backgroundColor('#17604E')
+              .enabled(!this.transferOpen).onClick(() => { this.transfer(false); })
+            Button('打开分享').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+              .enabled(!this.transferOpen).onClick(() => { this.transfer(true); })
+          }.width('100%')
+        } else if (this.update && !this.downloading) {
+          Button('下载安装包').width('100%').backgroundColor('#17604E')
+            .onClick(() => { this.download(); })
+        } else if (!this.checking && !this.downloading) {
+          Button('重新检查').width('100%').fontColor('#17604E').backgroundColor('#E8EEE7')
+            .onClick(() => { this.check(); })
+        }
+      }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+}
