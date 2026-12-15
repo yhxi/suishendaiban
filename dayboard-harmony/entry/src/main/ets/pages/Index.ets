@@ -7,10 +7,12 @@ import { TaskStore } from '../sync/TaskStore';
 import { SyncEngine } from '../sync/SyncEngine';
 import { LocalReminders } from '../reminders/LocalReminders';
 import { UpdatePanel } from './UpdatePanel';
+import { TodoDrawer } from './TodoDrawer';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
-  isOverdue, matchingTasks, monthTitle, moveMonth, TaskDay, taskDays, taskDayTitle } from './TaskViews';
+  isOverdue, matchingTasks, monthTitle, moveMonth, TaskDay, taskDays, taskDayTitle,
+  pendingFilterCount, cardDateLabel, browseCardHeight } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates
@@ -21,6 +23,7 @@ enum AppSection {
 struct Index {
   @State private tasks: Todo[] = [];
   @State private page: string = '清单';
+  @State private drawerOpen: boolean = false;
   @State private filter: string = '全部';
   @State private query: string = '';
   @State private today: string = dateKey(new Date());
@@ -92,6 +95,7 @@ struct Index {
   private openWidgetQuick(): void {
     if (!this.signedIn || this.busy || this.editorOpen || !TodoWidget.takeQuickEntry()) { return; }
     this.screen = AppSection.Main;
+    this.drawerOpen = false;
     this.page = '日历';
     this.selectedDay = dateKey(new Date());
     this.quickError = '';
@@ -239,6 +243,7 @@ struct Index {
     this.loading = null;
     this.signedIn = false;
     this.ready = false;
+    this.drawerOpen = false;
     this.tasks = [];
     this.syncState = null;
     this.lastSyncAt = '';
@@ -597,7 +602,7 @@ struct Index {
   private filters() {
     Scroll() {
       Row({ space: 7 }) {
-        ForEach(['全部', '今天', '待完成', '逾期', '紧急', '已完成'], (label: string) => {
+        ForEach(['全部', '今天', '待完成', '逾期', '重要', '紧急', '已完成'], (label: string) => {
           Button(label, { type: ButtonType.Normal }).height(36).borderRadius(10)
             .fontSize(13).padding({ left: 11, right: 11 })
             .fontColor(this.filter === label ? '#FFFFFF' : '#365549')
@@ -745,18 +750,38 @@ struct Index {
   }
 
   @Builder
-  private browseHeader(day: TaskDay, isCard: boolean) {
-    Column({ space: 5 }) {
-      Text(taskDayTitle(day.key)).fontSize(isCard ? 22 : 16).fontWeight(FontWeight.Medium).fontColor('#17392D')
-        .width('100%')
-      Text((day.tasks.length - day.completed).toString() + ' 项待完成 · ' + day.completed.toString() + ' 项已完成')
+  private timelineHeader(day: TaskDay) {
+    Column({ space: 4 }) {
+      Text(taskDayTitle(day.key)).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+      Text((day.tasks.length - day.completed).toString() + ' 项待完成 · 已完成 ' +
+        day.completed.toString() + '/' + day.tasks.length.toString())
         .fontSize(12).fontColor('#526F60').width('100%')
-      if (isCard && day.tasks.length > 0) {
-        Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
-          .width('100%').color('#21614E').style({ strokeWidth: 5 }).margin({ top: 4 })
+    }.width('100%').padding(7)
+  }
+
+  @Builder
+  private browseHeader(day: TaskDay) {
+    Column({ space: 7 }) {
+      if (day.key !== '~') {
+        Text(cardDateLabel(day.key, this.today)).fontSize(13).fontColor('#526F60').width('100%')
+        Text(dayTitle(day.key)).fontSize(31).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+      } else {
+        Text('未设到期日').fontSize(24).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
       }
-    }.width('100%').padding(isCard ? 14 : 7).borderRadius(12)
-      .backgroundColor(isCard ? '#E2EFE5' : Color.Transparent)
+      Row({ space: 8 }) {
+        Text(day.tasks.length === 0 ? '暂无待办' : '已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
+          .fontSize(14).fontColor('#21614E').fontWeight(FontWeight.Medium).layoutWeight(1)
+        if (day.tasks.length > 0) {
+          Text((day.tasks.length - day.completed).toString() + ' 项待完成').fontSize(12).fontColor('#526F60')
+        }
+      }.width('100%')
+      if (day.tasks.length > 0) {
+        Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
+          .width('100%').color('#21614E').style({ strokeWidth: 5 })
+          .accessibilityText('完成进度 ' + day.completed.toString() + ' / ' + day.tasks.length.toString())
+      }
+    }.width('100%').padding({ left: 13, right: 13, top: 12, bottom: 10 })
+      .borderRadius(11).backgroundColor(day.key === this.today ? '#E1EFE4' : '#F2F6F0')
   }
 
   @Builder
@@ -765,7 +790,7 @@ struct Index {
       .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
       .onChange((value: string) => { this.query = value; })
     Row({ space: 6 }) {
-      ForEach(['卡片', '列表'], (label: string) => {
+      ForEach(['卡片', '时间轴'], (label: string) => {
         Button(label, { type: ButtonType.Normal }).height(37).borderRadius(9)
           .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#21614E')
           .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : '#EAF1E9')
@@ -787,26 +812,32 @@ struct Index {
     if (this.browseCards) {
       Swiper() {
         ForEach(this.browseDays(), (day: TaskDay) => {
-          List({ space: 7 }) {
-            ListItem() { this.browseHeader(day, true) }
-            if (day.tasks.length === 0) {
-              ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
-            } else {
-              ForEach(day.tasks, (task: Todo) => {
-                ListItem() { this.taskRow(task) }
-              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
-              }, (task: Todo) => task.id + ':' + task.updatedAt)
-            }
-          }.width('100%').height('100%').padding(7).borderRadius(14).backgroundColor('#EAF1E9').contentEndOffset(64)
-        }, (day: TaskDay) => day.key + ':' + day.tasks.map((task: Todo) => task.id + task.updatedAt).join(','))
-      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(10)
+          Column() {
+            Column({ space: 6 }) {
+              this.browseHeader(day)
+              if (day.tasks.length > 0) {
+                List({ space: 6 }) {
+                  ForEach(day.tasks, (task: Todo) => {
+                    ListItem() { this.taskRow(task) }
+                      .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
+                  }, (task: Todo) => task.id + ':' + task.updatedAt)
+                }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+              }
+            }.width('100%').height(browseCardHeight(day.tasks.length)).constraintSize({ maxHeight: '100%' })
+              .padding(8).borderRadius(15).backgroundColor('#EAF1E9').clip(true)
+          }.width('100%').height('100%').justifyContent(FlexAlign.Start)
+        }, (day: TaskDay) => day.key + ':' + day.completed.toString() + ':' +
+          day.tasks.map((task: Todo) => task.id + task.updatedAt).join(','))
+      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(7)
+        .prevMargin(this.browseDays().length > 1 ? 13 : 0, true)
+        .nextMargin(this.browseDays().length > 1 ? 13 : 0, true)
         .onChange((index: number) => { this.selectBrowseIndex(index); })
     } else {
       Refresh({ refreshing: $$this.refreshing }) {
         List({ space: 7 }) {
           ForEach(this.browseDays(), (day: TaskDay) => {
             ListItemGroup() {
-              ListItem() { this.browseHeader(day, false) }
+              ListItem() { this.timelineHeader(day) }
               if (day.tasks.length === 0) {
                 ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
               } else {
@@ -1004,6 +1035,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.drawerOpen) { this.drawerOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
       this.quickOpen = false;
       return true;
@@ -1035,7 +1067,15 @@ struct Index {
     return '随身待办';
   }
 
-  build() {
+  private showDrawerFilter(value: string): void {
+    this.page = '清单';
+    this.filter = value;
+    this.query = '';
+    this.drawerOpen = false;
+  }
+
+  @Builder
+  private mainContent() {
     Column({ space: 12 }) {
       if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
@@ -1043,6 +1083,11 @@ struct Index {
         this.editor()
       } else {
         Row({ space: 8 }) {
+          if (this.signedIn && this.screen === AppSection.Main) {
+            Button('☰', { type: ButtonType.Normal }).width(42).height(42).fontSize(21).borderRadius(12)
+              .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('打开待办筛选')
+              .enabled(!this.busy).onClick(() => { this.drawerOpen = true; })
+          }
           Text(this.headerTitle()).fontSize(29).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
           Button(this.screen === AppSection.Main ? '设置' : '返回', { type: ButtonType.Normal })
             .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
@@ -1093,5 +1138,25 @@ struct Index {
       }
     }.width('100%').height('100%').padding({ top: 16, bottom: 12, left: 15, right: 15 })
       .backgroundColor('#F2F5EF').alignItems(HorizontalAlign.Start)
+      .accessibilityLevel(this.drawerOpen ? 'no-hide-descendants' : 'auto')
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Start }) {
+      this.mainContent()
+      if (this.drawerOpen) {
+        Row().width('100%').height('100%').backgroundColor('#66153026')
+          .onClick(() => { this.drawerOpen = false; }).accessibilityText('关闭待办筛选')
+        TodoDrawer({
+          selected: this.filter,
+          allCount: pendingFilterCount(this.tasks, '全部', this.today),
+          todayCount: pendingFilterCount(this.tasks, '今天', this.today),
+          overdueCount: pendingFilterCount(this.tasks, '逾期', this.today),
+          importantCount: pendingFilterCount(this.tasks, '重要', this.today),
+          onSelect: (value: string) => { this.showDrawerFilter(value); },
+          onClose: () => { this.drawerOpen = false; }
+        }).width('78%').height('100%').constraintSize({ maxWidth: 340 })
+      }
+    }.width('100%').height('100%')
   }
 }

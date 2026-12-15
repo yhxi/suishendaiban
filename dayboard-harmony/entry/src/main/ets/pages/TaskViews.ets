@@ -102,10 +102,26 @@ export function matchingTasks(tasks: Todo[], filter: string, query: string, toda
       case '待完成': return !task.completedAt;
       case '逾期': return isOverdue(task, today);
       case '紧急': return task.priority === 2 && !task.completedAt;
+      case '重要': return task.priority > 0 && !task.completedAt;
       case '已完成': return !!task.completedAt;
       default: return true;
     }
   });
+}
+
+export function pendingFilterCount(tasks: Todo[], filter: string, today: string): number {
+  return matchingTasks(tasks, filter, '', today).filter((task: Todo) => !task.completedAt).length;
+}
+
+export function cardDateLabel(key: string, today: string): string {
+  if (key === '~') { return '未设到期日'; }
+  const day = fromDateKey(key);
+  const weekday = '日一二三四五六'.charAt(day.getDay());
+  return (key === today ? '今天 · ' : '') + '周' + weekday + ' · ' + day.getFullYear().toString() + '年';
+}
+
+export function browseCardHeight(count: number): number {
+  return count === 0 ? 165 : 132 + Math.min(count, 5) * 74;
 }
 
 export function compareTasks(first: Todo, second: Todo): number {
