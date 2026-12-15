@@ -1,4 +1,4 @@
-﻿param([string]$SmokeDirectory)
+param([string]$SmokeDirectory)
 
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
@@ -1267,6 +1267,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         $date = $first.AddDays($offset)
         $label = [Windows.Controls.TextBlock]::new()
         $label.Text = [string]$date.Day
+        if ($mainView) { $label.FontSize = 15 }
         $label.HorizontalAlignment = 'Center'
         $label.VerticalAlignment = 'Center'
         if ($date.Month -ne $month.Month) { $label.Foreground = New-Brush '#65776E' }

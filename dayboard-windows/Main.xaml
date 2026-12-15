@@ -165,10 +165,10 @@
                             <DockPanel>
                                 <Button x:Name="Submit" DockPanel.Dock="Right" Content="添加" Style="{DynamicResource PrimaryButton}" MinWidth="65"/>
                                 <Button x:Name="CancelEdit" DockPanel.Dock="Right" Content="取消" Visibility="Collapsed" Margin="0,0,5,0"/>
-                                <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注和优先级"/>
+                                <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注、清单、重复与优先级"/>
                                 <Button x:Name="ClearDueDate" DockPanel.Dock="Right" Content="×" Visibility="Collapsed"
                                         Margin="0,0,5,0" Padding="8,4" ToolTip="清除到期日期" AutomationProperties.Name="清除到期日期"/>
-                                <DatePicker x:Name="DueDate" DockPanel.Dock="Right" Language="zh-CN" Width="124" Margin="0,0,6,0"
+                                <DatePicker x:Name="DueDate" DockPanel.Dock="Right" Language="zh-CN" Width="136" Margin="0,0,6,0" Style="{DynamicResource TaskDuePicker}"
                                             VerticalAlignment="Center" SelectedDateFormat="Short" ToolTip="选择到期日期（选填）"
                                             AutomationProperties.Name="到期日期">
                                     <DatePicker.Resources>
@@ -195,45 +195,58 @@
                                     </TextBlock>
                                 </Grid>
                             </DockPanel>
-                            <DockPanel x:Name="TaskDetails" Visibility="Collapsed" Margin="6,8,2,0">
-                                <ComboBox x:Name="TaskList" DockPanel.Dock="Right" Width="105" Margin="6,0,0,0" DisplayMemberPath="name" SelectedValuePath="id" ToolTip="归属清单"/>
-<ComboBox x:Name="TaskRepeat" DockPanel.Dock="Right" Width="88" Margin="6,0,0,0" ToolTip="重复频率">
-    <ComboBoxItem Content="不重复"/><ComboBoxItem Content="每天"/><ComboBoxItem Content="每周"/><ComboBoxItem Content="每月"/>
-</ComboBox>
-<ComboBox x:Name="TaskPriority" DockPanel.Dock="Right" Width="77" Height="31" Margin="6,0,0,0"
-                                          VerticalAlignment="Top" SelectedIndex="0" AutomationProperties.Name="优先级">
-                                    <ComboBoxItem Content="普通"/>
-                                    <ComboBoxItem Content="重要"/>
-                                    <ComboBoxItem Content="紧急"/>
-                                </ComboBox>
-                                <TextBox x:Name="TaskNotes" Height="54" MaxLength="1000" AcceptsReturn="True"
-                                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" ToolTip="任务备注（选填）" AutomationProperties.Name="任务备注"/>
-                            </DockPanel>
+                            <Grid x:Name="TaskDetails" Visibility="Collapsed" Margin="6,8,2,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Background="#FCFEFC" BorderBrush="#CBD9D1" BorderThickness="1" CornerRadius="7">
+                                    <TextBox x:Name="TaskNotes" Height="50" MaxLength="1000" AcceptsReturn="True" Background="Transparent" BorderThickness="0"
+                                             TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" ToolTip="任务备注（选填）" AutomationProperties.Name="任务备注"/>
+                                </Border>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                                    <ComboBox x:Name="TaskPriority" Width="78" Style="{DynamicResource TaskOptionCombo}"
+                                              SelectedIndex="0" ToolTip="优先级" AutomationProperties.Name="优先级">
+                                        <ComboBoxItem Content="普通"/>
+                                        <ComboBoxItem Content="重要"/>
+                                        <ComboBoxItem Content="紧急"/>
+                                    </ComboBox>
+                                    <ComboBox x:Name="TaskRepeat" Width="88" Margin="6,0,0,0" Style="{DynamicResource TaskOptionCombo}"
+                                              ToolTip="重复频率" AutomationProperties.Name="重复频率">
+                                        <ComboBoxItem Content="不重复"/>
+                                        <ComboBoxItem Content="每天"/>
+                                        <ComboBoxItem Content="每周"/>
+                                        <ComboBoxItem Content="每月"/>
+                                    </ComboBox>
+                                    <ComboBox x:Name="TaskList" Width="108" Margin="6,0,0,0" Style="{DynamicResource TaskOptionCombo}"
+                                              DisplayMemberPath="name" SelectedValuePath="id" ToolTip="归属清单" AutomationProperties.Name="归属清单"/>
+                                </StackPanel>
+                            </Grid>
                             </StackPanel>
                         </Border>
-                        <Grid Grid.Row="3">
+                        <Grid x:Name="CalendarTaskLayout" Grid.Row="3">
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="11*"/>
+                                <ColumnDefinition Width="9*"/>
                             </Grid.ColumnDefinitions>
-                            <ScrollViewer x:Name="MainCalendarPanel" Visibility="Collapsed" Width="286" Margin="0,0,14,0"
+                            <ScrollViewer x:Name="MainCalendarPanel" Visibility="Collapsed" Margin="0,0,16,0"
                                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                 <Border Background="#F5F9F6" BorderBrush="#DDE7E1" BorderThickness="1" CornerRadius="12"
-                                        Padding="10" VerticalAlignment="Top">
+                                        Padding="13" VerticalAlignment="Top">
                                     <StackPanel>
-                                        <DockPanel Margin="0,0,0,7">
+                                        <DockPanel Margin="0,0,0,12">
                                             <Button x:Name="MainPrevMonth" DockPanel.Dock="Left" Content="‹" Padding="8,3" AutomationProperties.Name="上个月"/>
                                             <Button x:Name="MainNextMonth" DockPanel.Dock="Right" Content="›" Padding="8,3" AutomationProperties.Name="下个月"/>
                                             <Button x:Name="MainCurrentMonth" DockPanel.Dock="Right" Content="今天" Padding="7,3" Margin="0,0,4,0"/>
-                                            <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"/>
+                                            <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold"/>
                                         </DockPanel>
-                                        <UniformGrid Columns="7" TextBlock.Foreground="#546B60" TextBlock.FontSize="12">
+                                        <UniformGrid Columns="7" TextBlock.Foreground="#546B60" TextBlock.FontSize="13">
                                             <TextBlock Text="一" TextAlignment="Center"/><TextBlock Text="二" TextAlignment="Center"/>
                                             <TextBlock Text="三" TextAlignment="Center"/><TextBlock Text="四" TextAlignment="Center"/>
                                             <TextBlock Text="五" TextAlignment="Center"/><TextBlock Text="六" TextAlignment="Center"/>
                                             <TextBlock Text="日" TextAlignment="Center"/>
                                         </UniformGrid>
-                                        <UniformGrid x:Name="CalendarDays" Columns="7" Rows="6" Height="220" Margin="0,3"/>
+                                        <UniformGrid x:Name="CalendarDays" Columns="7" Rows="6" Height="270" Margin="0,6,0,8"/>
                                         <TextBlock x:Name="CalendarDetails" Foreground="#465F53" FontSize="11" TextWrapping="Wrap"/>
                                         <Border Margin="0,12,0,0" Padding="10" Background="#EAF2EE" CornerRadius="8">
                                             <StackPanel>
@@ -244,7 +257,19 @@
                                     </StackPanel>
                                 </Border>
                             </ScrollViewer>
-                            <DockPanel Grid.Column="1">
+                            <DockPanel x:Name="TaskResultsPane">
+                                <DockPanel.Style>
+                                    <Style TargetType="DockPanel">
+                                        <Setter Property="Grid.Column" Value="0"/>
+                                        <Setter Property="Grid.ColumnSpan" Value="2"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Visibility, ElementName=MainCalendarPanel}" Value="Visible">
+                                                <Setter Property="Grid.Column" Value="1"/>
+                                                <Setter Property="Grid.ColumnSpan" Value="1"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </DockPanel.Style>
                                 <TextBlock x:Name="CalendarSelectionSummary" DockPanel.Dock="Top" Visibility="Collapsed"
                                            FontSize="14" FontWeight="SemiBold" Margin="4,1,4,8" TextWrapping="Wrap"/>
                                 <Grid>
