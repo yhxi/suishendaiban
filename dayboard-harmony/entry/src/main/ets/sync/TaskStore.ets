@@ -10,6 +10,7 @@ export interface PendingChange {
   fields: TaskFields;
   completed?: boolean;
   restored?: Todo;
+  rejectionStatus?: number;
 }
 
 interface TaskDocument {
@@ -17,6 +18,7 @@ interface TaskDocument {
   tasks: Todo[];
   pending: PendingChange[];
   lastSyncAt?: string;
+  revision?: number;
 }
 
 export class TaskStore {
@@ -54,8 +56,47 @@ export class TaskStore {
     return this.document.lastSyncAt ?? '';
   }
 
+  get failedCount(): number {
+    return this.document.pending.filter((change: PendingChange) => change.rejectionStatus !== undefined).length;
+  }
+
+  get revision(): number {
+    return this.document.revision ?? -1;
+  }
+
   next(): PendingChange | undefined {
-    return this.document.pending[0];
+    const blocked = new Set<string>();
+    for (const change of this.document.pending) {
+      if (change.rejectionStatus !== undefined) {
+        blocked.add(change.taskId);
+      } else if (!blocked.has(change.taskId)) {
+        return change;
+      }
+    }
+    return undefined;
+  }
+
+  reject(change: PendingChange, status: number): void {
+    if (this.next() !== change) {
+      throw new Error('Queue changed');
+    }
+    const rejected: PendingChange = {
+      kind: change.kind, taskId: change.taskId, time: change.time, fields: change.fields,
+      completed: change.completed, restored: change.restored, rejectionStatus: status
+    };
+    const pending = this.document.pending.map((item: PendingChange) => item === change ? rejected : item);
+    this.persist(this.document.tasks, pending);
+  }
+
+  retryFailed(): void {
+    const pending = this.document.pending.map((change: PendingChange): PendingChange => {
+      if (change.rejectionStatus === undefined) { return change; }
+      return {
+        kind: change.kind, taskId: change.taskId, time: change.time, fields: change.fields,
+        completed: change.completed, restored: change.restored
+      };
+    });
+    this.persist(this.document.tasks, pending);
   }
 
   enqueue(change: PendingChange): void {
@@ -63,14 +104,15 @@ export class TaskStore {
   }
 
   accept(snapshot: Snapshot, confirmed?: PendingChange): void {
-    if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision)) {
+    if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision < this.revision) {
       throw new Error('服务器数据格式有误。');
     }
     if (confirmed && this.next() !== confirmed) {
       throw new Error('本机上传队列已变化。');
     }
-    this.persist(snapshot.tasks, confirmed ? this.document.pending.slice(1) : this.document.pending,
-      new Date().toISOString());
+    const pending = confirmed ? this.document.pending.filter((item: PendingChange) => item !== confirmed)
+      : this.document.pending;
+    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision);
   }
 
   visible(): Todo[] {
@@ -111,8 +153,10 @@ export class TaskStore {
       Date.parse(second.createdAt) - Date.parse(first.createdAt));
   }
 
-  private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt): void {
-    const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt };
+  private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
+    revision: number = this.revision): void {
+    const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
+      revision: revision >= 0 ? revision : undefined };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

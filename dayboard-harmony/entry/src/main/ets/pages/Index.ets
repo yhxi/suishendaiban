@@ -1,9 +1,11 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
-import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, Todo,
+import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields } from '../sync/Cloud';
 import { TodoWidget } from '../widget/TodoWidget';
-import { PendingChange, TaskStore } from '../sync/TaskStore';
+import { TaskStore } from '../sync/TaskStore';
+import { SyncEngine } from '../sync/SyncEngine';
+import { LocalReminders } from '../reminders/LocalReminders';
 import { UpdatePanel } from './UpdatePanel';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
@@ -35,6 +37,9 @@ struct Index {
   @State private editorDate: string = '';
   @State private showDatePicker: boolean = false;
   @State private editorError: string = '';
+  @State private editorReminder: string = '';
+  @State private pickerReminder: boolean = false;
+  @State private reminderMessage: string = '';
   @State private username: string = '';
   @State private password: string = '';
   @State private signedIn: boolean = false;
@@ -44,6 +49,7 @@ struct Index {
   @State private refreshing: boolean = false;
   @State private ready: boolean = false;
   @State private pending: number = 0;
+  @State private failed: number = 0;
   @State private lastSyncAt: string = '';
   @State private syncState: SyncState | null = null;
   @State private undoTask: Todo | null = null;
@@ -54,6 +60,8 @@ struct Index {
   private cloud: Cloud | null = null;
   private clock: number = -1;
   private store: TaskStore | null = null;
+  private reminders: LocalReminders | null = null;
+  private reminderApplying: boolean = false;
   private original: Todo | null = null;
   private loading: Promise<void> | null = null;
   private holidays: HolidayCalendar | null = null;
@@ -116,6 +124,8 @@ struct Index {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const store = new TaskStore(context.filesDir, session.accountId);
     this.store = store;
+    this.reminders = new LocalReminders(context, session.accountId);
+    this.reminderMessage = '';
     this.cloud = new Cloud(session.token);
     this.loading = null;
     this.username = session.username;
@@ -130,9 +140,11 @@ struct Index {
   private display(store: TaskStore): void {
     this.tasks = store.visible();
     this.pending = store.pendingCount;
+    this.failed = store.failedCount;
     this.lastSyncAt = store.lastSyncAt;
     this.ready = true;
     this.updateWidget();
+    this.reconcileReminders();
   }
 
   private updateWidget(): void {
@@ -144,40 +156,22 @@ struct Index {
   }
 
   private async sync(cloud: Cloud, store: TaskStore): Promise<void> {
-    let snapshot: Snapshot | undefined;
-    if (!store.next()) {
-      snapshot = await cloud.tasks();
+    await SyncEngine.run(cloud, store, () => this.cloud === cloud, (state: SyncState | null) => {
       if (this.cloud !== cloud) { return; }
-      this.syncState = snapshot;
-      store.accept(snapshot);
+      this.syncState = state;
       this.display(store);
-    }
-    let change = store.next();
-    while (change) {
-      if (change.kind === 'add') {
-        snapshot = await cloud.add(change.taskId, change.fields);
-      } else if (change.kind === 'complete') {
-        snapshot = await cloud.toggle(change.taskId, !!change.completed);
-      } else if (change.kind === 'remove') {
-        snapshot = await cloud.remove(change.taskId);
-      } else if (change.kind === 'restore') {
-        snapshot = await cloud.restore(change.taskId);
-      } else {
-        snapshot = await cloud.edit(change.taskId, change.fields);
+    });
+    if (this.cloud === cloud) { this.uploadError = ''; }
+  }
+
+  private reconcileReminders(): void {
+    const reminders = this.reminders;
+    if (!reminders || this.reminderApplying || !this.signedIn) { return; }
+    reminders.reconcileAll(this.tasks).catch((error: Error) => {
+      if (this.reminders === reminders) {
+        this.reminderMessage = error.message || '无法更新系统日历提醒。';
       }
-      if (this.cloud !== cloud) { return; }
-      this.syncState = snapshot;
-      store.accept(snapshot, change);
-      this.display(store);
-      change = store.next();
-    }
-    this.uploadError = '';
-    if (snapshot) {
-      const revision = snapshot.revision;
-      cloud.seen(revision).then((seen: SyncState) => {
-        if (this.cloud === cloud && this.syncState?.revision === revision) { this.syncState = seen; }
-      }).catch(() => {});
-    }
+    });
   }
 
   private async refresh(manual: boolean = false): Promise<void> {
@@ -240,6 +234,8 @@ struct Index {
   private resetAccount(): void {
     this.cloud = null;
     this.store = null;
+    this.reminders = null;
+    this.reminderMessage = '';
     this.loading = null;
     this.signedIn = false;
     this.ready = false;
@@ -257,6 +253,7 @@ struct Index {
     this.filter = '全部';
     this.page = '清单';
     this.pending = 0;
+    this.failed = 0;
     this.syncAuthRequired = false;
     this.uploadError = '';
     this.original = null;
@@ -269,9 +266,15 @@ struct Index {
     }
     this.busy = true;
     try {
+      const reminders = this.reminders;
       await clearSession();
       this.resetAccount();
       this.message = '';
+      try {
+        await reminders?.clearAll();
+      } catch (_) {
+        this.message = '已退出登录；部分提醒未能取消，请在系统日历确认。';
+      }
       await cloud.signOut().catch(() => {});
     } catch (_) {
       this.message = '无法清除本机登录状态，请重试。';
@@ -287,6 +290,8 @@ struct Index {
     this.editorPriority = task?.priority ?? 0;
     this.editorDate = task ? task.dueDate ?? '' : this.page === '日历' ? this.selectedDay : '';
     this.showDatePicker = false;
+    this.pickerReminder = false;
+    this.editorReminder = task ? (this.reminders?.timeFor(task.id) ?? '') : '';
     this.editorError = '';
     this.editorOpen = true;
   }
@@ -297,12 +302,14 @@ struct Index {
     return null;
   }
 
-  private addLocal(store: TaskStore, fields: TaskFields): void {
-    store.enqueue({ kind: 'add', taskId: util.generateRandomUUID(), time: new Date().toISOString(), fields: fields });
+  private addLocal(store: TaskStore, fields: TaskFields): string {
+    const id = util.generateRandomUUID();
+    store.enqueue({ kind: 'add', taskId: id, time: new Date().toISOString(), fields: fields });
     if (this.page === '清单') {
       this.filter = '全部';
       this.query = '';
     }
+    return id;
   }
 
   private saveQuick(): void {
@@ -327,20 +334,38 @@ struct Index {
     this.quickOpen = false;
   }
 
-  private saveTask(): void {
+  private pickerDate(time: string): Date {
+    const date = this.editorDate ? fromDateKey(this.editorDate) : new Date();
+    const parts = (time || '09:00').split(':');
+    date.setHours(Number(parts[0]), Number(parts[1]), 0, 0);
+    return date;
+  }
+
+  private async saveTask(): Promise<void> {
     const store = this.store;
     const title = this.editorTitle.trim();
-    if (!store || this.busy) {
-      return;
-    }
+    if (!store || this.busy) { return; }
     if (!title) {
       this.editorError = '请输入待办标题。';
       return;
     }
-    const fields: TaskFields = {
-      title: title, dueDate: this.editorDate || null, notes: this.editorNotes.trim(), priority: this.editorPriority
-    };
     const original = this.original;
+    const reminders = this.reminders;
+    const dueDate = this.editorDate || null;
+    const reminder = dueDate && !original?.completedAt ? this.editorReminder : '';
+    const previousReminder = original ? reminders?.timeFor(original.id) ?? '' : '';
+    const schedulingChange = reminder !== previousReminder ||
+      (!!reminder && dueDate !== (original?.dueDate ?? null));
+    if (reminder && schedulingChange && this.pickerDate(reminder).getTime() <= Date.now()) {
+      this.editorError = '请选择晚于现在的提醒时间，或关闭提醒。';
+      return;
+    }
+    const fields: TaskFields = {
+      title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority
+    };
+    this.busy = true;
+    this.reminderApplying = true;
+    let taskId = original?.id ?? '';
     try {
       const time = new Date().toISOString();
       if (original) {
@@ -349,20 +374,34 @@ struct Index {
         if (original.dueDate !== fields.dueDate) { changes.dueDate = fields.dueDate; }
         if ((original.notes ?? '') !== fields.notes) { changes.notes = fields.notes; }
         if (original.priority !== fields.priority) { changes.priority = fields.priority; }
-        if (Object.keys(changes).length === 0) {
-          this.editorOpen = false;
-          return;
+        if (Object.keys(changes).length) {
+          store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
         }
-        store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
       } else {
-        this.addLocal(store, fields);
+        taskId = this.addLocal(store, fields);
         this.quickTitle = '';
       }
       this.display(store);
       this.editorOpen = false;
-      this.refresh();
+      this.reminderMessage = '';
+      if (reminders && schedulingChange && !original?.completedAt) {
+        try {
+          if (reminder) {
+            await reminders.set(taskId, title, dueDate, reminder);
+          } else {
+            await reminders.clear(taskId);
+          }
+        } catch (error) {
+          this.reminderMessage = '待办已保存；' + ((error as Error).message || '提醒未能更新。');
+        }
+      }
     } catch (_) {
       this.editorError = '未能写入手机存储，待办仍在编辑框中，请重试。';
+    } finally {
+      this.reminderApplying = false;
+      this.busy = false;
+      this.reconcileReminders();
+      this.refresh();
     }
   }
 
@@ -415,6 +454,9 @@ struct Index {
 
   private syncLabel(): string {
     if (this.syncAuthRequired) { return '云端登录已过期 · 点此重新登录'; }
+    if (this.failed > 0) {
+      return '已存手机 · ' + this.failed.toString() + ' 项未上传';
+    }
     if (this.pending > 0) {
       return '已存手机 · ' + this.pending.toString() + ' 项待上传' +
         (this.uploadError ? ' · 稍后自动重试' : '');
@@ -440,7 +482,24 @@ struct Index {
   private syncBar() {
     Row({ space: 6 }) {
       Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor('#526F60')
-      Text(this.lastSyncLabel()).fontSize(11).fontColor('#526F60')
+      if (this.failed > 0) {
+        Button('重试', { type: ButtonType.Normal }).height(29).fontSize(11)
+          .backgroundColor('#EAF1E9').fontColor('#21614E').enabled(!this.busy && !this.syncAuthRequired)
+          .onClick(() => {
+            try {
+              const store = this.store;
+              if (store) {
+                store.retryFailed();
+                this.display(store);
+                this.refresh(true);
+              }
+            } catch (_) {
+              this.uploadError = '无法更新本机上传队列';
+            }
+          })
+      } else {
+        Text(this.lastSyncLabel()).fontSize(11).fontColor('#526F60')
+      }
     }.width('100%').padding({ left: 3, right: 3, top: 2, bottom: 2 })
       .onClick(() => {
         if (this.syncAuthRequired) { this.screen = AppSection.Account; } else { this.refresh(true); }
@@ -855,12 +914,42 @@ struct Index {
             })
           if (this.editorDate) {
             Button('清除', { type: ButtonType.Normal }).fontColor('#526F60').backgroundColor('#FFFFFF')
-              .onClick(() => { this.editorDate = ''; this.showDatePicker = false; })
+              .onClick(() => { this.editorDate = ''; this.editorReminder = ''; this.showDatePicker = false; this.pickerReminder = false; })
           }
         }.width('100%')
         if (this.showDatePicker) {
           DatePicker({ selected: fromDateKey(this.editorDate || this.today) })
             .onDateChange((date: Date) => { this.editorDate = dateKey(date); })
+        }
+        if (!this.original?.completedAt) {
+          Row({ space: 8 }) {
+            Text('到点提醒').layoutWeight(1).fontSize(13).fontColor('#526F60')
+            Button(this.editorReminder || '不提醒', { type: ButtonType.Normal }).height(36)
+              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!!this.editorDate && !this.busy)
+              .onClick(() => {
+                this.showDatePicker = false;
+                this.pickerReminder = !this.pickerReminder;
+              })
+            if (this.editorReminder) {
+              Button('取消提醒', { type: ButtonType.Normal }).fontSize(12).backgroundColor('#FFFFFF')
+                .fontColor('#526F60').onClick(() => { this.editorReminder = ''; this.pickerReminder = false; })
+            }
+          }.width('100%')
+          Text(this.editorDate ? '仅这台手机提醒一次，经系统日历发出。' : '先选择到期日期，再设置提醒时间。')
+            .fontColor('#526F60').fontSize(12).width('100%')
+          if (this.pickerReminder) {
+            TimePicker({ selected: this.pickerDate(this.editorReminder) })
+              .useMilitaryTime(true).height(150)
+              .onChange((value: TimePickerResult) => {
+                this.editorReminder = (value.hour ?? 9).toString().padStart(2, '0') + ':' +
+                  (value.minute ?? 0).toString().padStart(2, '0');
+              })
+            Button('确认时间', { type: ButtonType.Normal }).height(36).backgroundColor('#21614E')
+              .onClick(() => {
+                if (!this.editorReminder) { this.editorReminder = '09:00'; }
+                this.pickerReminder = false;
+              })
+          }
         }
         if (this.editorError) {
           Text(this.editorError).fontSize(13).fontColor('#9A3C2A').width('100%')
@@ -967,6 +1056,13 @@ struct Index {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
           this.syncBar()
+          if (this.reminderMessage) {
+            Row({ space: 6 }) {
+              Text(this.reminderMessage).fontSize(12).fontColor('#9A3C2A').layoutWeight(1)
+              Button('知道了', { type: ButtonType.Normal }).height(29).fontSize(11)
+                .backgroundColor('#FFFFFF').fontColor('#526F60').onClick(() => { this.reminderMessage = ''; })
+            }.width('100%')
+          }
           if (this.undoTask) {
             Row({ space: 8 }) {
               Text('已删除待办').fontSize(13).fontColor('#214839').layoutWeight(1)

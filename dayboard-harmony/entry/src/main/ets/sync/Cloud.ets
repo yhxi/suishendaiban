@@ -95,6 +95,31 @@ export async function clearSession(): Promise<void> {
   await asset.remove(sessionQuery());
 }
 
+interface RejectionBody {
+  message?: string;
+}
+
+function hasRejectionBody(body: string | null | undefined): boolean {
+  if (!body) { return false; }
+  try {
+    const value = JSON.parse(body) as RejectionBody;
+    return typeof value?.message === 'string' && value.message.length > 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+export class CloudHttpError extends Error {
+  readonly status: number;
+  readonly reportedByService: boolean;
+
+  constructor(status: number, reportedByService: boolean) {
+    super('HTTP ' + status.toString());
+    this.status = status;
+    this.reportedByService = reportedByService;
+  }
+}
+
 export class Cloud {
   private token: string;
 
@@ -130,7 +155,7 @@ export class Cloud {
       }
       const json = response.toString();
       if (response.statusCode !== 200 || !json) {
-        throw new Error('服务器未确认操作（HTTP ' + response.statusCode.toString() + '）。');
+        throw new CloudHttpError(response.statusCode, hasRejectionBody(json));
       }
       return json;
     } finally {

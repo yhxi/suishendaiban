@@ -11,6 +11,10 @@
     {
       "name": "today_todo_description",
       "value": "查看今日待办与快速新建"
+    },
+    {
+      "name": "reminder_calendar_reason",
+      "value": "将你选择的待办提醒添加到本机日历"
     }
   ]
 }

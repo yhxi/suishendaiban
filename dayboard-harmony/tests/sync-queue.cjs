@@ -1,0 +1,96 @@
+// Run: node tests/sync-queue.cjs <path-to-SDK-typescript.js>
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(path.resolve(process.argv[2]));
+const files = new Map();
+class ArkEncoder { encodeInto(s) { return new TextEncoder().encode(s); } }
+const modules = {
+  '@kit.ArkTS': { util: { TextEncoder: ArkEncoder } },
+  '@kit.CoreFileKit': { fileIo: {
+    accessSync: p => files.has(p), readTextSync: p => files.get(p),
+    openSync: p => ({ fd: p }),
+    writeSync: (p, bytes) => { files.set(p, Buffer.from(bytes).toString()); return bytes.byteLength; },
+    fsyncSync: () => {}, closeSync: () => {},
+    renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+    OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 }
+  } },
+  '@kit.AssetStoreKit': {}, '@kit.RemoteCommunicationKit': {}
+};
+function compile(name) {
+  const location = path.join(__dirname, '../entry/src/main/ets/sync', name + '.ets');
+  const src = fs.readFileSync(location, 'utf8');
+  const output = ts.transpileModule(src, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  const exports = {};
+  new Function('require', 'exports', output)(id => modules[id], exports);
+  modules['./' + name] = exports;
+  return exports;
+}
+const { CloudHttpError } = compile('Cloud');
+const { TaskStore } = compile('TaskStore');
+const { SyncEngine } = compile('SyncEngine');
+const account = '00000000-0000-0000-0000-000000000001';
+const row = (id, title) => ({
+  id, title, dueDate: null, notes: '', priority: 0, createdAt: '2026-01-01T00:00:00Z', updatedAt: '', completedAt: null
+});
+const change = (taskId, title, kind = 'add') => ({ taskId, kind, fields: { title }, time: '2026-01-01T00:00:00Z' });
+const snap = (revision, tasks) => ({ revision, tasks, windows: null, harmony: null });
+(async () => {
+  files.set('/mock/tasks-' + account + '.json', JSON.stringify({
+    version: 1, tasks: [], pending: [change('a', 'A'), change('a', 'Amend', 'edit'), change('b', 'B')]
+  }));
+  let store = new TaskStore('/mock', account);
+  let tasks = [], rev = 0, firstAck = true, aAllowed = false;
+  const attempts = [];
+  const api = {
+    add: async (id, fields) => {
+      attempts.push(id);
+      if (id === 'a' && !aAllowed) throw new CloudHttpError(409, true);
+      tasks = tasks.concat(row(id, fields.title));
+      return snap(++rev, tasks);
+    },
+    edit: async (id, fields) => {
+      attempts.push(id + ' edit');
+      tasks = tasks.map(t => t.id === id ? row(id, fields.title) : t);
+      return snap(++rev, tasks);
+    },
+    tasks: async () => snap(rev, tasks),
+    seen: async wanted => {
+      if (firstAck) {
+        firstAck = false;
+        tasks = tasks.concat(row('c', 'C'));
+        return { revision: ++rev, harmony: { revision: wanted }, windows: { revision: rev } };
+      }
+      return { revision: rev, harmony: { revision: rev }, windows: { revision: rev } };
+    }
+  };
+  const seen = state => { if (state) assert.equal(state.revision, store.revision); };
+  await SyncEngine.run(api, store, () => true, seen);
+  assert.deepEqual(attempts, ['a', 'b']);
+  assert.equal(store.failedCount, 1);
+  assert.equal(store.pendingCount, 2);
+  assert.equal(store.revision, 2);
+  assert.equal(store.visible().find(t => t.id === 'a').title, 'Amend');
+  store = new TaskStore('/mock', account);
+  assert.equal(store.failedCount, 1);
+  assert.equal(store.next(), undefined);
+  assert.equal(store.revision, 2);
+  store.retryFailed();
+  aAllowed = true;
+  await SyncEngine.run(api, store, () => true, seen);
+  assert.deepEqual(attempts, ['a', 'b', 'a', 'a edit']);
+  assert.equal(store.pendingCount, 0);
+  assert.equal(tasks.find(t => t.id === 'a').title, 'Amend');
+  store.enqueue(change('z', 'Z'));
+  for (const error of [new CloudHttpError(429, true), new CloudHttpError(503, true),
+    new CloudHttpError(404, false), new Error('offline')]) {
+    await assert.rejects(() => SyncEngine.run({ ...api, add: async () => { throw error; } },
+      store, () => true, seen), e => e === error);
+    assert.equal(store.failedCount, 0);
+    assert.equal(store.next().taskId, 'z');
+  }
+  assert.throws(() => store.accept(snap(0, [])));
+  console.log('PASS: v1 migration, retained optimistic changes, same-ID ordering, independent flush, restart, retry, ack race, transient errors, stale snapshot');
+})().catch(error => { console.error(error); process.exitCode = 1; });
