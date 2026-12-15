@@ -7,3 +7,5 @@ Windows 和 HarmonyOS 登录同一账号后共享待办，每个账号有独立�
 生产环境将 todo_service:create_application 作为 WSGI 应用工厂运行，STATE_DIRECTORY 指向服务可写的数据目录。升级时保留旧 tasks.sqlite3 备份。已配置的旧授权证明仅用于将旧工作区导入登录账号，任务接口要求账号会话。
 
 在本地运行 python -B smoke_todo.py 并指定一个空的临时目录，可以在隔离数据库中验证账号隔离、新增、勾选、会话退出、旧数据导入和两端确认。
+
+鸿蒙 v0.2.5 新增账户授权的 `DELETE /v1/tasks/{id}` 和 `POST /v1/tasks/{id}/restore`，成功返回完整清单。删除标记不出现在旧客户端的清单中；旧客户端补传同 ID 的编辑或导入不会复活任务。部署新版服务前备份数据库及原服务文件，并先运行 `python smoke_todo.py`。请先升级服务再分发新版 HAP。

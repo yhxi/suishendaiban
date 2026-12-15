@@ -1,1 +1,16 @@
-{ "string": [{ "name": "entry_desc", "value": "查看和同步随身待办" }] }
+{
+  "string": [
+    {
+      "name": "entry_desc",
+      "value": "查看和同步随身待办"
+    },
+    {
+      "name": "today_todo_name",
+      "value": "今日待办"
+    },
+    {
+      "name": "today_todo_description",
+      "value": "查看今日待办与快速新建"
+    }
+  ]
+}

@@ -96,6 +96,9 @@ class Workspace:
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, dueDate TEXT,
                     completedAt TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS deleted_tasks (
+                    id TEXT PRIMARY KEY, deletedAt TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS clients (
                     platform TEXT PRIMARY KEY, revision INTEGER NOT NULL, checkedAt TEXT NOT NULL
                 );
@@ -128,7 +131,7 @@ class Workspace:
         if include_tasks:
             snapshot["tasks"] = [
                 dict(row) for row in db.execute(
-                    "SELECT * FROM tasks ORDER BY completedAt IS NOT NULL, createdAt DESC, id"
+                    "SELECT * FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks) ORDER BY completedAt IS NOT NULL, createdAt DESC, id"
                 )
             ]
         return snapshot
@@ -143,7 +146,7 @@ class Workspace:
         with self.transaction(write=True) as db:
             current = db.execute("SELECT * FROM tasks WHERE id = ?", (identifier,)).fetchone()
             if not current:
-                if db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] >= 3000:
+                if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] >= 3000:
                     raise ApiError("409 Conflict", "测试工作区已达到任务数量上限。")
                 timestamp = now()
                 db.execute("INSERT INTO tasks VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
@@ -159,6 +162,9 @@ class Workspace:
             current = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id(identifier),)).fetchone()
             if not current:
                 raise ApiError("404 Not Found", "这条待办不存在。")
+            if db.execute("SELECT 1 FROM deleted_tasks WHERE id = ?", (identifier,)).fetchone():
+                # Acknowledge queued edits from older clients without resurrecting deleted tasks.
+                return self.snapshot(db, include_tasks=True)
             title = data.get("title", current["title"])
             due_date = data.get("dueDate", current["dueDate"])
             done = data.get("completed", current["completedAt"] is not None)
@@ -171,6 +177,24 @@ class Workspace:
                 completed = (current["completedAt"] or timestamp) if done else None
                 db.execute("UPDATE tasks SET title=?, dueDate=?, completedAt=?, updatedAt=?, notes=?, priority=? WHERE id=?",
                            (title, due_date, completed, timestamp, notes, priority, identifier))
+                db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
+            return self.snapshot(db, include_tasks=True)
+
+    def set_deleted(self, identifier, deleted):
+        identifier = task_id(identifier)
+        with self.transaction(write=True) as db:
+            if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (identifier,)).fetchone():
+                raise ApiError("404 Not Found", "\u5f85\u529e\u4e0d\u5b58\u5728\u3002")
+            if deleted:
+                change = db.execute("INSERT OR IGNORE INTO deleted_tasks VALUES (?, ?)", (identifier, now()))
+            else:
+                change = db.execute("DELETE FROM deleted_tasks WHERE id = ?", (identifier,))
+                if change.rowcount and db.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)"
+                ).fetchone()[0] > 3000:
+                    raise ApiError("409 Conflict", "\u6e05\u5355\u5df2\u6ee1\uff0c\u65e0\u6cd5\u6062\u590d\u5f85\u529e\u3002")
+            if change.rowcount:
+                db.execute("UPDATE tasks SET updatedAt = ? WHERE id = ?", (now(), identifier))
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
@@ -193,7 +217,7 @@ class Workspace:
         with self.transaction(write=True) as db:
             changes = db.total_changes
             db.executemany("INSERT OR IGNORE INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
-            if db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] > 3000:
+            if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] > 3000:
                 raise ApiError("409 Conflict", "合并后待办数量超出工作区上限。")
             if db.total_changes > changes:
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
@@ -343,6 +367,10 @@ def create_application(path=None, token_hash=None):
                     result = workspace.create(read_body(environ))
                 elif path == "/v1/tasks/merge" and method == "POST":
                     result = workspace.merge(read_body(environ, limit=1024 * 1024))
+                elif re.fullmatch(r"/v1/tasks/[^/]+", path) and method == "DELETE":
+                    result = workspace.set_deleted(path.rsplit("/", 1)[1], deleted=True)
+                elif re.fullmatch(r"/v1/tasks/[^/]+/restore", path) and method == "POST":
+                    result = workspace.set_deleted(path.split("/")[3], deleted=False)
                 elif path.startswith("/v1/tasks/") and method == "PATCH":
                     result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ))
                 elif path == "/v1/sync/ack" and method == "POST":

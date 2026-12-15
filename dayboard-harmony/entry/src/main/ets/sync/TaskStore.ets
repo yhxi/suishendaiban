@@ -4,17 +4,19 @@ import { fileIo } from '@kit.CoreFileKit';
 import { Snapshot, Todo, TaskFields } from './Cloud';
 
 export interface PendingChange {
-  kind: 'add' | 'edit' | 'complete';
+  kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore';
   taskId: string;
   time: string;
   fields: TaskFields;
   completed?: boolean;
+  restored?: Todo;
 }
 
 interface TaskDocument {
   version: number;
   tasks: Todo[];
   pending: PendingChange[];
+  lastSyncAt?: string;
 }
 
 export class TaskStore {
@@ -48,6 +50,10 @@ export class TaskStore {
     return this.document.pending.length;
   }
 
+  get lastSyncAt(): string {
+    return this.document.lastSyncAt ?? '';
+  }
+
   next(): PendingChange | undefined {
     return this.document.pending[0];
   }
@@ -63,7 +69,8 @@ export class TaskStore {
     if (confirmed && this.next() !== confirmed) {
       throw new Error('本机上传队列已变化。');
     }
-    this.persist(snapshot.tasks, confirmed ? this.document.pending.slice(1) : this.document.pending);
+    this.persist(snapshot.tasks, confirmed ? this.document.pending.slice(1) : this.document.pending,
+      new Date().toISOString());
   }
 
   visible(): Todo[] {
@@ -72,6 +79,14 @@ export class TaskStore {
       tasks.set(task.id, task);
     }
     for (const change of this.document.pending) {
+      if (change.kind === 'remove') {
+        tasks.delete(change.taskId);
+        continue;
+      }
+      if (change.kind === 'restore') {
+        if (!tasks.has(change.taskId) && change.restored) { tasks.set(change.taskId, change.restored); }
+        continue;
+      }
       const original = tasks.get(change.taskId);
       const fields = change.fields;
       if (!original && change.kind === 'add') {
@@ -96,8 +111,8 @@ export class TaskStore {
       Date.parse(second.createdAt) - Date.parse(first.createdAt));
   }
 
-  private persist(tasks: Todo[], pending: PendingChange[]): void {
-    const document: TaskDocument = { version: 1, tasks: tasks, pending: pending };
+  private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt): void {
+    const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

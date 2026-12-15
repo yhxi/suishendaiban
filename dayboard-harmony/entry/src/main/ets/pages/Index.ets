@@ -1,7 +1,8 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, Todo,
-  TaskFields } from '../sync/Cloud';
+  SyncState, TaskFields } from '../sync/Cloud';
+import { TodoWidget } from '../widget/TodoWidget';
 import { PendingChange, TaskStore } from '../sync/TaskStore';
 import { UpdatePanel } from './UpdatePanel';
 import { installedVersion } from '../sync/Updates';
@@ -43,6 +44,10 @@ struct Index {
   @State private refreshing: boolean = false;
   @State private ready: boolean = false;
   @State private pending: number = 0;
+  @State private lastSyncAt: string = '';
+  @State private syncState: SyncState | null = null;
+  @State private undoTask: Todo | null = null;
+  private undoTimer: number = -1;
   @State private syncAuthRequired: boolean = false;
   @State private uploadError: string = '';
   @State private message: string = '';
@@ -54,6 +59,7 @@ struct Index {
   private holidays: HolidayCalendar | null = null;
 
   async aboutToAppear(): Promise<void> {
+    TodoWidget.onQuickEntry = () => { this.openWidgetQuick(); };
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
       this.holidays = new HolidayCalendar(context.resourceManager.getRawFileContentSync('holidays-cn.json'));
@@ -68,11 +74,29 @@ struct Index {
         this.refresh();
       } catch (_) {
         this.message = '无法读取本机待办，请重试登录。';
+        TodoWidget.update(context, []);
       }
+    } else {
+      TodoWidget.update(context, []);
     }
   }
 
+  private openWidgetQuick(): void {
+    if (!this.signedIn || this.busy || this.editorOpen || !TodoWidget.takeQuickEntry()) { return; }
+    this.screen = AppSection.Main;
+    this.page = '日历';
+    this.selectedDay = dateKey(new Date());
+    this.quickError = '';
+    this.quickOpen = true;
+  }
+
+  aboutToDisappear(): void {
+    TodoWidget.onQuickEntry = null;
+    clearTimeout(this.undoTimer);
+  }
+
   onPageShow(): void {
+    this.openWidgetQuick();
     this.today = dateKey(new Date());
     if (this.clock < 0) {
       this.clock = setInterval(() => {
@@ -96,6 +120,8 @@ struct Index {
     this.loading = null;
     this.username = session.username;
     this.signedIn = true;
+    this.syncState = null;
+    this.openWidgetQuick();
     this.syncAuthRequired = false;
     this.uploadError = '';
     this.display(store);
@@ -104,7 +130,17 @@ struct Index {
   private display(store: TaskStore): void {
     this.tasks = store.visible();
     this.pending = store.pendingCount;
+    this.lastSyncAt = store.lastSyncAt;
     this.ready = true;
+    this.updateWidget();
+  }
+
+  private updateWidget(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const today = dateKey(new Date());
+    const titles = this.tasks.filter((task: Todo) => !task.completedAt && task.dueDate === today)
+      .sort(compareTasks).slice(0, 3).map((task: Todo) => task.title);
+    TodoWidget.update(context, titles);
   }
 
   private async sync(cloud: Cloud, store: TaskStore): Promise<void> {
@@ -112,6 +148,7 @@ struct Index {
     if (!store.next()) {
       snapshot = await cloud.tasks();
       if (this.cloud !== cloud) { return; }
+      this.syncState = snapshot;
       store.accept(snapshot);
       this.display(store);
     }
@@ -121,16 +158,26 @@ struct Index {
         snapshot = await cloud.add(change.taskId, change.fields);
       } else if (change.kind === 'complete') {
         snapshot = await cloud.toggle(change.taskId, !!change.completed);
+      } else if (change.kind === 'remove') {
+        snapshot = await cloud.remove(change.taskId);
+      } else if (change.kind === 'restore') {
+        snapshot = await cloud.restore(change.taskId);
       } else {
         snapshot = await cloud.edit(change.taskId, change.fields);
       }
       if (this.cloud !== cloud) { return; }
+      this.syncState = snapshot;
       store.accept(snapshot, change);
       this.display(store);
       change = store.next();
     }
     this.uploadError = '';
-    if (snapshot) { cloud.seen(snapshot.revision).catch(() => {}); }
+    if (snapshot) {
+      const revision = snapshot.revision;
+      cloud.seen(revision).then((seen: SyncState) => {
+        if (this.cloud === cloud && this.syncState?.revision === revision) { this.syncState = seen; }
+      }).catch(() => {});
+    }
   }
 
   private async refresh(manual: boolean = false): Promise<void> {
@@ -149,12 +196,11 @@ struct Index {
     } catch (error) {
       if (this.cloud === cloud) {
         const message = (error as Error).message;
+        this.syncState = null;
         if (message === LOGIN_REQUIRED) {
           this.syncAuthRequired = true;
-        } else if (this.pending > 0) {
-          this.uploadError = /[\u4e00-\u9fff]/.test(message) ? message : '暂未连接云端，将自动重试';
-        } else if (manual) {
-          this.getUIContext().getPromptAction().showToast({ message: '无法刷新，请检查网络后重试。' });
+        } else {
+          this.uploadError = message.startsWith('服务器未确认操作') ? message : '暂未连接云端';
         }
       }
     } finally {
@@ -186,6 +232,7 @@ struct Index {
       this.message = /[\u4e00-\u9fff]/.test(reason) ? reason : '暂时无法登录，请检查网络后重试。';
     } finally {
       this.busy = false;
+      this.openWidgetQuick();
       if (this.signedIn && !this.syncAuthRequired) { this.refresh(); }
     }
   }
@@ -197,6 +244,11 @@ struct Index {
     this.signedIn = false;
     this.ready = false;
     this.tasks = [];
+    this.syncState = null;
+    this.lastSyncAt = '';
+    this.undoTask = null;
+    clearTimeout(this.undoTimer);
+    this.updateWidget();
     this.quickOpen = false;
     this.quickTitle = '';
     this.quickError = '';
@@ -328,6 +380,79 @@ struct Index {
       this.display(store);
       this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，请重试。' });
     }
+  }
+
+  private removeTask(task: Todo): void {
+    const store = this.store;
+    if (!store || this.busy) { return; }
+    try {
+      store.enqueue({ kind: 'remove', taskId: task.id, time: new Date().toISOString(), fields: {} });
+      this.undoTask = task;
+      this.editorOpen = false;
+      this.display(store);
+      clearTimeout(this.undoTimer);
+      this.undoTimer = setTimeout(() => { this.undoTask = null; }, 8000);
+      this.refresh();
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '无法保存删除操作，请重试。' });
+    }
+  }
+
+  private undoRemoval(): void {
+    const task = this.undoTask;
+    const store = this.store;
+    if (!task || !store) { return; }
+    try {
+      store.enqueue({ kind: 'restore', taskId: task.id, time: new Date().toISOString(), fields: {}, restored: task });
+      this.undoTask = null;
+      clearTimeout(this.undoTimer);
+      this.display(store);
+      this.refresh();
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '无法保存撤销操作，请重试。' });
+    }
+  }
+
+  private syncLabel(): string {
+    if (this.syncAuthRequired) { return '云端登录已过期 · 点此重新登录'; }
+    if (this.pending > 0) {
+      return '已存手机 · ' + this.pending.toString() + ' 项待上传' +
+        (this.uploadError ? ' · 稍后自动重试' : '');
+    }
+    const sync = this.syncState;
+    if (this.uploadError) { return '显示本机待办 · ' + this.uploadError; }
+    if (!sync) { return '正在确认云端状态'; }
+    if (sync.windows?.revision === sync.revision && sync.harmony?.revision === sync.revision) {
+      return 'Windows 已同步';
+    }
+    return '云端已同步 · 等待两端确认';
+  }
+
+  private lastSyncLabel(): string {
+    if (!this.lastSyncAt) { return ''; }
+    const date = new Date(this.lastSyncAt);
+    const hh = date.getHours().toString().padStart(2, '0');
+    const mm = date.getMinutes().toString().padStart(2, '0');
+    return '上次同步 ' + (dateKey(date) === this.today ? '' : dateKey(date) + ' ') + hh + ':' + mm;
+  }
+
+  @Builder
+  private syncBar() {
+    Row({ space: 6 }) {
+      Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor('#526F60')
+      Text(this.lastSyncLabel()).fontSize(11).fontColor('#526F60')
+    }.width('100%').padding({ left: 3, right: 3, top: 2, bottom: 2 })
+      .onClick(() => {
+        if (this.syncAuthRequired) { this.screen = AppSection.Account; } else { this.refresh(true); }
+      })
+  }
+
+  @Builder
+  private deleteAction(task: Todo) {
+    Button('删除', { type: ButtonType.Normal }).fontSize(14).width(70).height('100%')
+      .borderRadius(10).backgroundColor('#A23F32').fontColor('#FFFFFF')
+      .accessibilityText('删除 ' + task.title).enabled(!this.busy)
+      .onClick(() => { this.removeTask(task); })
   }
 
   private countsFor(day: string): number {
@@ -520,16 +645,6 @@ struct Index {
   private workList() {
     Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 8 }) {
-        if (this.pending > 0 || this.syncAuthRequired) {
-          ListItem() {
-            Text(this.syncAuthRequired ? '云端登录已过期 · 前往设置重新登录' :
-              this.pending.toString() + ' 项更改待上传' + (this.uploadError ? ' · ' + this.uploadError : ''))
-              .fontSize(12).fontColor('#526F60').width('100%').padding({ left: 3, top: 2, bottom: 2 })
-              .onClick(() => {
-                if (this.syncAuthRequired) { this.screen = AppSection.Account; }
-              })
-          }
-        }
         if (this.page === '日历') {
           ListItem() { this.calendar() }
           if (this.dayDescription(this.selectedDay)) {
@@ -563,6 +678,7 @@ struct Index {
         } else {
           ForEach(this.visibleTasks(), (task: Todo) => {
             ListItem() { this.taskRow(task) }
+              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
           }, (task: Todo) => task.id + ':' + task.updatedAt)
         }
       }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
@@ -619,6 +735,7 @@ struct Index {
             } else {
               ForEach(day.tasks, (task: Todo) => {
                 ListItem() { this.taskRow(task) }
+              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
               }, (task: Todo) => task.id + ':' + task.updatedAt)
             }
           }.width('100%').height('100%').padding(7).borderRadius(14).backgroundColor('#EAF1E9').contentEndOffset(64)
@@ -636,6 +753,7 @@ struct Index {
               } else {
                 ForEach(day.tasks, (task: Todo) => {
                   ListItem() { this.taskRow(task) }
+              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
                 }, (task: Todo) => task.id + ':' + task.updatedAt)
               }
             }
@@ -848,13 +966,18 @@ struct Index {
         } else if (this.screen === AppSection.Account || !this.signedIn) {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
+          this.syncBar()
+          if (this.undoTask) {
+            Row({ space: 8 }) {
+              Text('已删除待办').fontSize(13).fontColor('#214839').layoutWeight(1)
+              Button('撤销', { type: ButtonType.Normal }).height(32).fontSize(13)
+                .fontColor('#21614E').backgroundColor('#FFFFFF').borderRadius(8)
+                .onClick(() => { this.undoRemoval(); })
+            }.width('100%').padding(6).borderRadius(8).backgroundColor('#EAF1E9')
+          }
           Stack({ alignContent: Alignment.BottomEnd }) {
             Column({ space: 8 }) {
               if (this.page === '浏览') {
-                if (this.pending > 0 || this.syncAuthRequired) {
-                  Text(this.syncAuthRequired ? '云端登录已过期 · 前往设置重新登录' : this.pending.toString() + ' 项更改待上传')
-                    .fontSize(12).fontColor('#526F60').width('100%')
-                }
                 this.browseContent()
               } else {
                 this.workList()

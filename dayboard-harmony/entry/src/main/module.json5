@@ -9,6 +9,13 @@
     "installationFree": false,
     "pages": "$profile:main_pages",
     "requestPermissions": [{ "name": "ohos.permission.INTERNET" }],
+    "extensionAbilities": [{
+      "name": "TodoFormAbility",
+      "srcEntry": "./ets/widget/TodoFormAbility.ets",
+      "type": "form",
+      "exported": true,
+      "metadata": [{ "name": "ohos.extension.form", "resource": "$profile:todo_forms" }]
+    }],
     "abilities": [{
       "name": "EntryAbility",
       "srcEntry": "./ets/entryability/EntryAbility.ets",

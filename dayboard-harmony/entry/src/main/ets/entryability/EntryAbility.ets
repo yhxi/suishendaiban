@@ -1,8 +1,25 @@
-import { UIAbility } from '@kit.AbilityKit';
+import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
+import { TodoWidget } from '../widget/TodoWidget';
+
 export default class EntryAbility extends UIAbility {
+  onCreate(want: Want): void {
+    this.handleWidgetLaunch(want);
+  }
+  onNewWant(want: Want): void {
+    this.handleWidgetLaunch(want);
+  }
+  private handleWidgetLaunch(want: Want): void {
+    const raw = want.parameters?.['params'];
+    if (typeof raw !== 'string') { return; }
+    try {
+      const params: Record<string, Object> = JSON.parse(raw);
+      if (params['quickTodo'] === true) { TodoWidget.requestQuickEntry(); }
+    } catch (_) {}
+  }
+
   onWindowStageCreate(stage: window.WindowStage): void {
     stage.loadContent('pages/Index', (error) => {
       if (error.code) {

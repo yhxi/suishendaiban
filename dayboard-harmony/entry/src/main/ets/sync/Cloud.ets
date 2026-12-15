@@ -172,6 +172,14 @@ export class Cloud {
     return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
   }
 
+  async remove(id: string): Promise<Snapshot> {
+    return JSON.parse(await this.request('DELETE', '/v1/tasks/' + encodeURIComponent(id))) as Snapshot;
+  }
+
+  async restore(id: string): Promise<Snapshot> {
+    return JSON.parse(await this.request('POST', '/v1/tasks/' + encodeURIComponent(id) + '/restore')) as Snapshot;
+  }
+
   async seen(revision: number): Promise<SyncState> {
     const body: Seen = { revision: revision };
     return JSON.parse(await this.request('POST', '/v1/sync/ack', JSON.stringify(body))) as SyncState;

@@ -62,9 +62,24 @@ def verify(base, key, legacy_key, legacy_task):
     other = request("/v1/auth/register", "POST", {"username": "other-user", "password": "second-workspace-123"}, token="")
     assert request("/v1/tasks", token=other["token"])["tasks"] == []
     request("/v1/tasks/" + first["id"], "PATCH", {"completed": False}, token=other["token"], status=404)
+    task_path = "/v1/tasks/" + first["id"]
+    request(task_path, "DELETE", token=other["token"], status=404)
+    removed = request(task_path, "DELETE", platform="harmony")
+    assert removed["revision"] == 4
+    assert [row["id"] for row in request("/v1/tasks")["tasks"]] == [historical["id"]]
+    assert request(task_path, "DELETE", platform="harmony") == removed
+    assert request(task_path, "PATCH", {"completed": False, "title": "stale"}) == removed
+    assert request("/v1/tasks", "POST", first) == removed
+    assert request("/v1/tasks/merge", "POST", {"tasks": [done["tasks"][0]]}) == removed
+    undone = request(task_path + "/restore", "POST", platform="harmony")
+    original = next(row for row in undone["tasks"] if row["id"] == first["id"])
+    assert undone["revision"] == 5 and original["title"] == first["title"]
+    assert original["completedAt"] == done["tasks"][0]["completedAt"]
+    assert original["notes"] == first["notes"] and original["priority"] == first["priority"]
+    assert request(task_path + "/restore", "POST", platform="harmony") == undone
     request("/v1/auth/login", "POST", {"username": "other-user", "password": "invalid-password"}, token="", status=401)
     phone = request("/v1/auth/login", "POST", {"username": "test-user", "password": "test-password-123"}, token="", platform="harmony")
-    assert request("/v1/tasks", token=phone["token"])["revision"] == 3
+    assert request("/v1/tasks", token=phone["token"])["revision"] == 5
     request("/v1/auth/logout", "POST", token=phone["token"])
     request("/v1/tasks", token=phone["token"], status=401)
     request("/v1/auth/adopt-legacy", "POST", {"proof": legacy_key}, token="", status=401)
