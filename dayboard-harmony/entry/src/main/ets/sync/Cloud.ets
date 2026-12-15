@@ -1,0 +1,167 @@
+import { asset } from '@kit.AssetStoreKit';
+import { util } from '@kit.ArkTS';
+import { rcp } from '@kit.RemoteCommunicationKit';
+
+export interface Todo {
+  id: string;
+  title: string;
+  dueDate: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  notes: string;
+  priority: number;
+}
+
+export interface Acknowledgement {
+  revision: number;
+  checkedAt: string;
+}
+
+export interface SyncState {
+  revision: number;
+  windows: Acknowledgement | null;
+  harmony: Acknowledgement | null;
+}
+
+export interface Snapshot extends SyncState {
+  tasks: Todo[];
+}
+
+interface NewTodo {
+  id: string;
+  title: string;
+}
+
+interface SetCompleted {
+  completed: boolean;
+}
+
+interface Seen {
+  revision: number;
+}
+
+const BASE_URL: string = 'https://todo.20350720.xyz';
+const SESSION_ALIAS: string = 'suishen-account-session-v1';
+
+export interface AccountSession {
+  accountId: string;
+  username: string;
+  token: string;
+}
+
+interface Credentials {
+  username: string;
+  password: string;
+}
+
+export const LOGIN_REQUIRED: string = '登录已失效，请重新登录。';
+
+function sessionQuery(): asset.AssetMap {
+  const query: asset.AssetMap = new Map();
+  query.set(asset.Tag.ALIAS, new util.TextEncoder().encodeInto(SESSION_ALIAS));
+  return query;
+}
+
+export async function loadSession(): Promise<AccountSession | null> {
+  const query = sessionQuery();
+  query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
+  try {
+    const records = await asset.query(query);
+    const raw = records[0]?.get(asset.Tag.SECRET) as Uint8Array | undefined;
+    if (!raw) {
+      return null;
+    }
+    return JSON.parse(util.TextDecoder.create('utf-8').decodeWithStream(raw, { stream: false })) as AccountSession;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function saveSession(session: AccountSession): Promise<void> {
+  const attributes = sessionQuery();
+  attributes.set(asset.Tag.SECRET, new util.TextEncoder().encodeInto(JSON.stringify(session)));
+  attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
+  await asset.add(attributes);
+}
+
+export async function clearSession(): Promise<void> {
+  await asset.remove(sessionQuery());
+}
+
+export class Cloud {
+  private token: string;
+
+  constructor(token: string = '') {
+    this.token = token;
+  }
+
+  private async request(method: string, path: string, body?: string): Promise<string> {
+    const headers: rcp.RequestHeaders = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Device-Kind': 'harmony'
+    };
+    if (this.token) {
+      headers['Authorization'] = 'Bearer ' + this.token;
+    }
+    const session = rcp.createSession({
+      requestConfiguration: { transfer: { autoRedirect: false, timeout: { connectMs: 5000, transferMs: 7000 } } }
+    });
+    try {
+      const bytes = body === undefined ? undefined : new util.TextEncoder().encodeInto(body).buffer;
+      const response = await session.fetch(new rcp.Request(BASE_URL + path, method, headers, bytes));
+      if (response.statusCode === 401 && this.token) {
+        throw new Error(LOGIN_REQUIRED);
+      }
+      if ((response.statusCode === 401 || response.statusCode === 404) && !this.token) {
+        throw new Error('账号登录失败，请检查用户名和密码，或确认同步服务已升级。');
+      }
+      if (response.statusCode === 409 && !this.token) {
+        throw new Error('这个用户名已注册，请直接登录。');
+      }
+      if (response.statusCode === 429) {
+        throw new Error('登录请求过于频繁，请稍后再试。');
+      }
+      const json = response.toString();
+      if (response.statusCode !== 200 || !json) {
+        throw new Error('服务器未确认操作（HTTP ' + response.statusCode.toString() + '）。');
+      }
+      return json;
+    } finally {
+      session.close();
+    }
+  }
+
+  async signIn(username: string, password: string, register: boolean): Promise<AccountSession> {
+    const body: Credentials = { username: username, password: password };
+    const path = register ? '/v1/auth/register' : '/v1/auth/login';
+    const session = JSON.parse(await this.request('POST', path, JSON.stringify(body))) as AccountSession;
+    if (!session.accountId || !session.username || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
+      throw new Error('服务器未返回有效的账号会话。');
+    }
+    return session;
+  }
+
+  async signOut(): Promise<void> {
+    await this.request('POST', '/v1/auth/logout');
+  }
+
+  async tasks(): Promise<Snapshot> {
+    return JSON.parse(await this.request('GET', '/v1/tasks')) as Snapshot;
+  }
+
+  async add(id: string, title: string): Promise<Snapshot> {
+    const body: NewTodo = { id: id, title: title };
+    return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
+  }
+
+  async toggle(id: string, completed: boolean): Promise<Snapshot> {
+    const body: SetCompleted = { completed: completed };
+    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
+  }
+
+  async seen(revision: number): Promise<SyncState> {
+    const body: Seen = { revision: revision };
+    return JSON.parse(await this.request('POST', '/v1/sync/ack', JSON.stringify(body))) as SyncState;
+  }
+}

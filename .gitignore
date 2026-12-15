@@ -1,0 +1,14 @@
+dist/
+build/
+.hvigor/
+.idea/
+oh_modules/
+__pycache__/
+*.pyc
+*.sqlite3*
+*.dpapi
+*.hap
+*.exe
+.env
+.suishen-vps.local.md
+/biandan-mcp-preview-*

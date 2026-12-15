@@ -1,0 +1,1538 @@
+﻿param([string]$SmokeDirectory)
+
+$ErrorActionPreference = 'Stop'
+$script:smokeMode = [bool]$SmokeDirectory
+Add-Type -AssemblyName PresentationFramework
+
+$dataDirectory = Join-Path $env:LOCALAPPDATA 'SuishenTodo'
+if ($SmokeDirectory) {
+    $dataDirectory = $SmokeDirectory
+}
+$dataFile = Join-Path $dataDirectory 'tasks.json'
+$accountsFile = Join-Path $dataDirectory 'accounts.json'
+$layoutFile = Join-Path $dataDirectory 'layout.json'
+$startupDirectory = [Environment]::GetFolderPath('Startup')
+if ($SmokeDirectory) { $startupDirectory = Join-Path $SmokeDirectory 'Startup' }
+$startupLink = Join-Path $startupDirectory '随身待办.lnk'
+$mutexName = 'Local\SuishenTodo-' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($SmokeDirectory) {
+    $mutexName += '-Smoke'
+}
+$mutex = $null
+if (-not $DayboardOwnsMutex) { $mutex = [Threading.Mutex]::new($false, $mutexName) }
+
+function Read-AppResource($fileName) {
+    if (Test-Path Variable:DayboardResources) {
+        $DayboardResources[$fileName]
+    } else {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot $fileName))
+    }
+}
+
+. ([scriptblock]::Create((Read-AppResource 'CloudTasks.ps1')))
+
+function Read-Markup($fileName) {
+    $source = [IO.StringReader]::new((Read-AppResource $fileName))
+    $reader = [Xml.XmlReader]::Create($source)
+    try {
+        [Windows.Markup.XamlReader]::Load($reader)
+    } finally {
+        $reader.Dispose()
+        $source.Dispose()
+    }
+}
+
+function Open-Window($fileName) {
+    $window = Read-Markup $fileName
+    [void]$window.Resources.MergedDictionaries.Add((Read-Markup 'Theme.xaml'))
+    if ($fileName -eq 'Main.xaml') {
+        $iconBytes = $DayboardIcon
+        if (-not $iconBytes) { $iconBytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Dayboard.ico')) }
+        $iconStream = [IO.MemoryStream]::new([byte[]]$iconBytes)
+        try {
+            $window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create(
+                $iconStream, [Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
+                [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+            )
+        } finally { $iconStream.Dispose() }
+    }
+    $window
+}
+
+function Export-WindowPreview($window, [string]$file) {
+    $window.UpdateLayout()
+    $visual = $window.Content
+    $bitmap = [Windows.Media.Imaging.RenderTargetBitmap]::new(
+        [int][Math]::Ceiling($visual.ActualWidth), [int][Math]::Ceiling($visual.ActualHeight),
+        96, 96, [Windows.Media.PixelFormats]::Pbgra32
+    )
+    $bitmap.Render($visual)
+    $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream = [IO.File]::Create($file)
+    try { $encoder.Save($stream) } finally { $stream.Dispose() }
+}
+
+function Read-Tasks([string]$path = $script:dataFile) {
+    if ([IO.File]::Exists($path)) {
+        $document = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($document.schemaVersion -ne 1 -or $null -eq $document.tasks) {
+            throw '无法读取待办数据格式。'
+        }
+        $document.tasks
+    }
+}
+
+function Write-Json([string]$path, $document) {
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $temporaryFile = Join-Path ([IO.Path]::GetDirectoryName($path)) ('~' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.tmp')
+    $backupFile = $temporaryFile + '.bak'
+    try {
+        [IO.File]::WriteAllText($temporaryFile, ($document | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::Replace($temporaryFile, $path, $backupFile)
+        } else {
+            [IO.File]::Move($temporaryFile, $path)
+        }
+    } finally {
+        foreach ($temporaryPath in @($temporaryFile, $backupFile)) {
+            try { [IO.File]::Delete($temporaryPath) } catch { Write-Verbose $_.Exception.Message }
+        }
+    }
+}
+
+function Save-Tasks([object[]]$items, $operation) {
+    if ($script:syncState) {
+        if (-not $operation) { throw '缺少待同步操作。' }
+        $pending = @($script:syncState.pending) + $operation
+        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; pending = $pending; revision = $null }
+        Set-MainSyncStatus "$($pending.Count) 项待同步"
+    } else {
+        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items }
+    }
+    $script:tasks = $items
+}
+
+function Get-PasswordHash([string]$password, [byte[]]$salt) {
+    $derivation = [Security.Cryptography.Rfc2898DeriveBytes]::new(
+        $password, $salt, 600000, [Security.Cryptography.HashAlgorithmName]::SHA256
+    )
+    try { ,($derivation.GetBytes(32)) } finally { $derivation.Dispose() }
+}
+
+function Invoke-EmailVerification([string]$action, [hashtable]$body) {
+    $baseUrl = $null
+    if ($script:smokeMode) {
+        $baseUrl = $env:SUISHEN_SMOKE_EMAIL_URL
+    } else {
+        $configPath = Join-Path $dataDirectory 'email-verification.json'
+        if ([IO.File]::Exists($configPath)) {
+            $baseUrl = (Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json).baseUrl
+        }
+    }
+    if (-not $baseUrl) { throw '邮箱验证服务尚未配置。已有账号可返回登录。' }
+    $baseUri = $null
+    if (-not [uri]::TryCreate($baseUrl, [UriKind]::Absolute, [ref]$baseUri) -or
+        ($baseUri.Scheme -ne 'https' -and -not ($script:smokeMode -and $baseUri.IsLoopback -and $baseUri.Scheme -eq 'http')) -or
+        $baseUri.UserInfo -or $baseUri.Query -or $baseUri.Fragment) {
+        throw '邮箱验证服务地址无效，需要 HTTPS 地址。'
+    }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    }
+    try {
+        $endpoint = $baseUri.AbsoluteUri.TrimEnd('/') + '/v1/email/' + $action
+        Invoke-RestMethod -Uri $endpoint -Method Post -ContentType 'application/json; charset=utf-8' -TimeoutSec 10 -MaximumRedirection 0 -Body ($body | ConvertTo-Json -Compress)
+    } catch {
+        $response = $_.Exception.Response
+        if ($response) {
+            switch ([int]$response.StatusCode) {
+                400 {
+                    if ($action -eq 'verify') { throw '验证码不正确或已失效，请确认后重试。' }
+                    throw '请输入有效的邮箱地址。'
+                }
+                429 { throw '发送过于频繁，请稍后再试。' }
+                503 { throw '验证邮件暂时无法发送，请稍后再试。' }
+            }
+        }
+        throw '无法连接邮箱验证服务，请稍后再试。'
+    }
+}
+
+function Read-LocalAccounts {
+    if ([IO.File]::Exists($accountsFile)) {
+        $document = Get-Content -LiteralPath $accountsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($document.schemaVersion -ne 1 -or $null -eq $document.accounts) { throw '无法读取本地账号格式。' }
+        $document.accounts
+    }
+}
+
+function Confirm-AccountEmail([object[]]$accounts, [string]$email, [string]$challenge, [string]$code) {
+    if (-not $email -or -not $challenge -or $code -notmatch '\A[0-9]{6}\z') {
+        throw '请先发送验证码并填写邮件中的 6 位数字。'
+    }
+    if ($accounts | Where-Object { $_.email -ieq $email }) { throw '该邮箱已绑定到此电脑上的其他账号。' }
+    $verification = Invoke-EmailVerification 'verify' @{ email = $email; challengeId = $challenge; code = $code }
+    if ($verification.verified -ne $true -or $verification.email -ine $email) { throw '邮箱验证未完成。' }
+    [string]$verification.email
+}
+
+function New-LocalAccount([string]$username, [string]$password, $email, [object[]]$accounts) {
+    $salt = [byte[]]::new(16)
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($salt) } finally { $random.Dispose() }
+    $account = [pscustomobject]@{
+        id = [guid]::NewGuid().ToString(); username = $username; email = $email
+        salt = [Convert]::ToBase64String($salt)
+        passwordHash = [Convert]::ToBase64String((Get-PasswordHash $password $salt))
+    }
+    Write-Json $accountsFile @{ schemaVersion = 1; accounts = @($accounts + $account) }
+    $account
+}
+
+function Get-Account([string]$username, [string]$password, [bool]$register, [string]$email, [string]$challenge, [string]$code) {
+    $username = $username.Trim()
+    $accounts = @(Read-LocalAccounts)
+    if ($register) {
+        $username = $username.ToLowerInvariant()
+        if ($username -notmatch '\A[a-z0-9_.-]{3,32}\z' -or $password.Length -lt 10 -or $password.Length -gt 128) {
+            throw '用户名需为 3–32 位英文字母、数字或 . _ -，密码需为 10–128 位。'
+        }
+        if ($accounts | Where-Object { $_.username -eq $username }) { throw '这个用户名已经注册。' }
+        $verifiedEmail = $null
+        $email = $email.Trim()
+        if ($email) { $verifiedEmail = Confirm-AccountEmail $accounts $email $challenge $code }
+        $account = New-LocalAccount $username $password $verifiedEmail $accounts
+    } else {
+        $matchingAccounts = @(
+            if ($username.Contains('@')) { $accounts | Where-Object { $_.email -ieq $username } }
+            else { $accounts | Where-Object { $_.username -ieq $username } }
+        )
+        if ($matchingAccounts.Count -ne 1 -or $password.Length -lt 10 -or $password.Length -gt 128) {
+            throw '账号或密码不正确。'
+        }
+        $account = $matchingAccounts[0]
+        $expected = [Convert]::FromBase64String($account.passwordHash)
+        $actual = Get-PasswordHash $password ([Convert]::FromBase64String($account.salt))
+        $difference = $expected.Length -bxor $actual.Length
+        for ($index = 0; $index -lt [Math]::Min($expected.Length, $actual.Length); $index++) {
+            $difference = $difference -bor ($expected[$index] -bxor $actual[$index])
+        }
+        if ($difference -ne 0) { throw '账号或密码不正确。' }
+    }
+    $account
+}
+
+function Set-Account($account) {
+    $newDataFile = Join-Path $dataDirectory 'tasks.json'
+    if ($account) {
+        $accountId = [guid]::Parse($account.id).ToString()
+        $newDataFile = Join-Path (Join-Path $dataDirectory $accountId) 'tasks.json'
+    }
+    Open-TaskProfile $newDataFile
+    $script:account = $account
+    $script:filter = 'AllFilter'
+    $button = $main.FindName('Account')
+    $button.Content = '登录'
+    $button.ToolTip = $null
+    if ($account) {
+        $button.Content = '账号'
+        $button.ToolTip = $account.username
+    }
+    Set-Editor $null
+    if ($account) { Set-Status "已登录 $($account.username)" }
+    else { Set-Status '已退出 · 本机访客清单' }
+    Refresh-Views
+    if ($script:syncState) { Sync-MainTasks }
+    else { Set-MainSyncStatus '登录账号后自动同步' }
+}
+
+function Submit-Account($sender) {
+    $window = [Windows.Window]::GetWindow($sender)
+    $passwordBox = $window.FindName('Password')
+    try {
+        $identity = $window.FindName('Username').Text.Trim().ToLowerInvariant()
+        $password = $passwordBox.Password
+        $email = $window.FindName('Email').Text.Trim()
+        $challenge = $window.FindName('SendCode').Tag
+        $code = $window.FindName('EmailCode').Text.Trim()
+        $registered = $sender.Name -eq 'Register'
+        $session = $null
+        try { $account = Get-Account $identity $password $registered $email $challenge $code }
+        catch {
+            $accounts = @(Read-LocalAccounts)
+            if ($registered -or $script:smokeMode -or $identity.Contains('@') -or
+                ($accounts | Where-Object { $_.username -eq $identity })) { throw }
+            $session = New-CloudSession $identity $password $false
+            $account = New-LocalAccount $session.username $password $null $accounts
+        }
+        $passwordBox.Clear()
+        Set-Account $account
+        if (-not $script:smokeMode) {
+            try {
+                if (-not $session) { $session = New-CloudSession $account.username $password $true }
+                Start-MainSync $session
+                Set-Status "已登录 $($account.username)"
+            } catch {
+                Set-Status ('已登录本机。' + $_.Exception.Message)
+                Set-MainSyncStatus '云端账号未连接'
+            }
+        }
+        $window.Close()
+    } catch {
+        $window.FindName('Feedback').Text = $_.Exception.Message
+    }
+}
+
+function Switch-AccountMode($window) {
+    $registering = $window.FindName('RegistrationFields').Visibility -ne 'Visible'
+    $window.FindName('RegistrationFields').Visibility = if ($registering) { 'Visible' } else { 'Collapsed' }
+    $window.FindName('Register').Visibility = $window.FindName('RegistrationFields').Visibility
+    $window.FindName('Register').IsDefault = $registering
+    $window.FindName('SignIn').IsDefault = -not $registering
+    $window.FindName('SignIn').Visibility = if ($registering) { 'Collapsed' } else { 'Visible' }
+    $identifierLabel = if ($registering) { '用户名' } else { '用户名或邮箱' }
+    $window.FindName('IdentifierLabel').Text = $identifierLabel
+    $identifier = $window.FindName('Username')
+    $identifier.MaxLength = if ($registering) { 32 } else { 254 }
+    [Windows.Automation.AutomationProperties]::SetName($identifier, $identifierLabel)
+    $window.FindName('SwitchAccountMode').Content = if ($registering) { '返回登录' } else { '注册账号' }
+    $window.FindName('Feedback').Text = if ($registering) { '用户名 3–32 位，密码至少 10 位。邮箱也可稍后绑定。' }
+    else { '使用用户名或已验证的邮箱登录。' }
+    if (-not $registering) {
+        $window.FindName('Email').Clear()
+        $window.FindName('SendCode').Tag = $null
+        $window.FindName('EmailCode').Clear()
+        $window.FindName('Password').Clear()
+    }
+}
+
+function Send-RegistrationCode($sender) {
+    $window = [Windows.Window]::GetWindow($sender)
+    $email = $window.FindName('Email').Text.Trim()
+    $feedback = $window.FindName('Feedback')
+    if (-not $email) { $feedback.Text = '请输入邮箱地址。'; return }
+    try {
+        $result = Invoke-EmailVerification 'request' @{ email = $email }
+        if ($result.challengeId -notmatch '\A[A-Za-z0-9_-]{32}\z') { throw '无法获取验证请求。' }
+        $sender.Tag = $result.challengeId
+        $feedback.Text = '验证码已发送，10 分钟内有效。'
+        [void]$window.FindName('EmailCode').Focus()
+    } catch {
+        $feedback.Text = $_.Exception.Message
+    }
+}
+
+function Open-Account([switch]$Reauthenticate) {
+    if ($script:account -and -not $Reauthenticate) {
+        $button = $main.FindName('Account')
+        $button.ContextMenu.PlacementTarget = $button
+        $button.ContextMenu.IsOpen = $true
+        return
+    }
+    $window = Open-Window 'Account.xaml'
+    $window.Owner = $main
+    if ($Reauthenticate) {
+        $window.FindName('Username').Text = $script:account.username
+        $window.FindName('Username').IsReadOnly = $true
+        $window.FindName('SwitchAccountMode').Visibility = 'Collapsed'
+        $window.FindName('Feedback').Text = '请重新输入密码，连接同一个云端账号。'
+    }
+    foreach ($name in @('SignIn', 'Register')) {
+        $window.FindName($name).Add_Click({ param($sender, $eventArgs) Submit-Account $sender })
+    }
+    $window.FindName('SwitchAccountMode').Add_Click({
+        param($sender, $eventArgs)
+        Switch-AccountMode ([Windows.Window]::GetWindow($sender))
+    })
+    $window.FindName('SendCode').Add_Click({ param($sender, $eventArgs) Send-RegistrationCode $sender })
+    $window.FindName('Email').Add_TextChanged({
+        param($sender, $eventArgs)
+        $accountWindow = [Windows.Window]::GetWindow($sender)
+        $needsCode = [bool]$sender.Text.Trim()
+        $accountWindow.FindName('EmailVerificationFields').Visibility = if ($needsCode) { 'Visible' } else { 'Collapsed' }
+        $accountWindow.FindName('Register').Content = if ($needsCode) { '验证并注册' } else { '注册并登录' }
+        $accountWindow.FindName('SendCode').Tag = $null
+        $accountWindow.FindName('EmailCode').Clear()
+        if (-not $needsCode) {
+            $accountWindow.FindName('Feedback').Text = '邮箱可留空，注册后可在账号菜单中绑定。'
+        }
+    })
+    [void]$window.ShowDialog()
+}
+
+function Submit-EmailBinding($window) {
+    try {
+        $passwordBox = $window.FindName('Password')
+        $active = Get-Account $script:account.username $passwordBox.Password $false
+        if ($active.email) { throw '该账号已经绑定邮箱。' }
+        $accounts = @(Read-LocalAccounts)
+        $email = $window.FindName('Email').Text.Trim()
+        $challenge = $window.FindName('SendCode').Tag
+        $code = $window.FindName('EmailCode').Text.Trim()
+        $verifiedEmail = Confirm-AccountEmail $accounts $email $challenge $code
+        $record = $accounts | Where-Object { $_.id -eq $active.id } | Select-Object -First 1
+        $record | Add-Member -NotePropertyName email -NotePropertyValue $verifiedEmail -Force
+        Write-Json $accountsFile @{ schemaVersion = 1; accounts = $accounts }
+        $script:account = $record
+        $passwordBox.Clear()
+        Set-Status '邮箱已绑定，可使用邮箱和密码登录。'
+        $window.Close()
+    } catch {
+        $window.FindName('Feedback').Text = $_.Exception.Message
+    }
+}
+
+function Open-EmailBinding {
+    if (-not $script:account -or $script:account.email) { return }
+    $window = Open-Window 'BindEmail.xaml'
+    $window.Owner = $main
+    $window.FindName('SendCode').Add_Click({ param($sender, $eventArgs) Send-RegistrationCode $sender })
+    $window.FindName('BindEmail').Add_Click({
+        param($sender, $eventArgs)
+        Submit-EmailBinding ([Windows.Window]::GetWindow($sender))
+    })
+    [void]$window.ShowDialog()
+}
+
+function Get-DefaultLayout {
+    [pscustomobject]@{
+        overview = $true; pinned = $false; opacity = 0.85; theme = 0; minimizeOnClose = $false
+        left = $null; top = $null; width = 330; height = 248
+        openCards = @()
+        calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
+        search = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 140 }
+    }
+}
+
+function Set-Appearance {
+    $palette = @('#17604E', '#254F7B', '#823D32')
+    $overviewPalette = @('#E9F3ED', '#E9F0F8', '#F8ECE7')
+    $color = New-Brush $palette[[int]$script:layout.theme]
+    $main.FindName('BrandMark').Background = $color
+    $main.FindName('Overview').Background = New-Brush $overviewPalette[[int]$script:layout.theme]
+    $main.FindName('Overview').Visibility = 'Visible'
+    $main.FindName('OverviewColumn').Width = [Windows.GridLength]::new(1, 'Star')
+    if (-not $script:layout.overview) {
+        $main.FindName('Overview').Visibility = 'Collapsed'
+        $main.FindName('OverviewColumn').Width = [Windows.GridLength]::new(0)
+    }
+    $main.FindName('Remaining').Foreground = $color
+    $main.FindName('Completion').Foreground = $color
+    $submit.Background = $color
+    $cardPalette = @('#F0F8F3', '#EEF5FC', '#FCF1EB')
+    $cardTint = [Windows.Media.ColorConverter]::ConvertFromString($cardPalette[[int]$script:layout.theme])
+    $surfaceColor = [Windows.Media.Color]::FromArgb([byte](255 * $script:layout.opacity), $cardTint.R, $cardTint.G, $cardTint.B)
+    foreach ($card in $script:cards.Values) {
+        $card.Topmost = $script:layout.pinned
+        $card.FindName('CardSurface').Background = [Windows.Media.SolidColorBrush]::new($surfaceColor)
+        $card.FindName('CardTitle').Foreground = $color
+        $card.FindName('QuickAdd').Foreground = $color
+        $card.FindName('SearchButton').Background = $color
+    }
+    Refresh-Views
+}
+
+function Show-LayoutEditor($window, $layout) {
+    $window.FindName('ShowOverview').IsChecked = $layout.overview
+    $window.FindName('PinMini').IsChecked = $layout.pinned
+    $window.FindName('AutoStart').IsChecked = [IO.File]::Exists($startupLink)
+    $window.FindName('CloseBehavior').SelectedIndex = [int][bool]$layout.minimizeOnClose
+    $window.FindName('Theme').SelectedIndex = $layout.theme
+    $window.FindName('OpacityLevel').Value = $layout.opacity
+}
+
+function Set-AutoStart([bool]$enabled) {
+    if (-not $enabled) {
+        if ([IO.File]::Exists($startupLink)) { [IO.File]::Delete($startupLink) }
+        return
+    }
+    $target = if (Test-Path Variable:DayboardExecutable) { $DayboardExecutable }
+    else { Join-Path $PSScriptRoot 'Start.cmd' }
+    [void][IO.Directory]::CreateDirectory($startupDirectory)
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($startupLink)
+    $shortcut.TargetPath = $target
+    $shortcut.WorkingDirectory = [IO.Path]::GetDirectoryName($target)
+    $shortcut.Description = '随身待办'
+    $shortcut.Save()
+}
+
+function Update-AutoStartTarget {
+    if ($script:smokeMode -or -not $DayboardOwnsMutex -or -not [IO.File]::Exists($startupLink)) { return }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($startupLink)
+        if ([InstanceHandoff]::IsOlderRelease($shortcut.TargetPath)) { Set-AutoStart $true }
+    } catch {
+        Set-Status '未能更新开机启动快捷方式。可在布局设置中重新应用。'
+    }
+}
+
+function Open-Preferences {
+    $window = Open-Window 'Settings.xaml'
+    $window.Owner = $main
+    if (Test-Path Variable:DayboardVersion) {
+        $window.FindName('VersionLabel').Text = 'v' + $DayboardVersion
+    }
+    Show-LayoutEditor $window $script:layout
+    $window.FindName('Reset').Add_Click({
+        param($sender, $eventArgs)
+        $dialog = [Windows.Window]::GetWindow($sender)
+        Show-LayoutEditor $dialog (Get-DefaultLayout)
+        $dialog.FindName('AutoStart').IsChecked = $false
+    })
+    $window.FindName('Save').Add_Click({
+        param($sender, $eventArgs)
+        $dialog = [Windows.Window]::GetWindow($sender)
+        $draft = $script:layout.psobject.Copy()
+        $draft.overview = [bool]$dialog.FindName('ShowOverview').IsChecked
+        $draft.pinned = [bool]$dialog.FindName('PinMini').IsChecked
+        $draft.minimizeOnClose = $dialog.FindName('CloseBehavior').SelectedIndex -eq 1
+        $draft.theme = $dialog.FindName('Theme').SelectedIndex
+        $draft.opacity = $dialog.FindName('OpacityLevel').Value
+        try {
+            Write-Json $layoutFile $draft
+            $script:layout = $draft
+            Set-Appearance
+            Set-AutoStart ([bool]$dialog.FindName('AutoStart').IsChecked)
+            $dialog.Close()
+        } catch {
+            [void][Windows.MessageBox]::Show($dialog, '无法保存布局设置。', '随身待办')
+        }
+    })
+    [void]$window.ShowDialog()
+}
+
+function New-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0) {
+    $now = [DateTimeOffset]::UtcNow.ToString('o')
+    [pscustomobject]@{
+        id = [guid]::NewGuid().ToString()
+        title = $title
+        createdAt = $now
+        updatedAt = $now
+        completedAt = $null
+        dueDate = $dueDate
+        notes = $notes
+        priority = $priority
+    }
+}
+
+function Find-Task([string]$id) {
+    $script:tasks | Where-Object { $_.id -eq $id } | Select-Object -First 1
+}
+
+function Add-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0) {
+    $item = New-Task $title $dueDate $notes $priority
+    $op = New-SyncOperation 'POST' '/v1/tasks' @{ id = $item.id; title = $item.title; dueDate = $item.dueDate; notes = $item.notes; priority = $item.priority }
+    Save-Tasks (@($item) + $script:tasks) $op
+}
+
+function Read-TaskDueDate($task) {
+    $date = [DateTime]::MinValue
+    if ($task.dueDate -and [DateTime]::TryParseExact(
+        [string]$task.dueDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::None, [ref]$date
+    )) { $date }
+}
+
+function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDate, [string]$notes = $task.notes, [int]$priority = $task.priority) {
+    $changes = @{}
+    if ($task.title -cne $title) { $changes.title = $title }
+    if ($task.dueDate -ne $dueDate) { $changes.dueDate = $dueDate }
+    if ([string]$task.notes -cne $notes) { $changes.notes = $notes }
+    if ([int]$task.priority -ne $priority) { $changes.priority = $priority }
+    if ([bool]$task.completedAt -ne [bool]$completedAt) { $changes.completed = [bool]$completedAt }
+    if ($changes.Count -eq 0) { return }
+    $replacement = [pscustomobject]@{
+        id = $task.id
+        title = $title
+        createdAt = $task.createdAt
+        updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
+        completedAt = $completedAt
+        dueDate = $dueDate
+        notes = $notes
+        priority = $priority
+    }
+    $changed = @(
+        foreach ($item in $script:tasks) {
+            if ($item.id -eq $task.id) { $replacement } else { $item }
+        }
+    )
+    Save-Tasks $changed (New-SyncOperation 'PATCH' ('/v1/tasks/' + $task.id) $changes)
+}
+
+function Set-Status([string]$message) {
+    $main.FindName('Status').Text = $message
+}
+
+function Set-Editor($task) {
+    $script:editingId = $null
+    $inputBox.Text = ''
+    $notesInput.Text = [string]$task.notes
+    $priorityInput.SelectedIndex = [int]$task.priority
+    $main.FindName('TaskDetails').Visibility = if ($task.notes -or $task.priority) { 'Visible' } else { 'Collapsed' }
+    $dateInput.SelectedDate = Read-TaskDueDate $task
+    $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
+    $submit.Content = '添加'
+    $cancel.Visibility = 'Collapsed'
+    if ($task) {
+        $script:editingId = $task.id
+        $inputBox.Text = $task.title
+        $submit.Content = '保存'
+        $cancel.Visibility = 'Visible'
+    }
+    [void]$inputBox.Focus()
+    $inputBox.SelectAll()
+}
+
+function Submit-Task {
+    $title = $inputBox.Text.Trim()
+    if (-not $title) {
+        Set-Status '请输入待办标题。'
+        [void]$inputBox.Focus()
+        return
+    }
+    try {
+        $dueDate = if ($dateInput.SelectedDate) {
+            $dateInput.SelectedDate.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        }
+        $notes = $notesInput.Text.Trim()
+        $priority = [Math]::Max(0, $priorityInput.SelectedIndex)
+        if ($script:editingId) {
+            $task = Find-Task $script:editingId
+            Update-Task $task $title $task.completedAt $dueDate $notes $priority
+        } else {
+            Add-Task $title $dueDate $notes $priority
+            if ($script:filter -eq 'DoneFilter' -or
+                ($script:filter -eq 'TodayFilter' -and $dateInput.SelectedDate -ne [DateTime]::Today) -or
+                ($script:filter -eq 'OverdueFilter' -and (-not $dueDate -or $dateInput.SelectedDate -ge [DateTime]::Today))) {
+                $script:filter = 'OpenFilter'
+            }
+        }
+        Set-Editor $null
+        Set-Status $(if ($script:syncState) { '已保存，等待同步' } else { '已保存到本机' })
+        Refresh-Views
+    } catch {
+        Set-Status ('保存失败。' + $_.Exception.Message)
+        if ($SmokeDirectory) { throw }
+    }
+}
+
+function New-Brush([string]$color) {
+    [Windows.Media.BrushConverter]::new().ConvertFromString($color)
+}
+
+function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
+    $panel.Children.Clear()
+    if ($items.Count -eq 0) {
+        $empty = [Windows.Controls.TextBlock]::new()
+        $empty.Text = '还没有待办，添加一条开始吧。'
+        if ($compact -or $script:filter -eq 'OpenFilter') { $empty.Text = '没有待完成的事项。' }
+        if (-not $compact -and $script:filter -eq 'DoneFilter') { $empty.Text = '已完成的待办会出现在这里。' }
+        if (-not $compact -and $script:filter -eq 'TodayFilter') { $empty.Text = '今天没有待完成的到期事项。' }
+        if (-not $compact -and $script:filter -eq 'OverdueFilter') { $empty.Text = '没有已逾期的待办。' }
+        if (-not $compact -and $searchBox.Text.Trim()) { $empty.Text = '当前清单中没有匹配的待办。' }
+        $empty.Foreground = New-Brush '#586F65'
+        $empty.Margin = [Windows.Thickness]::new(8, 18, 8, 8)
+        [void]$panel.Children.Add($empty)
+    }
+
+    foreach ($task in $items) {
+        $row = [Windows.Controls.Border]::new()
+        $row.Background = New-Brush '#FAFCFA'
+        $row.BorderBrush = New-Brush '#E2EBE5'
+        $row.BorderThickness = [Windows.Thickness]::new(1)
+        $row.CornerRadius = [Windows.CornerRadius]::new(8)
+        $row.Padding = [Windows.Thickness]::new(12, 8, 10, 8)
+        $row.Margin = [Windows.Thickness]::new(0, 0, 0, 7)
+        if ($compact) {
+            $row.Background = New-Brush 'Transparent'
+            $row.BorderBrush = New-Brush '#3C789284'
+            $row.BorderThickness = [Windows.Thickness]::new(0, 0, 0, 1)
+            $row.CornerRadius = [Windows.CornerRadius]::new(0)
+            $row.Padding = [Windows.Thickness]::new(1, 5, 1, 5)
+            $row.Margin = [Windows.Thickness]::new(0)
+        }
+        $layout = [Windows.Controls.DockPanel]::new()
+
+        if (-not $compact) {
+            $edit = [Windows.Controls.Button]::new()
+            $edit.Content = '编辑'
+            $edit.Background = New-Brush '#EDF3EF'
+            $edit.Tag = $task.id
+            $edit.VerticalAlignment = 'Center'
+            $edit.Add_Click({ param($sender, $eventArgs) Set-Editor (Find-Task $sender.Tag) })
+            [Windows.Controls.DockPanel]::SetDock($edit, 'Right')
+            [void]$layout.Children.Add($edit)
+        }
+
+        $checkbox = [Windows.Controls.CheckBox]::new()
+        $checkbox.Tag = $task.id
+        $checkbox.IsChecked = [bool]$task.completedAt
+        $checkbox.VerticalContentAlignment = 'Center'
+        $checkbox.Padding = [Windows.Thickness]::new(9, 4, 10, 4)
+        $label = [Windows.Controls.TextBlock]::new()
+        $label.Text = $task.title
+        $label.FontSize = 15
+        $label.TextWrapping = 'Wrap'
+        if ($task.completedAt) {
+            $label.Foreground = New-Brush '#58675D'
+            $label.TextDecorations = [Windows.TextDecorations]::Strikethrough
+        }
+        $rowText = [Windows.Controls.StackPanel]::new()
+        [void]$rowText.Children.Add($label)
+        $date = Read-TaskDueDate $task
+        if ($date) {
+            $dateLabel = [Windows.Controls.TextBlock]::new()
+            $dateLabel.Text = '到期 ' + $date.ToString('yyyy-MM-dd')
+            $dateLabel.FontSize = 11
+            $dateLabel.Foreground = New-Brush '#586F65'
+            $dateLabel.Margin = [Windows.Thickness]::new(0, 2, 0, 0)
+            if (-not $task.completedAt -and $date -lt [DateTime]::Today) {
+                $dateLabel.Text = '已逾期 · ' + $date.ToString('yyyy-MM-dd')
+                $dateLabel.Foreground = New-Brush '#A4293E'
+            } elseif (-not $task.completedAt -and $date -eq [DateTime]::Today) {
+                $dateLabel.Text = '今天到期'
+                $dateLabel.Foreground = New-Brush '#17604E'
+            }
+            [void]$rowText.Children.Add($dateLabel)
+        }
+        if (-not $compact -and ([int]$task.priority -gt 0 -or $task.notes)) {
+            $details = [Windows.Controls.TextBlock]::new()
+            $metadata = @()
+            if ($task.priority) { $metadata += $(if ([int]$task.priority -eq 2) { '紧急' } else { '重要' }) }
+            if ($task.notes) { $metadata += (([string]$task.notes) -replace '\s+', ' ') }
+            $details.Text = $metadata -join ' · '
+            $details.FontSize = 12
+            $details.TextTrimming = 'CharacterEllipsis'
+            $details.MaxWidth = 290
+            $details.Foreground = New-Brush '#586F65'
+            [void]$rowText.Children.Add($details)
+        }
+        $checkbox.Content = $rowText
+        $checkbox.Add_Click({
+            param($sender, $eventArgs)
+            $task = Find-Task $sender.Tag
+            $completedAt = $null
+            if ($sender.IsChecked) { $completedAt = [DateTimeOffset]::UtcNow.ToString('o') }
+            try {
+                Update-Task $task $task.title $completedAt
+                Set-Status $(if ($script:syncState) { '已保存，等待同步' } else { '已保存到本机' })
+            } catch {
+                Set-Status ('保存失败。' + $_.Exception.Message)
+                if ($script:mini -and $script:mini.IsActive) {
+                    [void][Windows.MessageBox]::Show($script:mini, '无法保存待办，请重试。', '随身待办')
+                }
+                if ($SmokeDirectory) { throw }
+            }
+            Refresh-Views
+        })
+        [void]$layout.Children.Add($checkbox)
+        $row.Child = $layout
+        [void]$panel.Children.Add($row)
+    }
+}
+
+function Refresh-Views {
+    $pending = @($script:tasks | Where-Object { -not $_.completedAt })
+    $done = @($script:tasks | Where-Object { $_.completedAt })
+    $main.FindName('Remaining').Text = [string]$pending.Count
+    $main.FindName('CompletedSummary').Text = "已完成 $($done.Count) 项 · 共 $($script:tasks.Count) 项"
+    $bar = $main.FindName('Completion')
+    $bar.Value = 0
+    $bar.Maximum = [Math]::Max(1, $script:tasks.Count)
+    $bar.Value = $done.Count
+
+    $visibleTasks = switch ($script:filter) {
+        'OpenFilter' { $pending }
+        'DoneFilter' { $done }
+        'TodayFilter' { $pending | Where-Object { (Read-TaskDueDate $_) -eq [DateTime]::Today } }
+        'OverdueFilter' {
+            $pending | Where-Object {
+                $date = Read-TaskDueDate $_
+                $date -and $date -lt [DateTime]::Today
+            }
+        }
+        default { $pending; $done }
+    }
+    $query = $searchBox.Text.Trim()
+    if ($query) {
+        $visibleTasks = $visibleTasks | Where-Object {
+            ([string]$_.title).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            ([string]$_.notes).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        }
+    }
+    foreach ($name in $taskFilters) {
+        $filterButton = $main.FindName($name)
+        $filterButton.Background = New-Brush 'Transparent'
+        $filterButton.Foreground = New-Brush '#4B6157'
+        $filterButton.FontWeight = 'Normal'
+        if ($name -eq $script:filter) {
+            $filterButton.Background = $main.FindName('Overview').Background
+            $filterButton.Foreground = $main.FindName('BrandMark').Background
+            $filterButton.FontWeight = 'SemiBold'
+            $main.FindName('ViewTitle').Text = [string]$filterButton.Content
+        }
+    }
+    Add-TaskRows ($main.FindName('TaskRows')) @($visibleTasks | Where-Object { $null -ne $_ }) $false
+
+    if ($script:mini) {
+        $script:mini.FindName('MiniSummary').Text = "$($pending.Count) 项待完成"
+        $script:mini.FindName('MiniSyncStatus').Text = if ($script:syncState) { $main.FindName('MainSyncStatus').Text }
+        else { '' }
+        Add-TaskRows ($script:mini.FindName('MiniRows')) $pending $true
+    }
+}
+
+function Read-HolidayCalendar {
+    $years = @{}
+    $days = @{}
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $schedule = Read-AppResource 'Holidays.json' | ConvertFrom-Json
+    foreach ($notice in $schedule) {
+        $years[[int]$notice.year] = $notice.source
+        foreach ($holiday in $notice.holidays) {
+            $start = [DateTime]::ParseExact($holiday.start, 'yyyy-MM-dd', $culture)
+            $end = [DateTime]::ParseExact($holiday.end, 'yyyy-MM-dd', $culture)
+            for ($date = $start; $date -le $end; $date = $date.AddDays(1)) {
+                $days.Add($date, @{ name = $holiday.name; marker = '休'; detail = '放假' })
+            }
+            foreach ($workday in $holiday.workdays) {
+                $date = [DateTime]::ParseExact($workday, 'yyyy-MM-dd', $culture)
+                $days.Add($date, @{ name = $holiday.name; marker = '班'; detail = '调休上班' })
+            }
+        }
+    }
+    @{ years = $years; days = $days }
+}
+
+function Show-Calendar($card) {
+    if (-not $script:holidayCalendar) { $script:holidayCalendar = Read-HolidayCalendar }
+    $month = $card.DataContext
+    $card.FindName('MonthLabel').Text = $month.ToString('yyyy 年 M 月')
+    $details = $card.FindName('CalendarDetails')
+    $details.Text = '休  放假    班  调休上班'
+    $details.ToolTip = $script:holidayCalendar.years[$month.Year]
+    if (-not $details.ToolTip) { $details.Text = "$($month.Year) 年放假调休安排未收录" }
+    $grid = $card.FindName('CalendarDays')
+    $grid.Children.Clear()
+    $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
+    for ($offset = 0; $offset -lt 42; $offset++) {
+        $date = $first.AddDays($offset)
+        $label = [Windows.Controls.TextBlock]::new()
+        $label.Text = [string]$date.Day
+        $label.HorizontalAlignment = 'Center'
+        $label.VerticalAlignment = 'Center'
+        if ($date.Month -ne $month.Month) { $label.Foreground = New-Brush '#65776E' }
+        $cell = [Windows.Controls.Border]::new()
+        $cell.Child = $label
+        $cell.Tag = $date
+        $cell.Margin = [Windows.Thickness]::new(1)
+        $cell.CornerRadius = [Windows.CornerRadius]::new(6)
+        $holiday = $script:holidayCalendar.days[$date]
+        if ($holiday) {
+            $content = [Windows.Controls.StackPanel]::new()
+            $content.Orientation = 'Horizontal'
+            $content.HorizontalAlignment = 'Center'
+            $content.VerticalAlignment = 'Center'
+            $badge = [Windows.Controls.TextBlock]::new()
+            $badge.Text = $holiday.marker
+            $badge.FontSize = 10
+            $badge.FontWeight = 'SemiBold'
+            $badge.VerticalAlignment = 'Center'
+            $badge.Margin = [Windows.Thickness]::new(2, 0, 0, 0)
+            $badge.Foreground = New-Brush '#A4293E'
+            $cell.Background = New-Brush '#B9F9DBE0'
+            if ($holiday.marker -eq '班') {
+                $badge.Foreground = New-Brush '#754414'
+                $cell.Background = New-Brush '#BDF5E3CC'
+            }
+            $cell.Child = $content
+            [void]$content.Children.Add($label)
+            [void]$content.Children.Add($badge)
+            $cell.ToolTip = "$($date.ToString('M月d日')) · $($holiday.name)$($holiday.detail)"
+            [Windows.Automation.AutomationProperties]::SetName($cell, $cell.ToolTip)
+            $cell.Cursor = 'Hand'
+            $cell.Focusable = $true
+            $cell.Add_MouseLeftButtonUp({
+                param($sender, $eventArgs)
+                [Windows.Window]::GetWindow($sender).FindName('CalendarDetails').Text = [string]$sender.ToolTip
+            })
+            $cell.Add_KeyDown({
+                param($sender, $eventArgs)
+                if ($eventArgs.Key -in @('Return', 'Space')) {
+                    [Windows.Window]::GetWindow($sender).FindName('CalendarDetails').Text = [string]$sender.ToolTip
+                    $eventArgs.Handled = $true
+                }
+            })
+        }
+        if ($date -eq [DateTime]::Today) {
+            $cell.BorderBrush = New-Brush '#315D50'
+            $cell.BorderThickness = [Windows.Thickness]::new(1)
+            if (-not $holiday) {
+                $cell.Background = New-Brush '#315D50'
+                $label.Foreground = New-Brush '#FFFFFF'
+            }
+            $label.FontWeight = 'SemiBold'
+        }
+        [void]$grid.Children.Add($cell)
+    }
+}
+
+function Send-CardTask($card) {
+    $entry = $card.FindName('QuickInput')
+    $title = $entry.Text.Trim()
+    if ($title) {
+        Add-Task $title $null
+        $entry.Clear()
+        if ($script:filter -in @('DoneFilter', 'TodayFilter', 'OverdueFilter')) { $script:filter = 'OpenFilter' }
+        Set-Status $(if ($script:syncState) { '已保存，等待同步' } else { '已保存到本机' })
+        Refresh-Views
+    }
+}
+
+function Send-CardSearch($card) {
+    $keyword = $card.FindName('SearchInput').Text.Trim()
+    if ($keyword) {
+        Start-Process ('https://www.google.com/search?q=' + [Uri]::EscapeDataString($keyword))
+    }
+}
+
+function Open-Card([string]$kind, [bool]$activate = $true) {
+    if (-not $script:cards.ContainsKey($kind)) {
+        $card = Open-Window 'Mini.xaml'
+        $card.Tag = $kind
+        $geometry = $script:layout
+        $slot = 0
+        if ($kind -ne 'todo') {
+            $geometry = $script:layout.$kind
+            $card.FindName('TodoContent').Visibility = 'Collapsed'
+            $card.FindName('MiniSummary').Visibility = 'Collapsed'
+            if ($kind -eq 'calendar') {
+                $slot = 1
+                $card.Title = $card.FindName('CardTitle').Text = '月历'
+                $card.MinHeight = 250
+                $card.FindName('CalendarContent').Visibility = 'Visible'
+                foreach ($day in @('一', '二', '三', '四', '五', '六', '日')) {
+                    $heading = [Windows.Controls.TextBlock]::new()
+                    $heading.Text = $day
+                    $heading.TextAlignment = 'Center'
+                    [void]$card.FindName('Weekdays').Children.Add($heading)
+                }
+                foreach ($name in @('PrevMonth', 'NextMonth', 'CurrentMonth')) {
+                    $card.FindName($name).Add_Click({
+                        param($sender, $eventArgs)
+                        $window = [Windows.Window]::GetWindow($sender)
+                        $window.DataContext = switch ($sender.Name) {
+                            'PrevMonth' { $window.DataContext.AddMonths(-1) }
+                            'NextMonth' { $window.DataContext.AddMonths(1) }
+                            'CurrentMonth' { [DateTime]::Today.AddDays(1 - [DateTime]::Today.Day) }
+                        }
+                        Show-Calendar $window
+                    })
+                }
+                $card.DataContext = [DateTime]::Today.AddDays(1 - [DateTime]::Today.Day)
+                Show-Calendar $card
+            } else {
+                $slot = 2
+                $card.Title = $card.FindName('CardTitle').Text = '网页搜索'
+                $card.MinHeight = 125
+                $card.FindName('SearchContent').Visibility = 'Visible'
+                $card.FindName('SearchButton').Add_Click({
+                    param($sender, $eventArgs)
+                    Send-CardSearch ([Windows.Window]::GetWindow($sender))
+                })
+                $card.FindName('SearchInput').Add_KeyDown({
+                    param($sender, $eventArgs)
+                    if ($eventArgs.Key -eq 'Return') {
+                        $eventArgs.Handled = $true
+                        Send-CardSearch ([Windows.Window]::GetWindow($sender))
+                    }
+                })
+            }
+        } else {
+            $script:mini = $card
+            $card.FindName('QuickAdd').Add_Click({
+                param($sender, $eventArgs)
+                $window = [Windows.Window]::GetWindow($sender)
+                try { Send-CardTask $window }
+                catch {
+                    if ($script:smokeMode) { throw }
+                    [void][Windows.MessageBox]::Show($window, ('无法保存待办。' + $_.Exception.Message), '随身待办')
+                }
+            })
+            $card.FindName('QuickInput').Add_KeyDown({
+                param($sender, $eventArgs)
+                if ($eventArgs.Key -eq 'Return') {
+                    $eventArgs.Handled = $true
+                    $button = [Windows.Window]::GetWindow($sender).FindName('QuickAdd')
+                    $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                }
+            })
+        }
+
+        $area = [Windows.SystemParameters]::WorkArea
+        $card.Width = [Math]::Min($area.Width, [double]$geometry.width)
+        $card.Height = [Math]::Min($area.Height, [double]$geometry.height)
+        $card.Left = [Math]::Max($area.Left, $area.Right - $card.Width - 24)
+        $card.Top = $area.Top + 24
+        if ($slot -eq 1) { $card.Left = [Math]::Max($area.Left, $card.Left - 364) }
+        if ($slot -eq 2) {
+            $searchTop = $area.Top + 44 + [double]$script:layout.height
+            $card.Top = [Math]::Max($area.Top, [Math]::Min($searchTop, $area.Bottom - $card.Height - 24))
+        }
+        $system = [Windows.SystemParameters]
+        if ($null -ne $geometry.left -and $geometry.left -ge $system::VirtualScreenLeft -and
+            $geometry.left -lt ($system::VirtualScreenLeft + $system::VirtualScreenWidth - 100) -and
+            $geometry.top -ge $system::VirtualScreenTop -and
+            $geometry.top -lt ($system::VirtualScreenTop + $system::VirtualScreenHeight - 60)) {
+            $card.Left = $geometry.left
+            $card.Top = $geometry.top
+        }
+        $surface = $card.FindName('CardSurface')
+        $surface.ContextMenu.PlacementTarget = $surface
+        foreach ($action in $surface.ContextMenu.Items) {
+            if ($action -is [Windows.Controls.MenuItem]) {
+                $action.Add_Click({
+                    param($sender, $eventArgs)
+                    $window = [Windows.Window]::GetWindow($sender.Parent.PlacementTarget)
+                    switch ($sender.Tag) {
+                        'main' {
+                            if ($main.WindowState -eq 'Minimized') { $main.WindowState = 'Normal' }
+                            [void]$main.Activate()
+                        }
+                        'resize' {
+                            $window.FindName('CardResize').Visibility = if ($sender.IsChecked) { 'Visible' } else { 'Collapsed' }
+                        }
+                        'hide' { $window.Close() }
+                    }
+                })
+            }
+        }
+        $card.FindName('DragHandle').Add_MouseLeftButtonDown({
+            param($sender, $eventArgs)
+            if ($eventArgs.LeftButton -eq 'Pressed') { [Windows.Window]::GetWindow($sender).DragMove() }
+        })
+        $card.FindName('CardResize').Add_DragDelta({
+            param($sender, $eventArgs)
+            $window = [Windows.Window]::GetWindow($sender)
+            $window.Width = [Math]::Max($window.MinWidth, $window.Width + $eventArgs.HorizontalChange)
+            $window.Height = [Math]::Max($window.MinHeight, $window.Height + $eventArgs.VerticalChange)
+        })
+        $card.Add_Closing({
+            param($sender, $eventArgs)
+            $geometry = $script:layout
+            if ($sender.Tag -ne 'todo') { $geometry = $script:layout.($sender.Tag) }
+            $geometry.left = $sender.Left
+            $geometry.top = $sender.Top
+            $geometry.width = $sender.ActualWidth
+            $geometry.height = $sender.ActualHeight
+            if (-not $script:closingMain) {
+                $script:layout.openCards = @($script:layout.openCards | Where-Object { $_ -ne $sender.Tag })
+            }
+            try { Write-Json $layoutFile $script:layout }
+            catch { Set-Status '无法保存卡片位置。' }
+        })
+        $card.Add_Closed({
+            param($sender, $eventArgs)
+            $script:cards.Remove([string]$sender.Tag)
+            if ($sender.Tag -eq 'todo') { $script:mini = $null }
+        })
+        $script:cards[$kind] = $card
+        if ($kind -notin $script:layout.openCards) {
+            $script:layout.openCards = @($script:layout.openCards) + $kind
+        }
+    }
+    Set-Appearance
+    $window = $script:cards[$kind]
+    $window.ShowActivated = $activate
+    $window.Show()
+    if ($activate) { [void]$window.Activate() }
+}
+
+$acquired = $false
+try {
+    if ($mutex) {
+        try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) {
+            [void][Windows.MessageBox]::Show('随身待办已经在运行。', '随身待办')
+            return
+        }
+    }
+
+    $script:syncBusy = $false
+    Open-TaskProfile $script:dataFile
+    $script:filter = 'AllFilter'
+    $script:editingId = $null
+    $script:mini = $null
+    $script:cards = @{}
+    $script:closingMain = $false
+    $script:exitRequested = $false
+    $script:account = $null
+    $script:holidayCalendar = $null
+    $script:layout = Get-DefaultLayout
+    if ([IO.File]::Exists($layoutFile)) {
+        $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($property in $script:layout.PSObject.Properties) {
+            if ($savedLayout.PSObject.Properties[$property.Name]) {
+                $property.Value = $savedLayout.($property.Name)
+            }
+        }
+    }
+    $main = Open-Window 'Main.xaml'
+    $inputBox = $main.FindName('TitleInput')
+    $submit = $main.FindName('Submit')
+    $cancel = $main.FindName('CancelEdit')
+    $notesInput = $main.FindName('TaskNotes')
+    $priorityInput = $main.FindName('TaskPriority')
+    $searchBox = $main.FindName('TaskSearch')
+    $searchBox.Add_TextChanged({ Refresh-Views })
+    $main.FindName('ShowTaskDetails').Add_Click({
+        $panel = $main.FindName('TaskDetails')
+        $panel.Visibility = if ($panel.Visibility -eq 'Collapsed') { 'Visible' } else { 'Collapsed' }
+        if ($panel.Visibility -eq 'Visible') { [void]$notesInput.Focus() }
+    })
+    $dateInput = $main.FindName('DueDate')
+    $clearDate = $main.FindName('ClearDueDate')
+    $dateInput.Add_SelectedDateChanged({
+        $clearDate.Visibility = if ($dateInput.SelectedDate) { 'Visible' } else { 'Collapsed' }
+    })
+    $clearDate.Add_Click({ $dateInput.SelectedDate = $null })
+    $taskFilters = @('AllFilter', 'TodayFilter', 'OverdueFilter', 'OpenFilter', 'DoneFilter')
+    $script:displayedDay = [DateTime]::Today
+    $main.FindName('DateStamp').Text = $script:displayedDay.ToString('yyyy年M月d日 · dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
+    $dayTimer = [Windows.Threading.DispatcherTimer]::new()
+    $dayTimer.Interval = [TimeSpan]::FromMinutes(1)
+    $dayTimer.Add_Tick({
+        if ($script:displayedDay -ne [DateTime]::Today) {
+            $script:displayedDay = [DateTime]::Today
+            $main.FindName('DateStamp').Text = $script:displayedDay.ToString('yyyy年M月d日 · dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
+            Refresh-Views
+            if ($script:cards.ContainsKey('calendar')) { Show-Calendar $script:cards['calendar'] }
+        }
+    })
+    $dayTimer.Start()
+    $syncTimer = [Windows.Threading.DispatcherTimer]::new()
+    $syncTimer.Interval = [TimeSpan]::FromSeconds(10)
+    $syncTimer.Add_Tick({ Sync-MainTasks })
+    $syncTimer.Start()
+    $cardsButton = $main.FindName('DesktopCards')
+    $cardsButton.ContextMenu.PlacementTarget = $cardsButton
+    $cardsButton.Add_Click({
+        param($sender, $eventArgs)
+        $sender.ContextMenu.IsOpen = $true
+    })
+    $cardsButton.ContextMenu.Add_Opened({
+        param($sender, $eventArgs)
+        foreach ($action in $sender.Items) { $action.IsChecked = $script:cards.ContainsKey([string]$action.Tag) }
+    })
+    foreach ($action in $cardsButton.ContextMenu.Items) {
+        $action.Add_Click({
+            param($sender, $eventArgs)
+            $kind = [string]$sender.Tag
+            if ($script:cards.ContainsKey($kind)) { $script:cards[$kind].Close() }
+            else { Open-Card $kind }
+        })
+    }
+    $main.FindName('Preferences').Add_Click({ Open-Preferences })
+    $main.FindName('CloudTasks').Add_Click({ Open-CloudTasks })
+    $accountButton = $main.FindName('Account')
+    $accountButton.Add_Click({ Open-Account })
+    $accountButton.Add_ContextMenuOpening({
+        param($sender, $eventArgs)
+        if (-not $script:account) { $eventArgs.Handled = $true }
+    })
+    $accountButton.ContextMenu.Add_Opened({
+        param($sender, $eventArgs)
+        $sender.Items[0].IsEnabled = [bool]$script:account -and -not $script:account.email
+        $sender.Items[0].Header = if ($script:account.email) { '邮箱已绑定' } else { '绑定邮箱' }
+    })
+    $accountButton.ContextMenu.Items[0].Add_Click({ Open-EmailBinding })
+    $accountButton.ContextMenu.Items[1].Add_Click({
+        try { Disconnect-CloudAccount; Set-Account $null } catch { Set-Status $_.Exception.Message }
+    })
+    $main.FindName('MinimizeWindow').Add_Click({ $main.WindowState = 'Minimized' })
+    $main.FindName('MaximizeWindow').Add_Click({
+        if ($main.WindowState -eq 'Maximized') { $main.WindowState = 'Normal' }
+        else { $main.WindowState = 'Maximized' }
+    })
+    $closeButton = $main.FindName('CloseWindow')
+    $closeButton.Add_Click({ $main.Close() })
+    $exitItem = $closeButton.ContextMenu.Items[0]
+    $exitItem.Add_Click({
+        $script:exitRequested = $true
+        $main.Close()
+    })
+    $main.Add_StateChanged({
+        if ($main.WindowState -eq 'Maximized') { $main.FindName('MaximizeWindow').Content = [char]0xE923 }
+        else { $main.FindName('MaximizeWindow').Content = [char]0xE922 }
+    })
+    $submit.Add_Click({ Submit-Task })
+    $cancel.Add_Click({ Set-Editor $null })
+    $inputBox.Add_KeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Key -eq 'Return') {
+            $eventArgs.Handled = $true
+            Submit-Task
+        }
+        if ($eventArgs.Key -eq 'Escape' -and $script:editingId) {
+            $eventArgs.Handled = $true
+            Set-Editor $null
+        }
+    })
+    foreach ($name in $taskFilters) {
+        $main.FindName($name).Add_Click({
+            param($sender, $eventArgs)
+            $script:filter = $sender.Name
+            Refresh-Views
+        })
+    }
+    $main.Add_Closing({
+        param($sender, $eventArgs)
+        if ($script:layout.minimizeOnClose -and -not $script:exitRequested -and $sender.WindowState -ne 'Minimized') {
+            $eventArgs.Cancel = $true
+            $sender.WindowState = 'Minimized'
+        }
+    })
+    $main.Add_Closed({
+        $script:closingMain = $true
+        $dayTimer.Stop()
+        $syncTimer.Stop()
+        foreach ($card in @($script:cards.Values)) { $card.Close() }
+    })
+    $main.Add_ContentRendered({
+        if (-not $script:smokeMode) {
+            $lastAccountPath = Join-Path $dataDirectory 'last-account.txt'
+            if ([IO.File]::Exists($lastAccountPath) -and -not $script:account) {
+                $lastAccountId = [IO.File]::ReadAllText($lastAccountPath)
+                $cachedAccount = Read-LocalAccounts | Where-Object id -eq $lastAccountId | Select-Object -First 1
+                if ($cachedAccount) { Set-Account $cachedAccount }
+            }
+            foreach ($kind in @($script:layout.openCards)) {
+                if ($kind -in @('todo', 'calendar', 'search')) { Open-Card $kind $false }
+            }
+            Sync-MainTasks
+        }
+    })
+    Set-Appearance
+    if ($script:syncState) { Set-MainSyncStatus '正在连接同步服务' }
+    Update-AutoStartTarget
+
+    if ($SmokeDirectory) {
+        $main.Show()
+        $iconSizes = @($main.Icon.Decoder.Frames | ForEach-Object { $_.PixelWidth })
+        if (16 -notin $iconSizes -or 24 -notin $iconSizes -or 256 -notin $iconSizes) {
+            throw '任务栏图标缺少预期的分辨率。'
+        }
+        $inputBox.Text = '验收待办'
+        $dateInput.SelectedDate = [DateTime]::Today
+        $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $task = $script:tasks[0]
+        if ($task.title -ne '验收待办' -or (Read-TaskDueDate $task) -ne [DateTime]::Today) {
+            throw '添加待办或保存到期日期失败。'
+        }
+        $main.FindName('TodayFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $row = $main.FindName('TaskRows').Children[0]
+        if ($row.Child.Children[1].Tag -ne $task.id) { throw '今天到期视图未找到对应待办。' }
+        $row.Child.Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($dateInput.SelectedDate -ne [DateTime]::Today) { throw '编辑未读回到期日期。' }
+        $inputBox.Text = '验收已修改'
+        $dateInput.SelectedDate = [DateTime]::Today.AddDays(-1)
+        $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($main.FindName('TaskRows').Children[0] -isnot [Windows.Controls.TextBlock]) { throw '过期任务还出现在今天到期视图。' }
+        $main.FindName('OverdueFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($main.FindName('TaskRows').Children[0].Child.Children[1].Tag -ne $task.id) { throw '已逾期视图未找到对应待办。' }
+        $cardsButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $cardsMenu = $cardsButton.ContextMenu
+        if (-not $cardsMenu.IsOpen -or $cardsMenu.Items[0].IsChecked) { throw '桌面卡片菜单状态错误。' }
+        $cardsMenu.Items[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        $cardsMenu.IsOpen = $false
+        if (-not $script:mini) { throw '桌面卡片菜单未打开待办卡。' }
+        $cardMenu = $script:mini.FindName('CardSurface').ContextMenu
+        $resizeAction = $cardMenu.Items[1]
+        if ($script:mini.FindName('CardResize').Visibility -ne 'Collapsed') { throw '默认显示了卡片缩放手柄。' }
+        $resizeAction.IsChecked = $true
+        $resizeAction.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:mini.FindName('CardResize').Visibility -ne 'Visible') { throw '卡片右键菜单未打开缩放。' }
+        $resizeAction.IsChecked = $false
+        $resizeAction.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        $checkbox = $script:mini.FindName('MiniRows').Children[0].Child.Children[0]
+        $checkbox.IsChecked = $true
+        $checkbox.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.CheckBox]::ClickEvent))
+        $saved = @(Read-Tasks)
+        if ($saved.Count -ne 1 -or $saved[0].id -ne $task.id -or $saved[0].title -ne '验收已修改' -or
+            -not $saved[0].completedAt -or (Read-TaskDueDate $saved[0]) -ne [DateTime]::Today.AddDays(-1)) {
+            throw '添加、编辑、完成或重读验证失败。'
+        }
+        if ($main.FindName('TaskRows').Children[0] -isnot [Windows.Controls.TextBlock]) { throw '已完成待办还出现在逾期视图。' }
+        if ($main.FindName('Remaining').Text -ne '0' -or $script:mini.FindName('MiniSummary').Text -ne '0 项待完成') {
+            throw '两处窗口的任务状态未同步更新。'
+        }
+        $doneFilter = $main.FindName('DoneFilter')
+        $doneFilter.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $checkbox = $main.FindName('TaskRows').Children[0].Child.Children[1]
+        $checkbox.IsChecked = $false
+        $checkbox.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.CheckBox]::ClickEvent))
+        $reopened = @(Read-Tasks)
+        if ($reopened[0].completedAt -or $main.FindName('Remaining').Text -ne '1' -or $main.FindName('TaskRows').Children[0] -isnot [Windows.Controls.TextBlock]) {
+            throw '重新打开待办或筛选验证失败。'
+        }
+        $main.FindName('OverdueFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $main.FindName('TaskRows').Children[0].Child.Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $clearDate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ((Read-Tasks).dueDate) { throw '无法清除已经保存的到期日期。' }
+        [void]$main.Dispatcher.InvokeAsync([Action]{
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '布局设置' | Select-Object -First 1
+            $dialog.FindName('ShowOverview').IsChecked = $false
+            $dialog.FindName('PinMini').IsChecked = $false
+            $dialog.FindName('AutoStart').IsChecked = $true
+            $dialog.FindName('CloseBehavior').SelectedIndex = 1
+            $dialog.FindName('Theme').SelectedIndex = 1
+            $dialog.FindName('OpacityLevel').Value = 0.7
+            $dialog.FindName('Save').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            if ($dialog.IsVisible) { $dialog.Close() }
+        })
+        $main.FindName('Preferences').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($savedLayout.overview -or $savedLayout.pinned -or $savedLayout.theme -ne 1 -or
+            $main.FindName('OverviewColumn').Width.Value -ne 0 -or $script:mini.Topmost -or
+            $script:mini.FindName('CardSurface').Background.Color.A -ne [byte](255 * 0.7)) {
+            throw '布局保存或应用失败。'
+        }
+        if (-not [IO.File]::Exists($startupLink)) { throw '未生成当前用户的启动快捷方式。' }
+        Set-AutoStart $false
+        if ([IO.File]::Exists($startupLink)) { throw '关闭自启动后仍有启动快捷方式。' }
+        $closeButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not $savedLayout.minimizeOnClose -or $main.WindowState -ne 'Minimized' -or
+            -not $main.ShowInTaskbar -or -not $script:mini.IsVisible -or $script:closingMain) {
+            throw '关闭主窗口后未最小化到任务栏，或桌面卡片被关闭。'
+        }
+        $main.WindowState = 'Normal'
+
+        Open-Card 'calendar'
+        Open-Card 'search'
+        $monthCard = $script:cards['calendar']
+        $searchCard = $script:cards['search']
+        $previousMonth = $monthCard.DataContext
+        $monthCard.FindName('NextMonth').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($monthCard.FindName('CalendarDays').Children.Count -ne 42 -or $monthCard.DataContext -ne $previousMonth.AddMonths(1)) {
+            throw '月历展示或翻页失败。'
+        }
+        $monthCard.DataContext = [DateTime]::new(2027, 2, 1)
+        Show-Calendar $monthCard
+        $calendarCells = $monthCard.FindName('CalendarDays').Children
+        $holidayCell = $calendarCells | Where-Object Tag -eq ([DateTime]::new(2027, 2, 5))
+        $workCell = $calendarCells | Where-Object Tag -eq ([DateTime]::new(2027, 2, 14))
+        if ($holidayCell.Child.Children[1].Text -ne '休' -or $workCell.Child.Children[1].Text -ne '班' -or
+            $workCell.ToolTip -ne '2月14日 · 春节调休上班') {
+            throw '月历没有正确展示春节的放假和补班安排。'
+        }
+        $monthCard.DataContext = [DateTime]::new(2026, 12, 1)
+        Show-Calendar $monthCard
+        $newYearCell = $monthCard.FindName('CalendarDays').Children | Where-Object Tag -eq ([DateTime]::new(2027, 1, 1))
+        if ($newYearCell.Child.Children[1].Text -ne '休' -or $script:holidayCalendar.days.Count -ne 106) {
+            throw '月历跨年标记或节假日数据不完整。'
+        }
+        $monthCard.DataContext = [DateTime]::new(2028, 1, 1)
+        Show-Calendar $monthCard
+        if ($monthCard.FindName('CalendarDetails').Text -ne '2028 年放假调休安排未收录') {
+            throw '未收录年份的提示不正确。'
+        }
+        if ($searchCard.FindName('SearchContent').Visibility -ne 'Visible' -or $searchCard.WindowStyle -ne 'None') {
+            throw '搜索卡没有以无边框模式打开。'
+        }
+        $searchCard.Left = 100
+        $searchCard.Top = 105
+        $searchCard.FindName('CardSurface').ContextMenu.Items[3].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:cards.ContainsKey('search')) { throw '卡片右键菜单未隐藏卡片。' }
+        Open-Card 'search'
+        if ($script:cards['search'].Left -ne 100 -or $script:cards['search'].Top -ne 105) { throw '卡片位置未恢复。' }
+
+        [void]$main.Dispatcher.InvokeAsync([Action]{
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '随身待办账号' | Select-Object -First 1
+            $dialog.FindName('SwitchAccountMode').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            $dialog.FindName('Username').Text = 'smoke-user'
+            $dialog.FindName('Password').Password = 'test-password-123'
+            $dialog.FindName('Email').Text = 'smoke@example.com'
+            $register = $dialog.FindName('Register')
+            $send = $dialog.FindName('SendCode')
+            try {
+                $register.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if ($script:account -or [IO.File]::Exists($accountsFile)) { throw '邮箱未验证就创建了账号。' }
+                $send.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if (-not $send.Tag) { throw $dialog.FindName('Feedback').Text }
+                $file = Join-Path $env:SUISHEN_SMOKE_EMAIL_OUTBOX ($send.Tag + '.json')
+                $mail = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+                $dialog.FindName('EmailCode').Text = if ($mail.code -eq '000000') { '111111' } else { '000000' }
+                $register.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if ($script:account -or [IO.File]::Exists($accountsFile)) { throw '错误验证码被接受。' }
+                $dialog.FindName('EmailCode').Text = $mail.code
+                $register.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            } catch {
+                $script:accountSmokeError = $_.Exception.Message
+            } finally {
+                if ($dialog.IsVisible) { $dialog.Close() }
+            }
+        })
+        $accountButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($script:accountSmokeError) { throw $script:accountSmokeError }
+        if ($script:account.username -ne 'smoke-user' -or $script:account.email -ne 'smoke@example.com' -or $script:tasks.Count -ne 0) {
+            throw '邮件验证后注册或账号数据隔离失败。'
+        }
+        $script:mini.FindName('QuickInput').Text = '账号待办'
+        $script:mini.FindName('QuickAdd').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($script:tasks.Count -ne 1 -or $script:tasks[0].title -ne '账号待办') { throw '卡片新增待办失败。' }
+        $accountButton.ContextMenu.Items[1].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:account -or $script:tasks[0].title -ne '验收已修改') { throw '退出账号后未恢复访客清单。' }
+        $rejected = $false
+        try { [void](Get-Account 'SMOKE@EXAMPLE.COM' 'wrong-password' $false) }
+        catch { $rejected = $_.Exception.Message -eq '账号或密码不正确。' }
+        if (-not $rejected) { throw '错误密码未被拒绝。' }
+        [void]$main.Dispatcher.InvokeAsync([Action]{
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '随身待办账号' | Select-Object -First 1
+            $dialog.FindName('Username').Text = 'SMOKE@EXAMPLE.COM'
+            $dialog.FindName('Password').Password = 'test-password-123'
+            $dialog.FindName('SignIn').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            if ($dialog.IsVisible) { $dialog.Close() }
+        })
+        $accountButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($script:account.username -ne 'smoke-user' -or $script:tasks[0].title -ne '账号待办') {
+            throw '用邮箱登录未恢复账号清单。'
+        }
+        $legacyRecord = Read-LocalAccounts
+        $legacyRecord.PSObject.Properties.Remove('email')
+        Write-Json $accountsFile @{ schemaVersion = 1; accounts = @($legacyRecord) }
+        Set-Account (Get-Account 'smoke-user' 'test-password-123' $false)
+        [void]$main.Dispatcher.InvokeAsync([Action]{
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '绑定邮箱' | Select-Object -First 1
+            $dialog.FindName('Email').Text = 'legacy@example.com'
+            $send = $dialog.FindName('SendCode')
+            try {
+                $send.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if (-not $send.Tag) { throw $dialog.FindName('Feedback').Text }
+                $file = Join-Path $env:SUISHEN_SMOKE_EMAIL_OUTBOX ($send.Tag + '.json')
+                $mail = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+                $dialog.FindName('EmailCode').Text = $mail.code
+                $dialog.FindName('Password').Password = 'wrong-password'
+                $bind = $dialog.FindName('BindEmail')
+                $bind.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if ($script:account.email) { throw '错误密码下绑定了邮箱。' }
+                $dialog.FindName('Password').Password = 'test-password-123'
+                $bind.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            } catch {
+                $script:accountSmokeError = $_.Exception.Message
+            } finally {
+                if ($dialog.IsVisible) { $dialog.Close() }
+            }
+        })
+        $accountButton.ContextMenu.Items[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:accountSmokeError) { throw $script:accountSmokeError }
+        if ($script:account.email -ne 'legacy@example.com' -or (Get-Account 'legacy@example.com' 'test-password-123' $false).id -ne $legacyRecord.id) {
+            throw '旧账号未能绑定邮箱或用邮箱登录。'
+        }
+        Set-Account $null
+        $originalTestService = $env:SUISHEN_SMOKE_EMAIL_URL
+        $env:SUISHEN_SMOKE_EMAIL_URL = $null
+        try {
+            [void]$main.Dispatcher.InvokeAsync([Action]{
+                $dialog = $main.OwnedWindows | Where-Object Title -eq '随身待办账号' | Select-Object -First 1
+                try {
+                    $dialog.FindName('SwitchAccountMode').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    $dialog.FindName('Username').Text = 'offline-user'
+                    $dialog.FindName('Password').Password = 'test-password-123'
+                    $dialog.FindName('Email').Text = 'optional@example.com'
+                    if ($dialog.FindName('EmailVerificationFields').Visibility -ne 'Visible') { throw '填写邮箱后未出现验证码。' }
+                    $dialog.FindName('Email').Clear()
+                    if ($dialog.FindName('EmailVerificationFields').Visibility -ne 'Collapsed') { throw '邮箱留空时仍显示验证码。' }
+                    $dialog.FindName('Register').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    if ($dialog.IsVisible) { throw $dialog.FindName('Feedback').Text }
+                } catch {
+                    $script:accountSmokeError = $_.Exception.Message
+                } finally {
+                    if ($dialog.IsVisible) { $dialog.Close() }
+                }
+            })
+            $accountButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            if ($script:accountSmokeError) { throw $script:accountSmokeError }
+            if ($script:account.username -ne 'offline-user' -or $script:account.email -or
+                (Get-Account 'offline-user' 'test-password-123' $false).id -ne $script:account.id) {
+                throw '未配置邮件服务时无法完成无邮箱注册或登录。'
+            }
+        } finally { $env:SUISHEN_SMOKE_EMAIL_URL = $originalTestService }
+        if ($env:SUISHEN_PREVIEW_DIR) {
+            $script:layout.overview = $true
+            $script:layout.theme = 0
+            $script:layout.opacity = 0.85
+            $script:filter = 'AllFilter'
+            $script:tasks = @(
+                (New-Task '确认项目下一步的安排' ([DateTime]::Today.ToString('yyyy-MM-dd')))
+                (New-Task '整理下午会议的笔记' ([DateTime]::Today.AddDays(-1).ToString('yyyy-MM-dd')))
+                (New-Task '把新版本装到测试电脑' ([DateTime]::Today.AddDays(2).ToString('yyyy-MM-dd')))
+                (New-Task '备份本周的工作文件')
+            )
+            $script:tasks[3].completedAt = [DateTimeOffset]::UtcNow.ToString('o')
+            $main.FindName('Account').Content = '登录'
+            Set-Status ''
+            Set-Appearance
+            [void][IO.Directory]::CreateDirectory($env:SUISHEN_PREVIEW_DIR)
+            Export-WindowPreview $main (Join-Path $env:SUISHEN_PREVIEW_DIR 'main.png')
+            Export-WindowPreview $script:mini (Join-Path $env:SUISHEN_PREVIEW_DIR 'todo-card.png')
+            $monthCard.DataContext = [DateTime]::new(2027, 2, 1)
+            Show-Calendar $monthCard
+            Export-WindowPreview $monthCard (Join-Path $env:SUISHEN_PREVIEW_DIR 'calendar-card.png')
+        }
+        $syncProfilePath = Join-Path $dataDirectory 'sync-profile\tasks.json'
+        $legacy = New-Task '已存在的本机待办' '2027-01-09'
+        $legacy.completedAt = '2026-12-15T09:20:01+00:00'
+        Write-Json $syncProfilePath @{ schemaVersion = 1; tasks = @($legacy) }
+        Open-TaskProfile $syncProfilePath
+        $testSession = New-CloudSession 'test-user' 'test-password-123' $false
+        $testKey = $testSession.token
+        Start-MainSync $testSession
+        $snapshot = Invoke-CloudTasks $testKey 'GET' '/v1/tasks'
+        $migrated = $snapshot.tasks | Where-Object id -eq $legacy.id
+        if ($migrated.dueDate -ne $legacy.dueDate -or $migrated.completedAt -ne $legacy.completedAt -or
+            $main.FindName('MainSyncStatus').Text -ne '已保存到云端，等待鸿蒙') {
+            throw '主清单合并未保留原任务或同步状态。'
+        }
+        Start-MainSync $testSession
+        if ((Invoke-CloudTasks $testKey 'GET' '/v1/tasks').tasks.Count -ne 1) { throw '重复启动同步创建了重复任务。' }
+        $testUrl = $env:SUISHEN_SMOKE_TASKS_URL
+        try {
+            $env:SUISHEN_SMOKE_TASKS_URL = 'http://127.0.0.1:1'
+            Add-Task '断网新增后补传' $null
+            $offlineId = $script:tasks[0].id
+            Sync-MainTasks
+            Open-TaskProfile $syncProfilePath
+            if ($script:syncState.pending.Count -ne 1 -or (Find-Task $offlineId).title -ne '断网新增后补传') {
+                throw '断网时没有保留未同步操作。'
+            }
+        } finally { $env:SUISHEN_SMOKE_TASKS_URL = $testUrl }
+        Start-MainSync $testSession
+        $head = Invoke-CloudTasks $testKey 'GET' '/v1/tasks'
+        if (-not ($head.tasks | Where-Object id -eq $offlineId) -or $script:syncState.pending.Count) { throw '恢复联网后未补传。' }
+        $phoneHeaders = @{ Authorization = 'Bearer ' + $testKey; 'X-Device-Kind' = 'harmony' }
+        $phone = Invoke-RestMethod -Uri ($testUrl + '/v1/tasks/' + $offlineId) -Headers $phoneHeaders -Method Patch -ContentType 'application/json' -Body '{"completed":true}'
+        [void](Invoke-RestMethod -Uri ($testUrl + '/v1/sync/ack') -Headers $phoneHeaders -Method Post -ContentType 'application/json' -Body (@{ revision = $phone.revision } | ConvertTo-Json))
+        Sync-MainTasks
+        if (-not (Find-Task $offlineId).completedAt -or $main.FindName('MainSyncStatus').Text -ne '两端数据已同步') {
+            throw 'Windows 未自动拉取鸿蒙完成状态或未显示两端已同步。'
+        }
+        $exitItem.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if (-not $script:closingMain -or $script:cards.Count -ne 0) { throw '显式退出未关闭主窗口和桌面卡片。' }
+        $finalLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($finalLayout.openCards.Count -ne 3) { throw '重启前未保留打开中的卡片。' }
+        Write-Output 'Windows smoke test passed.'
+    } else {
+        [void]$main.ShowDialog()
+    }
+} catch {
+    if ($SmokeDirectory) { throw }
+    [void][Windows.MessageBox]::Show($_.Exception.Message, '随身待办')
+    exit 1
+} finally {
+    if ($acquired) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
+}

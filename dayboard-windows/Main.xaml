@@ -1,0 +1,194 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="随身待办" Width="1100" Height="690" MinWidth="800" MinHeight="515"
+        WindowStartupLocation="CenterScreen" WindowStyle="None" Background="#F5F7F6"
+        FontFamily="Microsoft YaHei UI" Foreground="#172C27" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="49" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0"/>
+    </shell:WindowChrome.WindowChrome>
+    <Border BorderBrush="#DCE4E0" BorderThickness="1">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="50"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+            <Border BorderBrush="#E3E8E5" BorderThickness="0,0,0,1" Background="#F9FAF9">
+                <DockPanel Margin="18,0,7,0">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="DesktopCards" Style="{DynamicResource RailButton}" AutomationProperties.Name="桌面卡片"
+                                ToolTip="显示或隐藏桌面卡片" Margin="0,0,12,0" Padding="8,4" Height="31">
+                            <Button.ContextMenu>
+                                <ContextMenu Placement="Bottom" FontFamily="Microsoft YaHei UI" Foreground="#243A32">
+                                    <MenuItem Header="待办卡" Tag="todo" IsCheckable="True"/>
+                                    <MenuItem Header="月历卡" Tag="calendar" IsCheckable="True"/>
+                                    <MenuItem Header="搜索卡" Tag="search" IsCheckable="True"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{DynamicResource NavIcon}" Text="&#xE80A;" Width="19"/>
+                                <TextBlock Text="桌面卡片"/>
+                                <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="MinimizeWindow" Style="{DynamicResource ChromeButton}" Content="&#xE921;" AutomationProperties.Name="最小化"/>
+                        <Button x:Name="MaximizeWindow" Style="{DynamicResource ChromeButton}" Content="&#xE922;" AutomationProperties.Name="最大化或还原"/>
+                        <Button x:Name="CloseWindow" Style="{DynamicResource ChromeCloseButton}" Content="&#xE8BB;" AutomationProperties.Name="关闭">
+                            <Button.ContextMenu>
+                                <ContextMenu FontFamily="Microsoft YaHei UI">
+                                    <MenuItem Header="退出随身待办"/>
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="BrandMark" Width="26" Height="26" CornerRadius="8" Background="#17604E">
+                            <TextBlock Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="12" Foreground="White"
+                                       VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                        </Border>
+                        <TextBlock Text="随身待办" FontWeight="SemiBold" FontSize="14" Margin="9,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="182"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Border Background="#EDF2EF" BorderBrush="#E1E8E3" BorderThickness="0,0,1,0" Padding="14,22,14,15">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top">
+                            <TextBlock Text="清单" Style="{DynamicResource SectionLabel}" Margin="10,0,0,9"/>
+                            <Button x:Name="AllFilter" Content="全部待办" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="TodayFilter" Content="今天到期" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="OverdueFilter" Content="已逾期" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="OpenFilter" Content="待完成" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="CloudTasks" Content="待办同步" Style="{DynamicResource RailButton}" Margin="0,15,0,0"/>
+                            <TextBlock x:Name="MainSyncStatus" Text="登录账号后自动同步" Foreground="#536B60" FontSize="11"
+                                       TextWrapping="Wrap" Margin="10,5,6,0"/>
+                        </StackPanel>
+                        <StackPanel DockPanel.Dock="Bottom">
+                            <Border Height="1" Background="#DAE3DC" Margin="8,0,8,7"/>
+                            <Button x:Name="Preferences" Style="{DynamicResource RailButton}" AutomationProperties.Name="布局设置">
+                                <StackPanel Orientation="Horizontal"><TextBlock Style="{DynamicResource NavIcon}" Text="&#xE713;"/><TextBlock Text="布局设置"/></StackPanel>
+                            </Button>
+                            <Button x:Name="Account" Content="登录" Style="{DynamicResource RailButton}">
+                                <Button.ContextMenu>
+                                    <ContextMenu Placement="Top" FontFamily="Microsoft YaHei UI">
+                                        <MenuItem Header="绑定邮箱" Tag="bind"/>
+                                        <MenuItem Header="退出账号" Tag="signOut"/>
+                                    </ContextMenu>
+                                </Button.ContextMenu>
+                            </Button>
+                        </StackPanel>
+                        <Border/>
+                    </DockPanel>
+                </Border>
+                <Grid Grid.Column="1" Background="#FFFFFF">
+                    <Grid Margin="35,27,35,16">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <DockPanel Margin="0,0,0,19">
+                            <StackPanel DockPanel.Dock="Right" Width="148" VerticalAlignment="Bottom" Margin="12,0,0,0">
+                                <Label Target="{Binding ElementName=TaskSearch}" Content="搜索任务" Padding="0,0,0,4" Foreground="#596F67"/>
+                                <TextBox x:Name="TaskSearch" Height="32" ToolTip="搜索任务标题和备注" AutomationProperties.Name="搜索任务"/>
+                            </StackPanel>
+                            <StackPanel>
+                            <TextBlock x:Name="DateStamp" Foreground="#596F67" FontSize="13"/>
+                            <TextBlock x:Name="ViewTitle" Text="全部待办" FontSize="33" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <Grid Grid.Row="1">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="OverviewColumn" Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="Overview" Background="#E9F3ED" CornerRadius="13" Padding="18,10,20,12" Margin="0,0,0,17">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock x:Name="Remaining" Text="0" FontFamily="Segoe UI" FontSize="37" FontWeight="SemiBold" Margin="0,0,10,2"/>
+                                        <TextBlock Text="项待完成" FontSize="13" VerticalAlignment="Bottom" Margin="0,0,0,10"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="23,3,0,0">
+                                        <TextBlock x:Name="CompletedSummary" Foreground="#51685E" FontSize="12" HorizontalAlignment="Right"/>
+                                        <ProgressBar x:Name="Completion" Height="6" Margin="0,8,0,0" Background="#CDDCD4"
+                                                     Foreground="#17604E" IsTabStop="False">
+                                            <ProgressBar.Template>
+                                                <ControlTemplate TargetType="ProgressBar">
+                                                    <Grid x:Name="PART_Track">
+                                                        <Border Background="{TemplateBinding Background}" CornerRadius="3"/>
+                                                        <Border x:Name="PART_Indicator" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left" CornerRadius="3"/>
+                                                    </Grid>
+                                                </ControlTemplate>
+                                            </ProgressBar.Template>
+                                        </ProgressBar>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+                        </Grid>
+                        <Border Grid.Row="2" Background="#F7F9F8" BorderBrush="#DDE7E1" BorderThickness="1" CornerRadius="11" Padding="7" Margin="0,0,0,15">
+                            <StackPanel>
+                            <DockPanel>
+                                <Button x:Name="Submit" DockPanel.Dock="Right" Content="添加" Style="{DynamicResource PrimaryButton}" MinWidth="65"/>
+                                <Button x:Name="CancelEdit" DockPanel.Dock="Right" Content="取消" Visibility="Collapsed" Margin="0,0,5,0"/>
+                                <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注和优先级"/>
+                                <Button x:Name="ClearDueDate" DockPanel.Dock="Right" Content="×" Visibility="Collapsed"
+                                        Margin="0,0,5,0" Padding="8,4" ToolTip="清除到期日期" AutomationProperties.Name="清除到期日期"/>
+                                <DatePicker x:Name="DueDate" DockPanel.Dock="Right" Language="zh-CN" Width="124" Margin="0,0,6,0"
+                                            VerticalAlignment="Center" SelectedDateFormat="Short" ToolTip="选择到期日期（选填）"
+                                            AutomationProperties.Name="到期日期">
+                                    <DatePicker.Resources>
+                                        <Style TargetType="DatePickerTextBox">
+                                            <Setter Property="IsReadOnly" Value="True"/>
+                                        </Style>
+                                    </DatePicker.Resources>
+                                </DatePicker>
+                                <Grid Margin="6,0,2,0">
+                                    <TextBox x:Name="TitleInput" BorderThickness="0" Background="Transparent"
+                                             VerticalContentAlignment="Center" MaxLength="160" FontSize="14" AutomationProperties.Name="待办标题"/>
+                                    <TextBlock Text="添加待办，按 Enter 保存" Foreground="#5D7369" VerticalAlignment="Center"
+                                               Margin="7,0,0,0" IsHitTestVisible="False">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Text, ElementName=TitleInput}" Value="">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                            </DockPanel>
+                            <DockPanel x:Name="TaskDetails" Visibility="Collapsed" Margin="6,8,2,0">
+                                <ComboBox x:Name="TaskPriority" DockPanel.Dock="Right" Width="77" Height="31" Margin="6,0,0,0"
+                                          VerticalAlignment="Top" SelectedIndex="0" AutomationProperties.Name="优先级">
+                                    <ComboBoxItem Content="普通"/>
+                                    <ComboBoxItem Content="重要"/>
+                                    <ComboBoxItem Content="紧急"/>
+                                </ComboBox>
+                                <TextBox x:Name="TaskNotes" Height="54" MaxLength="1000" AcceptsReturn="True"
+                                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" ToolTip="任务备注（选填）" AutomationProperties.Name="任务备注"/>
+                            </DockPanel>
+                            </StackPanel>
+                        </Border>
+                        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="TaskRows" Margin="0,0,2,0"/>
+                        </ScrollViewer>
+                        <TextBlock x:Name="Status" Grid.Row="4" Foreground="#5D7369" Margin="0,7,0,0" TextWrapping="Wrap" FontSize="12"/>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>
