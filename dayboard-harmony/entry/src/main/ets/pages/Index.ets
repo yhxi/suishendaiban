@@ -1,28 +1,40 @@
 import { util } from '@kit.ArkTS';
-import { Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, SyncState, Todo,
-  Acknowledgement } from '../sync/Cloud';
+import { Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, Todo, TaskFields } from '../sync/Cloud';
 import { UpdatePanel } from './UpdatePanel';
+import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
+  isOverdue, matchingTasks, monthTitle, moveMonth } from './TaskViews';
 
 @Entry
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
-  @State private title: string = '';
+  @State private page: string = '清单';
+  @State private filter: string = '全部';
+  @State private query: string = '';
+  @State private today: string = dateKey(new Date());
+  @State private selectedDay: string = dateKey(new Date());
+  @State private editorOpen: boolean = false;
+  @State private editorTitle: string = '';
+  @State private editorNotes: string = '';
+  @State private editorPriority: number = 0;
+  @State private editorDate: string = '';
+  @State private showDatePicker: boolean = false;
+  @State private editorError: string = '';
   @State private username: string = '';
   @State private password: string = '';
   @State private signedIn: boolean = false;
   @State private settingsOpen: boolean = false;
   @State private updatesOpen: boolean = false;
   @State private busy: boolean = false;
+  @State private refreshing: boolean = false;
   @State private ready: boolean = false;
-  @State private status: string = '正在连接';
-  @State private windows: string = '未确认';
-  @State private harmony: string = '未确认';
   @State private message: string = '';
   private cloud: Cloud | null = null;
   private clock: number = -1;
   private draftId: string = '';
-  private draftTitle: string = '';
+  private draftKey: string = '';
+  private original: Todo | null = null;
+  private loading: Promise<void> | null = null;
 
   async aboutToAppear(): Promise<void> {
     const session = await loadSession();
@@ -33,13 +45,14 @@ struct Index {
       await this.refresh();
     } else {
       this.settingsOpen = true;
-      this.status = '登录账号后自动同步';
     }
   }
 
   onPageShow(): void {
+    this.today = dateKey(new Date());
     if (this.clock < 0) {
       this.clock = setInterval(() => {
+        this.today = dateKey(new Date());
         this.refresh();
       }, 15000);
     }
@@ -51,65 +64,51 @@ struct Index {
     this.clock = -1;
   }
 
-  private platformState(device: Acknowledgement | null, revision: number): string {
-    if (device === null) {
-      return '未连接';
-    }
-    return device.revision === revision ? '已同步' : '等待同步';
-  }
-
-  private async apply(cloud: Cloud, snapshot: Snapshot): Promise<void> {
+  private apply(cloud: Cloud, snapshot: Snapshot): void {
     if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision)) {
       throw new Error('服务器数据格式有误。');
     }
     this.tasks = snapshot.tasks;
     this.ready = true;
-    let state: SyncState;
-    try {
-      state = await cloud.seen(snapshot.revision);
-    } catch (error) {
-      if ((error as Error).message === LOGIN_REQUIRED) {
-        throw new Error(LOGIN_REQUIRED);
-      }
-      throw new Error('已收到待办，但服务器未确认同步状态。请刷新重试。');
-    }
-    this.windows = this.platformState(state.windows, state.revision);
-    this.harmony = this.platformState(state.harmony, state.revision);
-    if (state.revision !== snapshot.revision) {
-      this.status = '服务器有更新';
-    } else if (this.windows === '已同步' && this.harmony === '已同步') {
-      this.status = '两端数据已同步';
-    } else {
-      this.status = '已保存到云端，等待另一端';
-    }
+    cloud.seen(snapshot.revision).catch(() => {});
   }
 
   private failed(error: Error): void {
-    this.status = '同步未确认';
-    this.windows = '未确认';
-    this.harmony = '未确认';
     this.message = /[\u4e00-\u9fff]/.test(error.message)
       ? error.message : '暂时无法连接同步服务，请检查网络后重试。';
     if (error.message === LOGIN_REQUIRED) {
       this.resetAccount();
-      this.status = '登录已失效';
       clearSession().catch(() => {});
     }
   }
 
-  private async refresh(): Promise<void> {
-    const cloud = this.cloud;
-    if (!cloud || this.busy) {
-      return;
+  private async readTasks(cloud: Cloud): Promise<void> {
+    const snapshot = await cloud.tasks();
+    if (this.cloud === cloud) {
+      this.apply(cloud, snapshot);
     }
-    this.busy = true;
+  }
+
+  private async refresh(manual: boolean = false): Promise<void> {
+    const cloud = this.cloud;
     try {
-      await this.apply(cloud, await cloud.tasks());
-      this.message = '';
+      if (!cloud || this.busy) {
+        return;
+      }
+      if (!this.loading) {
+        this.loading = this.readTasks(cloud).finally(() => { this.loading = null; });
+      }
+      await this.loading;
     } catch (error) {
-      this.failed(error as Error);
+      if (this.cloud === cloud && (error as Error).message === LOGIN_REQUIRED) {
+        this.failed(error as Error);
+      } else if (manual) {
+        this.getUIContext().getPromptAction().showToast({ message: '无法刷新，请检查网络后重试。' });
+      }
     } finally {
-      this.busy = false;
+      if (manual) {
+        this.refreshing = false;
+      }
     }
   }
 
@@ -132,7 +131,7 @@ struct Index {
       this.username = session.username;
       this.password = '';
       this.settingsOpen = false;
-      await this.apply(cloud, await cloud.tasks());
+      await this.readTasks(cloud);
       this.message = '';
     } catch (error) {
       this.failed(error as Error);
@@ -146,12 +145,14 @@ struct Index {
     this.signedIn = false;
     this.ready = false;
     this.tasks = [];
-    this.title = '';
+    this.editorOpen = false;
+    this.query = '';
+    this.filter = '全部';
+    this.page = '清单';
     this.draftId = '';
-    this.draftTitle = '';
+    this.draftKey = '';
+    this.original = null;
     this.settingsOpen = true;
-    this.windows = '未确认';
-    this.harmony = '未确认';
   }
 
   private async disconnect(): Promise<void> {
@@ -163,7 +164,6 @@ struct Index {
     try {
       await clearSession();
       this.resetAccount();
-      this.status = '已退出账号';
       this.message = '';
       await cloud.signOut().catch(() => {});
     } catch (_) {
@@ -173,25 +173,67 @@ struct Index {
     }
   }
 
-  private async add(): Promise<void> {
+  private openEditor(task: Todo | null): void {
+    this.original = task;
+    this.editorTitle = task?.title ?? '';
+    this.editorNotes = task?.notes ?? '';
+    this.editorPriority = task?.priority ?? 0;
+    this.editorDate = task ? task.dueDate ?? '' : this.page === '日历' ? this.selectedDay : '';
+    this.showDatePicker = false;
+    this.editorError = '';
+    this.editorOpen = true;
+  }
+
+  private async saveTask(): Promise<void> {
     const cloud = this.cloud;
-    const title = this.title.trim();
-    if (!cloud || this.busy || !title) {
+    const title = this.editorTitle.trim();
+    if (!cloud || this.busy) {
       return;
     }
-    if (title !== this.draftTitle || !this.draftId) {
-      this.draftId = util.generateRandomUUID();
-      this.draftTitle = title;
+    if (!title) {
+      this.editorError = '请输入待办标题。';
+      return;
     }
+    const fields: TaskFields = {
+      title: title, dueDate: this.editorDate || null, notes: this.editorNotes.trim(), priority: this.editorPriority
+    };
+    const original = this.original;
     this.busy = true;
     try {
-      const snapshot = await cloud.add(this.draftId, title);
-      this.title = '';
-      this.draftId = '';
-      await this.apply(cloud, snapshot);
+      await this.loading?.catch(() => {});
+      if (this.cloud !== cloud) { return; }
+      let snapshot: Snapshot;
+      if (original) {
+        const changes: TaskFields = {};
+        if (original.title !== fields.title) { changes.title = fields.title; }
+        if (original.dueDate !== fields.dueDate) { changes.dueDate = fields.dueDate; }
+        if ((original.notes ?? '') !== fields.notes) { changes.notes = fields.notes; }
+        if (original.priority !== fields.priority) { changes.priority = fields.priority; }
+        if (Object.keys(changes).length === 0) {
+          this.editorOpen = false;
+          return;
+        }
+        snapshot = await cloud.edit(original.id, changes);
+      } else {
+        const key = JSON.stringify(fields);
+        if (key !== this.draftKey || !this.draftId) {
+          this.draftId = util.generateRandomUUID();
+          this.draftKey = key;
+        }
+        snapshot = await cloud.add(this.draftId, fields);
+        this.draftId = '';
+        this.draftKey = '';
+        if (this.page === '清单') {
+          this.filter = '全部';
+          this.query = '';
+        }
+      }
+      this.editorOpen = false;
+      this.apply(cloud, snapshot);
       this.message = '';
     } catch (error) {
       this.failed(error as Error);
+      this.editorError = this.message;
     } finally {
       this.busy = false;
     }
@@ -204,125 +246,336 @@ struct Index {
     }
     this.busy = true;
     try {
-      await this.apply(cloud, await cloud.toggle(task.id, task.completedAt === null));
+      await this.loading?.catch(() => {});
+      if (this.cloud !== cloud) { return; }
+      this.apply(cloud, await cloud.toggle(task.id, task.completedAt === null));
       this.message = '';
     } catch (error) {
       this.failed(error as Error);
+      if (this.signedIn) {
+        this.getUIContext().getPromptAction().showToast({ message: this.message });
+      }
     } finally {
       this.busy = false;
     }
   }
 
-  @Builder
-  private device(label: string, state: string) {
-    Column({ space: 4 }) {
-      Text(label).fontSize(12).fontColor('#566D60')
-      Text(state).fontSize(14).fontWeight(FontWeight.Medium)
-        .fontColor(state === '已同步' ? '#17604E' : '#624F33')
-    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+  private countsFor(day: string): number {
+    return this.tasks.filter((task: Todo) => task.dueDate === day && !task.completedAt).length;
+  }
+
+  private completedToday(): number {
+    return this.tasks.filter((task: Todo) => task.completedAt &&
+      dateKey(new Date(task.completedAt)) === this.today).length;
+  }
+
+  private todayPercent(): number {
+    const due = this.tasks.filter((task: Todo) => task.dueDate === this.today);
+    return due.length ? Math.round(due.filter((task: Todo) => !!task.completedAt).length * 100 / due.length) : 0;
+  }
+
+  private visibleTasks(): Todo[] {
+    const tasks = this.page === '日历'
+      ? this.tasks.filter((task: Todo) => task.dueDate === this.selectedDay)
+      : matchingTasks(this.tasks, this.filter, this.query, this.today);
+    return tasks.sort((first: Todo, second: Todo) => Number(!!first.completedAt) - Number(!!second.completedAt) ||
+      compareTasks(first, second));
+  }
+
+  private selectDay(day: CalendarDay): void {
+    this.selectedDay = day.date;
   }
 
   @Builder
-  private todoPage() {
-      Row({ space: 8 }) {
-        Text('随身待办').fontSize(31).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
-        Button('更新', { type: ButtonType.Normal })
-          .borderRadius(10).fontColor('#17604E').backgroundColor('#E8EEE7').height(36)
-          .onClick(() => { this.updatesOpen = true; })
-        Button(this.settingsOpen && this.signedIn ? '返回' : '账号', { type: ButtonType.Normal })
-          .borderRadius(10).fontColor('#17604E').backgroundColor('#E8EEE7').height(36)
-          .enabled(!this.busy).onClick(() => { this.settingsOpen = !this.settingsOpen || !this.signedIn; })
+  private todaySummary() {
+    Column({ space: 14 }) {
+      Row({ space: 14 }) {
+        Column({ space: 5 }) {
+          Text(dayTitle(this.today) + ' · 周' + '日一二三四五六'.charAt(fromDateKey(this.today).getDay()))
+            .fontSize(13).fontColor('#D3E5D5')
+          Row({ space: 7 }) {
+            Text(this.countsFor(this.today).toString()).fontSize(45)
+              .fontWeight(FontWeight.Medium).fontColor('#F7F9ED')
+            Text('项今日到期未完成').fontSize(13).fontColor('#E1ECDD').padding({ bottom: 8 })
+          }.alignItems(VerticalAlign.Bottom)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Stack({ alignContent: Alignment.Center }) {
+          Progress({ value: this.todayPercent(), total: 100, type: ProgressType.Ring })
+            .width(67).height(67).color('#E7B970').backgroundColor('#3D6253').style({ strokeWidth: 5 })
+          Text(this.todayPercent().toString() + '%').fontSize(15).fontWeight(FontWeight.Medium).fontColor('#FFF3DE')
+        }.accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
       }.width('100%')
+      Divider().color('#3D6253')
+      Row() {
+        Text('今日已完成 ' + this.completedToday().toString() + ' 项').fontSize(13).fontColor('#D3E5D5').layoutWeight(1)
+        Text('查看今日 ›').fontSize(13).fontColor('#FFEAC5')
+      }.width('100%')
+    }.padding({ left: 18, right: 18, top: 16, bottom: 14 }).width('100%').borderRadius(19)
+      .backgroundColor('#214839').onClick(() => { this.filter = '今天'; this.query = ''; })
+  }
 
-      Column({ space: 12 }) {
-        Row() {
-          Text(this.busy ? '正在同步…' : this.status).fontSize(16).fontWeight(FontWeight.Medium)
-            .fontColor('#17392D').layoutWeight(1)
-          Button('刷新', { type: ButtonType.Normal }).height(32).borderRadius(8)
-            .fontColor('#17604E').backgroundColor('#FBFDF9')
-            .enabled(this.cloud !== null && !this.busy).onClick(() => { this.refresh(); })
-        }.width('100%')
-        Row({ space: 14 }) {
-          this.device('Windows', this.windows)
-          this.device('鸿蒙', this.harmony)
-        }.width('100%')
-      }.width('100%').padding(15).borderRadius(18).backgroundColor('#E2EFE5')
+  @Builder
+  private filters() {
+    Scroll() {
+      Row({ space: 7 }) {
+        ForEach(['全部', '今天', '待完成', '逾期', '紧急', '已完成'], (label: string) => {
+          Button(label, { type: ButtonType.Normal }).height(36).borderRadius(10)
+            .fontSize(13).padding({ left: 11, right: 11 })
+            .fontColor(this.filter === label ? '#FFFFFF' : '#365549')
+            .backgroundColor(this.filter === label ? '#21614E' : '#E9EFE8')
+            .onClick(() => { this.filter = label; })
+        }, (label: string) => label)
+      }.padding({ top: 2, bottom: 3 })
+    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+  }
 
-      if (this.message) {
-        Text(this.message).fontSize(13).fontColor('#984023').width('100%')
-      }
-
-      if (this.settingsOpen || !this.signedIn) {
-        Column({ space: 12 }) {
-          if (this.signedIn) {
-            Text(this.username).fontSize(18).fontWeight(FontWeight.Medium).width('100%')
-            Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-              .backgroundColor('#17604E').enabled(!this.busy).onClick(() => { this.disconnect(); })
-          } else {
-            Text('登录随身待办').fontSize(18).fontWeight(FontWeight.Medium).width('100%')
-            Text('使用 Windows 上的同一个账号').fontSize(13).fontColor('#566D60').width('100%')
-            TextInput({ placeholder: '用户名', text: this.username }).maxLength(32).height(44)
-              .enabled(!this.busy).onChange((text: string) => { this.username = text; })
-            TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).maxLength(128).height(44)
-              .enabled(!this.busy).onChange((text: string) => { this.password = text; })
-              .onSubmit(() => { this.connect(false); })
-            Button('登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-              .backgroundColor('#17604E').enabled(!this.busy).onClick(() => { this.connect(false); })
-            Button('注册账号', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-              .fontColor('#17604E').backgroundColor('#E8EEE7')
-              .enabled(!this.busy).onClick(() => { this.connect(true); })
+  @Builder
+  private taskRow(task: Todo) {
+    Row({ space: 2 }) {
+      Checkbox({ name: task.id }).select(!!task.completedAt).selectedColor('#21614E')
+        .width(25).height(25).margin({ left: 11, right: 8 }).enabled(!this.busy)
+        .accessibilityText(task.completedAt ? '重新打开 ' + task.title : '完成 ' + task.title)
+        .onChange((checked: boolean) => {
+          if (checked !== !!task.completedAt) { this.setDone(task); }
+        })
+      Column({ space: 5 }) {
+        Row({ space: 6 }) {
+          if (task.priority > 0 && !task.completedAt) {
+            Text(task.priority === 2 ? '紧急' : '重要').fontSize(10).fontWeight(FontWeight.Medium)
+              .fontColor(task.priority === 2 ? '#9A3C2A' : '#765124')
+              .backgroundColor(task.priority === 2 ? '#F8E6DF' : '#F4EBDA')
+              .borderRadius(5).padding({ left: 5, right: 5, top: 2, bottom: 2 })
           }
-        }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
-      } else {
-        Row({ space: 9 }) {
-          TextInput({ placeholder: '写一条待办', text: this.title }).layoutWeight(1).height(45)
-            .backgroundColor('#FFFFFF').borderRadius(11).maxLength(160)
-            .enabled(this.ready && !this.busy).onChange((text: string) => { this.title = text; })
-            .onSubmit(() => { this.add(); })
-          Button('添加', { type: ButtonType.Normal }).height(45).borderRadius(11)
-            .backgroundColor('#17604E').enabled(this.ready && !this.busy && this.title.trim().length > 0)
-            .onClick(() => { this.add(); })
+          Text(task.title).fontSize(16).fontWeight(FontWeight.Medium)
+            .fontColor(task.completedAt ? '#64776D' : '#17392D').layoutWeight(1).maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
+          Text('›').fontSize(22).fontColor('#658073')
         }.width('100%')
-        if (this.tasks.length === 0) {
-          Text(this.ready ? '还没有待办，先加一条。' : '连接成功后会显示云端待办。')
-            .fontSize(14).fontColor('#566D60').padding(12).width('100%')
-        } else {
-          List({ space: 7 }) {
-            ForEach(this.tasks, (task: Todo) => {
-              ListItem() {
-                Row({ space: 10 }) {
-                  Checkbox({ name: task.id })
-                    .select(task.completedAt !== null).selectedColor('#17604E').enabled(!this.busy)
-                    .onChange(() => { this.setDone(task); })
-                  Column({ space: 4 }) {
-                    Text(task.title).fontSize(16).fontColor(task.completedAt ? '#67796E' : '#17392D')
-                      .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
-                    if (task.dueDate) {
-                      Text('到期 ' + task.dueDate).fontSize(12).fontColor('#566D60')
-                    }
-                    if (task.priority > 0) {
-                      Text(task.priority === 2 ? '紧急' : '重要').fontSize(12).fontColor('#984023')
-                    }
-                    if (task.notes) {
-                      Text(task.notes).fontSize(13).fontColor('#566D60').maxLines(3)
-                    }
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                }.width('100%').padding(12).backgroundColor('#FFFFFF').borderRadius(13)
-              }
-            }, (task: Todo) => task.id + task.updatedAt)
-          }.width('100%').layoutWeight(1)
+        if (task.dueDate) {
+          Text(dueLabel(task, this.today)).fontSize(12)
+            .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
         }
+        if (task.notes) {
+          Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        .padding({ top: 12, bottom: 12, right: 13 })
+        .onClick(() => { this.openEditor(task); })
+    }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
+  }
+
+  @Builder
+  private calendar() {
+    Column({ space: 8 }) {
+      Row({ space: 6 }) {
+        Text(monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor('#17392D')
+          .layoutWeight(1)
+        Button('‹', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText('上个月')
+          .onClick(() => { this.selectedDay = moveMonth(this.selectedDay, -1); })
+        Button('今天', { type: ButtonType.Normal }).height(39).fontSize(12)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10)
+          .onClick(() => { this.selectedDay = this.today; })
+        Button('›', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText('下个月')
+          .onClick(() => { this.selectedDay = moveMonth(this.selectedDay, 1); })
+      }.width('100%')
+      Row() {
+        ForEach(['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
+          Text(label).fontSize(12).fontColor('#526F60').textAlign(TextAlign.Center).layoutWeight(1)
+        }, (label: string) => label)
+      }.width('100%')
+      ForEach(calendarWeeks(this.selectedDay), (week: CalendarDay[]) => {
+        Row() {
+          ForEach(week, (day: CalendarDay) => {
+            Column({ space: 3 }) {
+              Text(day.number.toString()).fontSize(14).fontWeight(day.date === this.today ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(day.date === this.selectedDay ? '#FFFFFF' : day.thisMonth ? '#17392D' : '#849289')
+              Blank().width(4).height(4).borderRadius(2)
+                .backgroundColor(day.date === this.selectedDay ? '#F5CC82' : '#A26C27')
+                .opacity(this.countsFor(day.date) ? 1 : 0)
+            }.justifyContent(FlexAlign.Center).height(39).layoutWeight(1).borderRadius(8)
+              .backgroundColor(day.date === this.selectedDay ? '#21614E' : day.date === this.today ? '#E7F0E5' : '#FFFFFF')
+              .accessibilityText(dayTitle(day.date) + '，' + this.countsFor(day.date).toString() + ' 项待完成')
+              .onClick(() => { this.selectDay(day); })
+          }, (day: CalendarDay) => day.date)
+        }.width('100%')
+      }, (week: CalendarDay[]) => week[0].date)
+    }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
+  }
+
+  @Builder
+  private workList() {
+    Refresh({ refreshing: $$this.refreshing }) {
+      List({ space: 8 }) {
+        if (this.page === '日历') {
+          ListItem() { this.calendar() }
+        } else {
+          ListItem() { this.todaySummary() }
+          ListItem() {
+            TextInput({ placeholder: '搜索标题和备注', text: this.query })
+              .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
+              .onChange((value: string) => { this.query = value; })
+          }
+          ListItem() { this.filters() }
+        }
+        ListItem() {
+          Row() {
+            Text(this.page === '日历' ? dayTitle(this.selectedDay) + '到期' : this.filter === '全部' ? '全部待办' : this.filter)
+              .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
+            Text(this.visibleTasks().length.toString() + ' 项').fontSize(13).fontColor('#526F60')
+          }.width('100%').padding({ top: 8, bottom: 3 })
+        }
+        if (this.visibleTasks().length === 0) {
+          ListItem() {
+            Text(this.ready ? '这里暂无待办' : '下拉从云端加载待办')
+              .fontSize(14).fontColor('#526F60').width('100%').padding(14)
+              .backgroundColor('#FFFFFF').borderRadius(12)
+          }
+        } else {
+          ForEach(this.visibleTasks(), (task: Todo) => {
+            ListItem() { this.taskRow(task) }
+          }, (task: Todo) => task.id + ':' + task.updatedAt)
+        }
+      }.width('100%').height('100%').scrollBar(BarState.Auto)
+    }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
+  }
+
+  @Builder
+  private account() {
+    Column({ space: 12 }) {
+      if (this.signedIn) {
+        Text(this.username).fontSize(21).fontWeight(FontWeight.Medium).width('100%')
+        Button('检查版本更新', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+          .backgroundColor('#EAF1E9').fontColor('#21614E').onClick(() => { this.updatesOpen = true; })
+        Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+          .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.disconnect(); })
+      } else {
+        Text('登录随身待办').fontSize(22).fontWeight(FontWeight.Medium).width('100%')
+        Text('使用 Windows 上的同一个账号').fontSize(13).fontColor('#526F60').width('100%')
+        TextInput({ placeholder: '用户名', text: this.username }).maxLength(32).height(44)
+          .enabled(!this.busy).onChange((text: string) => { this.username = text; })
+        TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).maxLength(128).height(44)
+          .enabled(!this.busy).onChange((text: string) => { this.password = text; })
+          .onSubmit(() => { this.connect(false); })
+        if (this.message) {
+          Text(this.message).fontSize(13).fontColor('#9A3C2A').width('100%')
+        }
+        Button('登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+          .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.connect(false); })
+        Button('注册账号', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+          .fontColor('#21614E').backgroundColor('#EAF1E9')
+          .enabled(!this.busy).onClick(() => { this.connect(true); })
+        Button('检查版本更新', { type: ButtonType.Normal }).fontColor('#21614E').backgroundColor('#FFFFFF')
+          .onClick(() => { this.updatesOpen = true; })
       }
+    }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
+  }
+
+  @Builder
+  private editor() {
+    Row({ space: 8 }) {
+      Text(this.original ? '编辑待办' : '新待办').fontSize(27).fontWeight(FontWeight.Bold)
+        .fontColor('#17392D').layoutWeight(1)
+      Button('取消', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+        .enabled(!this.busy).onClick(() => { this.editorOpen = false; })
+    }.width('100%')
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('标题').fontSize(13).fontColor('#526F60').width('100%')
+        TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).maxLength(160).height(46)
+          .onChange((value: string) => { this.editorTitle = value; })
+        Text('备注').fontSize(13).fontColor('#526F60').width('100%')
+        TextArea({ placeholder: '补充细节', text: this.editorNotes }).maxLength(1000).height(90)
+          .onChange((value: string) => { this.editorNotes = value; })
+        Text('优先级').fontSize(13).fontColor('#526F60').width('100%')
+        Row({ space: 7 }) {
+          ForEach(['普通', '重要', '紧急'], (label: string, index: number) => {
+            Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(38).borderRadius(9)
+              .fontColor(this.editorPriority === index ? '#FFFFFF' : '#21614E')
+              .backgroundColor(this.editorPriority === index ? '#21614E' : '#EAF1E9')
+              .onClick(() => { this.editorPriority = index; })
+          }, (label: string) => label)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Text('到期日期').fontSize(13).fontColor('#526F60').layoutWeight(1)
+          Button(this.editorDate || '选择日期', { type: ButtonType.Normal }).height(36).borderRadius(9)
+            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .onClick(() => {
+              if (!this.showDatePicker && !this.editorDate) { this.editorDate = this.today; }
+              this.showDatePicker = !this.showDatePicker;
+            })
+          if (this.editorDate) {
+            Button('清除', { type: ButtonType.Normal }).fontColor('#526F60').backgroundColor('#FFFFFF')
+              .onClick(() => { this.editorDate = ''; this.showDatePicker = false; })
+          }
+        }.width('100%')
+        if (this.showDatePicker) {
+          DatePicker({ selected: fromDateKey(this.editorDate || this.today) })
+            .onDateChange((date: Date) => { this.editorDate = dateKey(date); })
+        }
+        if (this.editorError) {
+          Text(this.editorError).fontSize(13).fontColor('#9A3C2A').width('100%')
+        }
+      }.width('100%').padding(16).borderRadius(15).backgroundColor('#FFFFFF')
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
+    Button(this.busy ? '正在保存…' : '保存待办', { type: ButtonType.Normal }).width('100%').height(46)
+      .borderRadius(12).backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.saveTask(); })
+  }
+
+  @Builder
+  private navigation() {
+    Row({ space: 8 }) {
+      ForEach(['清单', '日历'], (label: string) => {
+        Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(11)
+          .fontColor(this.page === label ? '#174F3F' : '#526F60')
+          .fontWeight(this.page === label ? FontWeight.Bold : FontWeight.Regular)
+          .backgroundColor(this.page === label ? '#DDEAE0' : '#FFFFFF')
+          .onClick(() => { this.page = label; })
+      }, (label: string) => label)
+      Button('＋ 新建', { type: ButtonType.Normal }).height(42).borderRadius(11).backgroundColor('#21614E')
+        .enabled(!this.busy).onClick(() => { this.openEditor(null); })
+    }.width('100%').padding(5).backgroundColor('#FFFFFF').borderRadius(14)
+  }
+
+  onBackPress(): boolean {
+    if (this.editorOpen && !this.busy) {
+      this.editorOpen = false;
+      return true;
+    }
+    if (this.settingsOpen && this.signedIn && !this.updatesOpen && !this.busy) {
+      this.settingsOpen = false;
+      return true;
+    }
+    return this.updatesOpen || this.editorOpen;
   }
 
   build() {
-    Column({ space: 14 }) {
+    Column({ space: 12 }) {
       if (this.updatesOpen) {
         UpdatePanel({ onClose: () => { this.updatesOpen = false; } })
+      } else if (this.editorOpen && this.signedIn) {
+        this.editor()
       } else {
-        this.todoPage()
+        Row({ space: 8 }) {
+          Text(this.signedIn && !this.settingsOpen ? this.page === '日历' ? '待办日历' : '随身待办' : '随身待办')
+            .fontSize(29).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+          if (this.signedIn) {
+            Button(this.settingsOpen ? '返回' : '账号', { type: ButtonType.Normal })
+              .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
+              .enabled(!this.busy).onClick(() => { this.settingsOpen = !this.settingsOpen; })
+          }
+        }.width('100%')
+        if (this.settingsOpen || !this.signedIn) {
+          Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
+        } else {
+          this.workList()
+          this.navigation()
+        }
       }
-    }.width('100%').height('100%').padding({ top: 22, bottom: 16, left: 18, right: 18 })
-      .backgroundColor('#F3F6F0').alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').padding({ top: 16, bottom: 12, left: 15, right: 15 })
+      .backgroundColor('#F2F5EF').alignItems(HorizontalAlign.Start)
   }
 }

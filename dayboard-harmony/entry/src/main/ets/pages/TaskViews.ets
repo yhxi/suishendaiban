@@ -1,0 +1,85 @@
+import { Todo } from '../sync/Cloud';
+
+export interface CalendarDay {
+  date: string;
+  number: number;
+  thisMonth: boolean;
+}
+
+export function dateKey(date: Date): string {
+  const month = (date.getMonth() + 1).toString().padStart(2, '0');
+  const day = date.getDate().toString().padStart(2, '0');
+  return date.getFullYear().toString() + '-' + month + '-' + day;
+}
+
+export function fromDateKey(key: string): Date {
+  const parts = key.split('-').map((part: string) => Number(part));
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+export function dayTitle(key: string): string {
+  const day = fromDateKey(key);
+  return (day.getMonth() + 1).toString() + '月' + day.getDate().toString() + '日';
+}
+
+export function monthTitle(key: string): string {
+  const month = fromDateKey(key);
+  return month.getFullYear().toString() + '年 ' + (month.getMonth() + 1).toString() + '月';
+}
+
+export function moveMonth(key: string, direction: number): string {
+  const month = fromDateKey(key);
+  return dateKey(new Date(month.getFullYear(), month.getMonth() + direction, 1));
+}
+
+export function calendarWeeks(key: string): CalendarDay[][] {
+  const month = fromDateKey(key);
+  const first = new Date(month.getFullYear(), month.getMonth(), 1);
+  const lead = (first.getDay() + 6) % 7;
+  const days = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+  const weeks: CalendarDay[][] = [];
+  for (let offset = 0; offset < lead + days; offset += 7) {
+    const week: CalendarDay[] = [];
+    for (let col = 0; col < 7; col++) {
+      const date = new Date(month.getFullYear(), month.getMonth(), 1 - lead + offset + col);
+      week.push({ date: dateKey(date), number: date.getDate(), thisMonth: date.getMonth() === month.getMonth() });
+    }
+    weeks.push(week);
+  }
+  return weeks;
+}
+
+export function isOverdue(task: Todo, today: string): boolean {
+  return !task.completedAt && !!task.dueDate && task.dueDate < today;
+}
+
+export function dueLabel(task: Todo, today: string): string {
+  if (!task.dueDate) {
+    return '';
+  }
+  if (task.dueDate === today) {
+    return '今天到期';
+  }
+  return (isOverdue(task, today) ? '已逾期 · ' : '到期 · ') + dayTitle(task.dueDate);
+}
+
+export function matchingTasks(tasks: Todo[], filter: string, query: string, today: string): Todo[] {
+  const keyword = query.trim().toLowerCase();
+  return tasks.filter((task: Todo) => {
+    if (keyword && !task.title.toLowerCase().includes(keyword) && !(task.notes ?? '').toLowerCase().includes(keyword)) {
+      return false;
+    }
+    switch (filter) {
+      case '今天': return task.dueDate === today;
+      case '待完成': return !task.completedAt;
+      case '逾期': return isOverdue(task, today);
+      case '紧急': return task.priority === 2 && !task.completedAt;
+      case '已完成': return !!task.completedAt;
+      default: return true;
+    }
+  });
+}
+
+export function compareTasks(first: Todo, second: Todo): number {
+  return second.priority - first.priority || (first.dueDate ?? '9999').localeCompare(second.dueDate ?? '9999');
+}

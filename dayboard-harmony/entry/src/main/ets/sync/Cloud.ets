@@ -28,9 +28,15 @@ export interface Snapshot extends SyncState {
   tasks: Todo[];
 }
 
-interface NewTodo {
+export interface TaskFields {
+  title?: string;
+  dueDate?: string | null;
+  notes?: string;
+  priority?: number;
+}
+
+interface NewTodo extends TaskFields {
   id: string;
-  title: string;
 }
 
 interface SetCompleted {
@@ -150,9 +156,15 @@ export class Cloud {
     return JSON.parse(await this.request('GET', '/v1/tasks')) as Snapshot;
   }
 
-  async add(id: string, title: string): Promise<Snapshot> {
-    const body: NewTodo = { id: id, title: title };
+  async add(id: string, fields: TaskFields): Promise<Snapshot> {
+    const body: NewTodo = {
+      id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority
+    };
     return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
+  }
+
+  async edit(id: string, changes: TaskFields): Promise<Snapshot> {
+    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(changes))) as Snapshot;
   }
 
   async toggle(id: string, completed: boolean): Promise<Snapshot> {
