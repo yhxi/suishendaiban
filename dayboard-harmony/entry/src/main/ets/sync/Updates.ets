@@ -1,6 +1,6 @@
-import { bundleManager, common } from '@kit.AbilityKit';
+import { bundleManager, common, Want, wantConstant } from '@kit.AbilityKit';
+import { uniformTypeDescriptor } from '@kit.ArkData';
 import { fileIo, fileUri, hash, picker } from '@kit.CoreFileKit';
-import { systemShare } from '@kit.ShareKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 
 const REPO: string = 'yhxi/suishendaiban';
@@ -147,7 +147,13 @@ export async function saveUpdate(context: common.UIAbilityContext, path: string,
   return true;
 }
 
-export async function shareUpdate(context: common.UIAbilityContext, path: string): Promise<void> {
-  const data = new systemShare.SharedData({ utd: 'general.file', uri: fileUri.getUriFromPath(path) });
-  await new systemShare.ShareController(data).show(context, {});
+export async function openUpdate(context: common.UIAbilityContext, path: string): Promise<void> {
+  const request: Want = {
+    action: 'ohos.want.action.viewData',
+    type: uniformTypeDescriptor.UniformDataType.OPENHARMONY_HAP,
+    uri: fileUri.getUriFromPath(path),
+    flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION | wantConstant.Flags.FLAG_START_WITHOUT_TIPS,
+    parameters: { 'ohos.ability.params.showDefaultPicker': true }
+  };
+  await context.startAbility(request);
 }

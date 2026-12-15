@@ -126,7 +126,7 @@ export class Cloud {
         throw new Error('这个用户名已注册，请直接登录。');
       }
       if (response.statusCode === 429) {
-        throw new Error('登录请求过于频繁，请稍后再试。');
+        throw new Error(this.token ? '云端请求过于频繁，将自动重试' : '登录请求过于频繁，请稍后再试。');
       }
       const json = response.toString();
       if (response.statusCode !== 200 || !json) {

@@ -11,7 +11,7 @@
         <TextBlock Text="关闭主窗口时" Margin="0,0,0,5"/>
         <ComboBox x:Name="CloseBehavior" Margin="0,0,0,14" AutomationProperties.Name="关闭主窗口时">
             <ComboBoxItem Content="退出应用"/>
-            <ComboBoxItem Content="最小化到任务栏"/>
+            <ComboBoxItem Content="关闭时隐藏到托盘"/>
         </ComboBox>
         <TextBlock Text="配色" Margin="0,0,0,5"/>
         <ComboBox x:Name="Theme" Margin="0,0,0,14" AutomationProperties.Name="配色">

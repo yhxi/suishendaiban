@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
-import { downloadUpdate, findUpdate, installedVersion, saveUpdate, shareUpdate, UpdatePackage } from '../sync/Updates';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { downloadUpdate, findUpdate, installedVersion, openUpdate, saveUpdate, UpdatePackage } from '../sync/Updates';
 
 @Component
 export struct UpdatePanel {
@@ -58,7 +60,7 @@ export struct UpdatePanel {
           this.status = '正在校验安装包…';
         }
       });
-      this.status = '下载完成，可导出未签名 HAP';
+      this.status = '下载完成';
     } catch (error) {
       this.percent = 0;
       this.status = this.errorMessage(error as Error, '下载失败，请检查网络后重试。');
@@ -67,19 +69,28 @@ export struct UpdatePanel {
     }
   }
 
-  private async transfer(share: boolean): Promise<void> {
+  private async transfer(open: boolean): Promise<void> {
     if (!this.downloaded || !this.update || this.transferOpen) {
       return;
     }
     this.transferOpen = true;
     try {
-      if (share) {
-        await shareUpdate(this.context(), this.downloaded);
+      if (!await fileIo.access(this.downloaded)) {
+        this.downloaded = '';
+        this.percent = 0;
+        this.status = '下载文件已失效，请重新下载。';
+      } else if (open) {
+        await openUpdate(this.context(), this.downloaded);
+        this.status = '下载完成';
       } else if (await saveUpdate(this.context(), this.downloaded, this.update.fileName)) {
         this.status = '安装包已保存';
       }
-    } catch (_) {
-      this.status = share ? '无法打开分享面板，可尝试保存到文件。' : '无法保存安装包，请重试。';
+    } catch (error) {
+      if (open && (error as BusinessError).code === 16000019) {
+        this.status = '系统未找到可打开 HAP 的应用。可保存后在签名工具内导入。';
+      } else {
+        this.status = open ? '无法打开 HAP，可先保存到文件。' : '无法保存安装包，请重试。';
+      }
     } finally {
       this.transferOpen = false;
     }
@@ -106,13 +117,13 @@ export struct UpdatePanel {
           }.width('100%')
         }
         if (this.downloaded) {
-          Text('将 HAP 保存或发送到电脑，再用华为签名工具签名。').fontSize(13)
+          Text('点「打开」，选择 HoKit 等签名工具。').fontSize(13)
             .fontColor('#566D60').width('100%')
           Row({ space: 8 }) {
-            Button('保存到文件').layoutWeight(1).backgroundColor('#17604E')
-              .enabled(!this.transferOpen).onClick(() => { this.transfer(false); })
-            Button('打开分享').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+            Button('打开').layoutWeight(1).backgroundColor('#17604E')
               .enabled(!this.transferOpen).onClick(() => { this.transfer(true); })
+            Button('保存到文件').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+              .enabled(!this.transferOpen).onClick(() => { this.transfer(false); })
           }.width('100%')
         } else if (this.update && !this.downloading) {
           Button('下载安装包').width('100%').backgroundColor('#17604E')

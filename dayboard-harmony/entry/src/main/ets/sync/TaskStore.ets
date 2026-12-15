@@ -1,0 +1,115 @@
+import { util } from '@kit.ArkTS';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { Snapshot, Todo, TaskFields } from './Cloud';
+
+export interface PendingChange {
+  kind: 'add' | 'edit' | 'complete';
+  taskId: string;
+  time: string;
+  fields: TaskFields;
+  completed?: boolean;
+}
+
+interface TaskDocument {
+  version: number;
+  tasks: Todo[];
+  pending: PendingChange[];
+}
+
+export class TaskStore {
+  private path: string;
+  private document: TaskDocument = { version: 1, tasks: [], pending: [] };
+
+  constructor(directory: string, accountId: string) {
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(accountId)) {
+      throw new Error('无法识别本机账号。');
+    }
+    this.path = directory + '/tasks-' + accountId + '.json';
+    let exists: boolean;
+    try {
+      exists = fileIo.accessSync(this.path);
+    } catch (error) {
+      if ((error as BusinessError).code !== 13900002) {
+        throw new Error('无法访问本机待办文件。');
+      }
+      exists = false;
+    }
+    if (exists) {
+      const document = JSON.parse(fileIo.readTextSync(this.path, { encoding: 'utf-8' })) as TaskDocument;
+      if (document.version !== 1 || !Array.isArray(document.tasks) || !Array.isArray(document.pending)) {
+        throw new Error('无法读取本机待办。');
+      }
+      this.document = document;
+    }
+  }
+
+  get pendingCount(): number {
+    return this.document.pending.length;
+  }
+
+  next(): PendingChange | undefined {
+    return this.document.pending[0];
+  }
+
+  enqueue(change: PendingChange): void {
+    this.persist(this.document.tasks, this.document.pending.concat(change));
+  }
+
+  accept(snapshot: Snapshot, confirmed?: PendingChange): void {
+    if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision)) {
+      throw new Error('服务器数据格式有误。');
+    }
+    if (confirmed && this.next() !== confirmed) {
+      throw new Error('本机上传队列已变化。');
+    }
+    this.persist(snapshot.tasks, confirmed ? this.document.pending.slice(1) : this.document.pending);
+  }
+
+  visible(): Todo[] {
+    const tasks = new Map<string, Todo>();
+    for (const task of this.document.tasks) {
+      tasks.set(task.id, task);
+    }
+    for (const change of this.document.pending) {
+      const original = tasks.get(change.taskId);
+      const fields = change.fields;
+      if (!original && change.kind === 'add') {
+        tasks.set(change.taskId, {
+          id: change.taskId, title: fields.title ?? '', completedAt: null, createdAt: change.time,
+          updatedAt: change.time, dueDate: fields.dueDate ?? null, notes: fields.notes ?? '',
+          priority: fields.priority ?? 0
+        });
+      } else if (original && change.kind !== 'add') {
+        const completedAt = change.kind === 'complete'
+          ? change.completed ? original.completedAt ?? change.time : null
+          : original.completedAt;
+        tasks.set(original.id, {
+          id: original.id, createdAt: original.createdAt, updatedAt: change.time, completedAt: completedAt,
+          title: fields.title ?? original.title, notes: fields.notes ?? original.notes,
+          dueDate: fields.dueDate === undefined ? original.dueDate : fields.dueDate,
+          priority: fields.priority ?? original.priority
+        });
+      }
+    }
+    return Array.from(tasks.values()).sort((first: Todo, second: Todo) =>
+      Date.parse(second.createdAt) - Date.parse(first.createdAt));
+  }
+
+  private persist(tasks: Todo[], pending: PendingChange[]): void {
+    const document: TaskDocument = { version: 1, tasks: tasks, pending: pending };
+    const temporary = this.path + '.tmp';
+    const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
+    const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try {
+      if (fileIo.writeSync(file.fd, bytes.buffer) !== bytes.byteLength) {
+        throw new Error('本机待办未能完整写入。');
+      }
+      fileIo.fsyncSync(file.fd);
+    } finally {
+      fileIo.closeSync(file);
+    }
+    fileIo.renameSync(temporary, this.path);
+    this.document = document;
+  }
+}

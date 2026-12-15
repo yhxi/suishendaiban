@@ -128,9 +128,17 @@ function Adopt-LegacyCloud($session) {
     $script:attemptedLegacy = $session.accountId
 }
 
-function Sync-MainTasks {
+function Request-MainSync([string]$mode = 'Auto') {
+    if (-not $script:quickSyncTimer) { return }
+    if (-not $script:quickSyncTimer.IsEnabled -or $mode -ne 'Auto') { $script:quickSyncMode = $mode }
+    $script:quickSyncTimer.Start()
+}
+
+function Sync-MainTasks([ValidateSet('Auto', 'Upload', 'Download')] [string]$mode = 'Auto') {
     if (-not $script:syncState -or $script:syncBusy) { return }
     $script:syncBusy = $true
+    $received = $false
+    $sent = 0
     try {
         if (-not $script:syncSession) { $script:syncSession = Get-CloudSession }
         if (-not $script:syncSession -or $script:syncState.owner -ne $script:syncSession.accountId) {
@@ -138,18 +146,26 @@ function Sync-MainTasks {
             return
         }
         $token = $script:syncSession.token
-        $pending = @($script:syncState.pending)
-        if ($pending.Count) {
-            $op = $pending[0]
+        for ($batch = 0; $batch -lt 4 -and $script:syncState.pending.Count; $batch++) {
+            $op = $script:syncState.pending[0]
             $body = @{}
             if ($op.body -is [Collections.IDictionary]) { $body = $op.body }
             else { foreach ($property in $op.body.PSObject.Properties) { $body[$property.Name] = $property.Value } }
             [void](Invoke-CloudTasks $token $op.method $op.path $body)
-            $remaining = @($pending | Select-Object -Skip 1)
+            $remaining = @($script:syncState.pending | Select-Object -Skip 1)
             Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $script:tasks; pending = $remaining; revision = $null }
-            if ($remaining.Count) { Set-MainSyncStatus "$($remaining.Count) 项待同步"; return }
+            $sent++
+        }
+        if ($script:syncState.pending.Count) {
+            Set-MainSyncStatus "正在上传 · 剩余 $($script:syncState.pending.Count) 项"
+            Request-MainSync $mode
+            return
         }
         Adopt-LegacyCloud $script:syncSession
+        if ($mode -eq 'Upload') {
+            Set-MainSyncStatus $(if ($sent) { '待办已上传到云端' } else { '当前没有待上传的修改' })
+            return
+        }
         $snapshot = Invoke-CloudTasks $token 'GET' '/v1/tasks'
         if ($null -eq $snapshot.tasks -or $null -eq $snapshot.revision) { throw '服务器没有返回待办数据。' }
         if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snapshot.revision) {
@@ -159,15 +175,22 @@ function Sync-MainTasks {
             $script:syncNeedsRefresh = $false
             Refresh-Views
         }
+        $received = $true
         $seen = Invoke-CloudTasks $token 'POST' '/v1/sync/ack' @{ revision = $snapshot.revision }
-        if ($seen.revision -ne $snapshot.revision) { Set-MainSyncStatus '服务器有更新，等待刷新' }
+        if ($seen.revision -ne $snapshot.revision) {
+            Set-MainSyncStatus '云端有新变化 · 即将拉取'
+            Request-MainSync
+        }
+        elseif ($mode -eq 'Download') { Set-MainSyncStatus '已从云端拉取最新待办' }
         elseif ($seen.windows -and $seen.harmony -and $seen.windows.revision -eq $seen.revision -and $seen.harmony.revision -eq $seen.revision) {
             Set-MainSyncStatus '两端数据已同步'
         } else { Set-MainSyncStatus '已保存到云端，等待鸿蒙' }
     } catch {
         $count = $script:syncState.pending.Count
         if ($_.Exception.Data['httpStatus'] -eq 401) { Set-MainSyncStatus '登录已过期，请重新登录' }
-        elseif ($count) { Set-MainSyncStatus "$count 项待同步 · 连接未确认" }
+        elseif ($count) { Set-MainSyncStatus "$count 项待上传 · 已保存在本机" }
+        elseif ($received) { Set-MainSyncStatus '已收到云端待办 · 双端确认待更新' }
+        elseif ($sent) { Set-MainSyncStatus '已上传 · 暂时无法拉取云端待办' }
         else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' }
     } finally { $script:syncBusy = $false }
 }
@@ -199,10 +222,10 @@ function Start-MainSync($session) {
     Sync-MainTasks
 }
 
-function Open-CloudTasks {
+function Invoke-ManualSync([ValidateSet('Upload', 'Download')] [string]$mode) {
     if (-not $script:account) { Open-Account; return }
     if ($script:syncState -and (Get-CloudSession)) {
-        Sync-MainTasks
+        Sync-MainTasks $mode
         if ($main.FindName('MainSyncStatus').Text -notmatch '过期|登录账号') { return }
     }
     Open-Account -Reauthenticate

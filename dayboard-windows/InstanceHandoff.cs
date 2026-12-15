@@ -13,6 +13,8 @@ using System.Threading;
 public static class InstanceHandoff
 {
     private const uint WmClose = 0x0010;
+    public const int RestoreMessage = 0x8001;
+    public const int UpgradeCloseMarker = 0x5354;
     private const int RestoreWindow = 9;
     private static readonly Version CurrentVersion = Assembly.GetExecutingAssembly().GetName().Version;
     private static readonly HashSet<string> LegacyBuilds = new HashSet<string>(StringComparer.Ordinal)
@@ -54,8 +56,15 @@ public static class InstanceHandoff
                 {
                     if (runningVersion >= CurrentVersion)
                     {
-                        if (IsIconic(window)) { ShowWindowAsync(window, RestoreWindow); }
-                        SetForegroundWindow(window);
+                        if (!IsWindowVisible(window))
+                        {
+                            PostMessage(window, RestoreMessage, IntPtr.Zero, IntPtr.Zero);
+                        }
+                        else
+                        {
+                            if (IsIconic(window)) { ShowWindowAsync(window, RestoreWindow); }
+                            SetForegroundWindow(window);
+                        }
                         return false;
                     }
                     // Some older builds minimize on the first close. The second close then exits.
@@ -63,7 +72,7 @@ public static class InstanceHandoff
                     if (IsWindowEnabled(window) &&
                         (window != firstClose || (minimized && !sentCloseToMinimizedWindow)))
                     {
-                        if (PostMessage(window, WmClose, IntPtr.Zero, IntPtr.Zero))
+                        if (PostMessage(window, WmClose, new IntPtr(UpgradeCloseMarker), IntPtr.Zero))
                         {
                             firstClose = window;
                             sentCloseToMinimizedWindow = minimized;
@@ -104,7 +113,6 @@ public static class InstanceHandoff
         Version verifiedVersion = null;
         EnumWindows(delegate(IntPtr window, IntPtr parameter)
         {
-            if (!IsWindowVisible(window)) { return true; }
             var title = new StringBuilder(caption.Length + 2);
             GetWindowText(window, title, title.Capacity);
             if (title.ToString() != caption) { return true; }

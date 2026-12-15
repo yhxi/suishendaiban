@@ -6,6 +6,34 @@ export interface CalendarDay {
   thisMonth: boolean;
 }
 
+export interface TaskDay {
+  key: string;
+  tasks: Todo[];
+  completed: number;
+}
+
+export function taskDays(tasks: Todo[], today: string): TaskDay[] {
+  const days = new Map<string, TaskDay>();
+  days.set(today, { key: today, tasks: [], completed: 0 });
+  for (const task of tasks) {
+    const key = task.dueDate ?? '~';
+    let day = days.get(key);
+    if (!day) {
+      day = { key: key, tasks: [], completed: 0 };
+      days.set(key, day);
+    }
+    day.tasks.push(task);
+    if (task.completedAt) { day.completed++; }
+  }
+  return Array.from(days.values()).sort((first: TaskDay, second: TaskDay) =>
+    first.key === '~' ? 1 : second.key === '~' ? -1 : first.key.localeCompare(second.key));
+}
+
+export function taskDayTitle(key: string): string {
+  if (key === '~') { return '未设到期日'; }
+  return monthTitle(key) + ' ' + fromDateKey(key).getDate().toString() + '日';
+}
+
 export function dateKey(date: Date): string {
   const month = (date.getMonth() + 1).toString().padStart(2, '0');
   const day = date.getDate().toString().padStart(2, '0');

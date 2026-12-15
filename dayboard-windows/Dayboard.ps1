@@ -106,11 +106,12 @@ function Save-Tasks([object[]]$items, $operation) {
         if (-not $operation) { throw '缺少待同步操作。' }
         $pending = @($script:syncState.pending) + $operation
         Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; pending = $pending; revision = $null }
-        Set-MainSyncStatus "$($pending.Count) 项待同步"
+        Set-MainSyncStatus "$($pending.Count) 项待上传"
     } else {
         Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items }
     }
     $script:tasks = $items
+    if ($script:syncState) { Request-MainSync }
 }
 
 function Get-PasswordHash([string]$password, [byte[]]$salt) {
@@ -397,7 +398,7 @@ function Open-EmailBinding {
 
 function Get-DefaultLayout {
     [pscustomobject]@{
-        overview = $true; pinned = $false; opacity = 0.85; theme = 0; minimizeOnClose = $false
+        overview = $true; pinned = $false; opacity = 0.85; theme = 0; trayOnClose = $false
         left = $null; top = $null; width = 330; height = 248
         openCards = @()
         calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
@@ -437,7 +438,7 @@ function Show-LayoutEditor($window, $layout) {
     $window.FindName('ShowOverview').IsChecked = $layout.overview
     $window.FindName('PinMini').IsChecked = $layout.pinned
     $window.FindName('AutoStart').IsChecked = [IO.File]::Exists($startupLink)
-    $window.FindName('CloseBehavior').SelectedIndex = [int][bool]$layout.minimizeOnClose
+    $window.FindName('CloseBehavior').SelectedIndex = [int][bool]$layout.trayOnClose
     $window.FindName('Theme').SelectedIndex = $layout.theme
     $window.FindName('OpacityLevel').Value = $layout.opacity
 }
@@ -488,7 +489,7 @@ function Open-Preferences {
         $draft = $script:layout.psobject.Copy()
         $draft.overview = [bool]$dialog.FindName('ShowOverview').IsChecked
         $draft.pinned = [bool]$dialog.FindName('PinMini').IsChecked
-        $draft.minimizeOnClose = $dialog.FindName('CloseBehavior').SelectedIndex -eq 1
+        $draft.trayOnClose = $dialog.FindName('CloseBehavior').SelectedIndex -eq 1
         $draft.theme = $dialog.FindName('Theme').SelectedIndex
         $draft.opacity = $dialog.FindName('OpacityLevel').Value
         try {
@@ -502,6 +503,46 @@ function Open-Preferences {
         }
     })
     [void]$window.ShowDialog()
+}
+
+function Restore-MainWindow {
+    if ($script:closingMain) { return }
+    $script:trayHidePending = $false
+    if (-not $main.IsVisible) { $main.Show() }
+    if ($main.WindowState -eq 'Minimized') { $main.WindowState = 'Normal' }
+    if ($script:trayIcon) { $script:trayIcon.Visible = $false }
+    [void]$main.Activate()
+}
+
+function Exit-Dayboard {
+    $script:exitRequested = $true
+    $main.Close()
+}
+
+function Hide-MainWindowInTray {
+    $script:trayHidePending = $false
+    if ($script:closingMain -or $script:exitRequested) { return }
+    if (-not $script:trayIcon) {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $iconBytes = $DayboardIcon
+        if (-not $iconBytes) { $iconBytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Dayboard.ico')) }
+        $iconStream = [IO.MemoryStream]::new([byte[]]$iconBytes)
+        $source = [Drawing.Icon]::new($iconStream, 16, 16)
+        try { $script:trayImage = $source.Clone() }
+        finally { $source.Dispose(); $iconStream.Dispose() }
+        $script:trayMenu = [Windows.Forms.ContextMenuStrip]::new()
+        $script:trayOpenItem = $script:trayMenu.Items.Add('打开随身待办')
+        $script:trayOpenItem.Add_Click({ Restore-MainWindow })
+        $script:trayExitItem = $script:trayMenu.Items.Add('退出随身待办')
+        $script:trayExitItem.Add_Click({ Exit-Dayboard })
+        $script:trayIcon = [Windows.Forms.NotifyIcon]::new()
+        $script:trayIcon.Icon = $script:trayImage
+        $script:trayIcon.Text = '随身待办'
+        $script:trayIcon.ContextMenuStrip = $script:trayMenu
+        $script:trayIcon.Add_DoubleClick({ Restore-MainWindow })
+    }
+    $script:trayIcon.Visible = $true
+    $main.Hide()
 }
 
 function New-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0) {
@@ -572,7 +613,9 @@ function Set-Editor($task) {
     $notesInput.Text = [string]$task.notes
     $priorityInput.SelectedIndex = [int]$task.priority
     $main.FindName('TaskDetails').Visibility = if ($task.notes -or $task.priority) { 'Visible' } else { 'Collapsed' }
-    $dateInput.SelectedDate = Read-TaskDueDate $task
+    $dateInput.SelectedDate = if (-not $task -and $script:filter -eq 'CalendarFilter') {
+        $script:calendarDate
+    } else { Read-TaskDueDate $task }
     $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
     $submit.Content = '添加'
     $cancel.Visibility = 'Collapsed'
@@ -632,6 +675,7 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         if (-not $compact -and $script:filter -eq 'DoneFilter') { $empty.Text = '已完成的待办会出现在这里。' }
         if (-not $compact -and $script:filter -eq 'TodayFilter') { $empty.Text = '今天没有待完成的到期事项。' }
         if (-not $compact -and $script:filter -eq 'OverdueFilter') { $empty.Text = '没有已逾期的待办。' }
+        if (-not $compact -and $script:filter -eq 'CalendarFilter') { $empty.Text = '所选日期没有到期待办。' }
         if (-not $compact -and $searchBox.Text.Trim()) { $empty.Text = '当前清单中没有匹配的待办。' }
         $empty.Foreground = New-Brush '#586F65'
         $empty.Margin = [Windows.Thickness]::new(8, 18, 8, 8)
@@ -744,10 +788,19 @@ function Refresh-Views {
     $bar.Maximum = [Math]::Max(1, $script:tasks.Count)
     $bar.Value = $done.Count
 
+    $calendarOpen = $script:filter -eq 'CalendarFilter'
+    $browseOpen = $script:filter -eq 'BrowseFilter'
+    $main.FindName('MainCalendarPanel').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('CalendarSelectionSummary').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('OverviewRegion').Visibility = if ($calendarOpen -or $browseOpen) { 'Collapsed' } else { 'Visible' }
+    $main.FindName('BrowseToolbar').Visibility = if ($browseOpen) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('BrowseScroll').Visibility = if ($browseOpen) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('MainTaskScroll').Visibility = if ($browseOpen) { 'Collapsed' } else { 'Visible' }
     $visibleTasks = switch ($script:filter) {
         'OpenFilter' { $pending }
         'DoneFilter' { $done }
         'TodayFilter' { $pending | Where-Object { (Read-TaskDueDate $_) -eq [DateTime]::Today } }
+        'CalendarFilter' { @($pending + $done) | Where-Object { (Read-TaskDueDate $_) -eq $script:calendarDate } }
         'OverdueFilter' {
             $pending | Where-Object {
                 $date = Read-TaskDueDate $_
@@ -775,13 +828,94 @@ function Refresh-Views {
             $main.FindName('ViewTitle').Text = [string]$filterButton.Content
         }
     }
-    Add-TaskRows ($main.FindName('TaskRows')) @($visibleTasks | Where-Object { $null -ne $_ }) $false
+    $visible = @($visibleTasks | Where-Object { $null -ne $_ })
+    if ($browseOpen) { Show-BrowseTasks $visible }
+    else { Add-TaskRows ($main.FindName('TaskRows')) $visible $false }
+    if ($calendarOpen) {
+        $main.FindName('CalendarSelectionSummary').Text = "$($script:calendarDate.ToString('M月d日'))到期 · $($visible.Count) 项"
+        Show-Calendar $main $true
+    }
 
     if ($script:mini) {
         $script:mini.FindName('MiniSummary').Text = "$($pending.Count) 项待完成"
         $script:mini.FindName('MiniSyncStatus').Text = if ($script:syncState) { $main.FindName('MainSyncStatus').Text }
         else { '' }
         Add-TaskRows ($script:mini.FindName('MiniRows')) $pending $true
+    }
+}
+
+function Get-BrowseDateLabel([string]$key) {
+    if ($key -eq '~') { return '未设到期日' }
+    $date = [DateTime]::ParseExact($key, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $date.ToString('yyyy年M月d日 · ddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
+}
+
+function Add-BrowseGroup($panel, [string]$key, [object[]]$items, [bool]$card) {
+    $body = [Windows.Controls.StackPanel]::new()
+    $section = [Windows.Controls.Border]::new()
+    $section.Child = $body
+    $section.Margin = [Windows.Thickness]::new(0, 0, 4, 14)
+    if ($card) {
+        $section.Padding = [Windows.Thickness]::new(16)
+        $section.Background = New-Brush '#F0F6F1'
+        $section.BorderBrush = New-Brush '#DCE8DF'
+        $section.BorderThickness = [Windows.Thickness]::new(1)
+        $section.CornerRadius = [Windows.CornerRadius]::new(15)
+    }
+    $title = [Windows.Controls.TextBlock]::new()
+    $title.Text = Get-BrowseDateLabel $key
+    $title.FontWeight = 'SemiBold'
+    $title.FontSize = if ($card) { 22 } else { 16 }
+    $title.Margin = [Windows.Thickness]::new(4, 2, 4, 4)
+    [void]$body.Children.Add($title)
+    $completed = @($items | Where-Object completedAt).Count
+    $summary = [Windows.Controls.TextBlock]::new()
+    $summary.Text = "$($items.Count - $completed) 项待完成 · $completed 项已完成"
+    $summary.Foreground = New-Brush '#536B60'
+    $summary.Margin = [Windows.Thickness]::new(4, 0, 4, 8)
+    [void]$body.Children.Add($summary)
+    if ($card -and $items.Count) {
+        $progress = [Windows.Controls.ProgressBar]::new()
+        $progress.Minimum = 0
+        $progress.Maximum = $items.Count
+        $progress.Value = $completed
+        $progress.Height = 6
+        $progress.Margin = [Windows.Thickness]::new(4, 0, 4, 10)
+        $progress.Foreground = New-Brush '#17604E'
+        [void]$body.Children.Add($progress)
+    }
+    $rows = [Windows.Controls.StackPanel]::new()
+    Add-TaskRows $rows $items $false
+    [void]$body.Children.Add($rows)
+    [void]$panel.Children.Add($section)
+}
+
+function Show-BrowseTasks([object[]]$items) {
+    $todayKey = [DateTime]::Today.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    $groups = @{ $todayKey = [Collections.Generic.List[object]]::new() }
+    foreach ($task in $items) {
+        $key = if ($task.dueDate) { [string]$task.dueDate } else { '~' }
+        if (-not $groups.ContainsKey($key)) { $groups[$key] = [Collections.Generic.List[object]]::new() }
+        $groups[$key].Add($task)
+    }
+    $script:browseKeys = @($groups.Keys | Where-Object { $_ -ne '~' } | Sort-Object)
+    if ($groups.ContainsKey('~')) { $script:browseKeys += '~' }
+    if ($script:browseKey -notin $script:browseKeys) { $script:browseKey = $todayKey }
+    $position = [Array]::IndexOf($script:browseKeys, $script:browseKey)
+    $cards = $script:browseCards
+    $main.FindName('BrowsePrevious').IsEnabled = $cards -and $position -gt 0
+    $main.FindName('BrowseNext').IsEnabled = $cards -and $position -lt ($script:browseKeys.Count - 1)
+    $main.FindName('BrowseToday').IsEnabled = $cards -and $script:browseKey -ne $todayKey
+    $main.FindName('BrowseCards').FontWeight = if ($cards) { 'SemiBold' } else { 'Normal' }
+    $main.FindName('BrowseList').FontWeight = if ($cards) { 'Normal' } else { 'SemiBold' }
+    $panel = $main.FindName('BrowseRows')
+    $panel.Children.Clear()
+    if ($cards) { Add-BrowseGroup $panel $script:browseKey ($groups[$script:browseKey].ToArray()) $true }
+    else {
+        foreach ($key in $script:browseKeys) {
+            if ($groups[$key].Count -gt 0) { Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $false }
+        }
+        if (-not $panel.Children.Count) { Add-TaskRows $panel @() $false }
     }
 }
 
@@ -807,14 +941,41 @@ function Read-HolidayCalendar {
     @{ years = $years; days = $days }
 }
 
-function Show-Calendar($card) {
+function Select-CalendarDate([DateTime]$date) {
+    $previous = $script:calendarDate
+    $script:calendarDate = $date.Date
+    $script:calendarMonth = $date.Date.AddDays(1 - $date.Day)
+    if (-not $script:editingId -and (-not $dateInput.SelectedDate -or $dateInput.SelectedDate -eq $previous)) {
+        $dateInput.SelectedDate = $script:calendarDate
+    }
+    Refresh-Views
+}
+
+function Invoke-CalendarCell($cell) {
+    $window = [Windows.Window]::GetWindow($cell)
+    if ($window -eq $main) { Select-CalendarDate $cell.Tag }
+    else { $window.FindName('CalendarDetails').Text = [string]$cell.ToolTip }
+}
+
+function Show-Calendar($card, [bool]$mainView = $false) {
     if (-not $script:holidayCalendar) { $script:holidayCalendar = Read-HolidayCalendar }
-    $month = $card.DataContext
+    $month = if ($mainView) { $script:calendarMonth } else { $card.DataContext }
+    $dueCounts = @{}
+    if ($mainView) {
+        foreach ($task in $script:tasks) {
+            $due = Read-TaskDueDate $task
+            if ($due) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
+        }
+    }
     $card.FindName('MonthLabel').Text = $month.ToString('yyyy 年 M 月')
     $details = $card.FindName('CalendarDetails')
     $details.Text = '休  放假    班  调休上班'
     $details.ToolTip = $script:holidayCalendar.years[$month.Year]
     if (-not $details.ToolTip) { $details.Text = "$($month.Year) 年放假调休安排未收录" }
+    if ($mainView) {
+        $selectedHoliday = $script:holidayCalendar.days[$script:calendarDate]
+        if ($selectedHoliday) { $details.Text += "`n$($selectedHoliday.name) · $($selectedHoliday.detail)" }
+    }
     $grid = $card.FindName('CalendarDays')
     $grid.Children.Clear()
     $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
@@ -830,6 +991,7 @@ function Show-Calendar($card) {
         $cell.Tag = $date
         $cell.Margin = [Windows.Thickness]::new(1)
         $cell.CornerRadius = [Windows.CornerRadius]::new(6)
+        if ($mainView) { $cell.Background = New-Brush 'Transparent' }
         $holiday = $script:holidayCalendar.days[$date]
         if ($holiday) {
             $content = [Windows.Controls.StackPanel]::new()
@@ -852,25 +1014,58 @@ function Show-Calendar($card) {
             [void]$content.Children.Add($label)
             [void]$content.Children.Add($badge)
             $cell.ToolTip = "$($date.ToString('M月d日')) · $($holiday.name)$($holiday.detail)"
+        }
+        if ($mainView) {
+            $count = [int]$dueCounts[$date]
+            $cell.ToolTip = if ($holiday) { "$($cell.ToolTip) · $count 项到期" }
+            else { "$($date.ToString('M月d日')) · $count 项到期" }
+            if ($count) {
+                $indicator = [Windows.Controls.TextBlock]::new()
+                $indicator.Text = '•'
+                $indicator.HorizontalAlignment = 'Center'
+                $indicator.Foreground = New-Brush '#17604E'
+                $indicator.FontSize = 9
+                $indicator.LineHeight = 9
+                $indicator.LineStackingStrategy = 'BlockLineHeight'
+                $dateStack = [Windows.Controls.StackPanel]::new()
+                $dateStack.VerticalAlignment = 'Center'
+                $dateContent = $cell.Child
+                $cell.Child = $null
+                [void]$dateStack.Children.Add($dateContent)
+                [void]$dateStack.Children.Add($indicator)
+                $cell.Child = $dateStack
+            }
+        }
+        if ($holiday -or $mainView) {
             [Windows.Automation.AutomationProperties]::SetName($cell, $cell.ToolTip)
             $cell.Cursor = 'Hand'
             $cell.Focusable = $true
             $cell.Add_MouseLeftButtonUp({
                 param($sender, $eventArgs)
-                [Windows.Window]::GetWindow($sender).FindName('CalendarDetails').Text = [string]$sender.ToolTip
+                Invoke-CalendarCell $sender
             })
             $cell.Add_KeyDown({
                 param($sender, $eventArgs)
                 if ($eventArgs.Key -in @('Return', 'Space')) {
-                    [Windows.Window]::GetWindow($sender).FindName('CalendarDetails').Text = [string]$sender.ToolTip
+                    $fromMain = [Windows.Window]::GetWindow($sender) -eq $main
+                    Invoke-CalendarCell $sender
+                    if ($fromMain) {
+                        $activeCell = $main.FindName('CalendarDays').Children | Where-Object Tag -eq $script:calendarDate | Select-Object -First 1
+                        if ($activeCell) { [void]$activeCell.Focus() }
+                    }
                     $eventArgs.Handled = $true
                 }
             })
         }
-        if ($date -eq [DateTime]::Today) {
+        if ($mainView -and $date -eq $script:calendarDate) {
+            $cell.BorderBrush = New-Brush '#17604E'
+            $cell.BorderThickness = [Windows.Thickness]::new(2)
+            if (-not $holiday) { $cell.Background = New-Brush '#D6E9E0' }
+            $label.FontWeight = 'SemiBold'
+        } elseif ($date -eq [DateTime]::Today) {
             $cell.BorderBrush = New-Brush '#315D50'
             $cell.BorderThickness = [Windows.Thickness]::new(1)
-            if (-not $holiday) {
+            if (-not $holiday -and -not $mainView) {
                 $cell.Background = New-Brush '#315D50'
                 $label.Foreground = New-Brush '#FFFFFF'
             }
@@ -998,10 +1193,7 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                     param($sender, $eventArgs)
                     $window = [Windows.Window]::GetWindow($sender.Parent.PlacementTarget)
                     switch ($sender.Tag) {
-                        'main' {
-                            if ($main.WindowState -eq 'Minimized') { $main.WindowState = 'Normal' }
-                            [void]$main.Activate()
-                        }
+                        'main' { Restore-MainWindow }
                         'resize' {
                             $window.FindName('CardResize').Visibility = if ($sender.IsChecked) { 'Visible' } else { 'Collapsed' }
                         }
@@ -1069,8 +1261,15 @@ try {
     $script:cards = @{}
     $script:closingMain = $false
     $script:exitRequested = $false
+    $script:trayIcon = $null
+    $script:trayHidePending = $false
     $script:account = $null
     $script:holidayCalendar = $null
+    $script:calendarDate = [DateTime]::Today
+    $script:calendarMonth = $script:calendarDate.AddDays(1 - $script:calendarDate.Day)
+    $script:browseCards = $true
+    $script:browseKey = ''
+    $script:browseKeys = @()
     $script:layout = Get-DefaultLayout
     if ([IO.File]::Exists($layoutFile)) {
         $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1079,8 +1278,26 @@ try {
                 $property.Value = $savedLayout.($property.Name)
             }
         }
+        if (-not $savedLayout.PSObject.Properties['trayOnClose']) {
+            $script:layout.trayOnClose = [bool]$savedLayout.minimizeOnClose
+        }
     }
     $main = Open-Window 'Main.xaml'
+    if ('InstanceHandoff' -as [type]) {
+        $main.Add_SourceInitialized({
+            $source = [Windows.PresentationSource]::FromVisual($main)
+            $source.AddHook([Windows.Interop.HwndSourceHook]{
+                param($handle, $message, $wParam, $lParam, [ref]$handled)
+                if ($message -eq [InstanceHandoff]::RestoreMessage) {
+                    Restore-MainWindow
+                    $handled.Value = $true
+                } elseif ($message -eq 0x0010 -and $wParam.ToInt64() -eq [InstanceHandoff]::UpgradeCloseMarker) {
+                    $script:exitRequested = $true
+                }
+                [IntPtr]::Zero
+            })
+        })
+    }
     $inputBox = $main.FindName('TitleInput')
     $submit = $main.FindName('Submit')
     $cancel = $main.FindName('CancelEdit')
@@ -1099,7 +1316,21 @@ try {
         $clearDate.Visibility = if ($dateInput.SelectedDate) { 'Visible' } else { 'Collapsed' }
     })
     $clearDate.Add_Click({ $dateInput.SelectedDate = $null })
-    $taskFilters = @('AllFilter', 'TodayFilter', 'OverdueFilter', 'OpenFilter', 'DoneFilter')
+    $taskFilters = @('AllFilter', 'TodayFilter', 'OverdueFilter', 'OpenFilter', 'DoneFilter', 'CalendarFilter', 'BrowseFilter')
+    $main.FindName('MainPrevMonth').Add_Click({ Select-CalendarDate ($script:calendarMonth.AddMonths(-1)) })
+    $main.FindName('MainNextMonth').Add_Click({ Select-CalendarDate ($script:calendarMonth.AddMonths(1)) })
+    $main.FindName('MainCurrentMonth').Add_Click({ Select-CalendarDate ([DateTime]::Today) })
+    $main.FindName('BrowseCards').Add_Click({ $script:browseCards = $true; Refresh-Views })
+    $main.FindName('BrowseList').Add_Click({ $script:browseCards = $false; Refresh-Views })
+    $main.FindName('BrowseToday').Add_Click({ $script:browseKey = ''; Refresh-Views })
+    $main.FindName('BrowsePrevious').Add_Click({
+        $index = [Array]::IndexOf($script:browseKeys, $script:browseKey)
+        if ($index -gt 0) { $script:browseKey = $script:browseKeys[$index - 1]; Refresh-Views }
+    })
+    $main.FindName('BrowseNext').Add_Click({
+        $index = [Array]::IndexOf($script:browseKeys, $script:browseKey)
+        if ($index -lt $script:browseKeys.Count - 1) { $script:browseKey = $script:browseKeys[$index + 1]; Refresh-Views }
+    })
     $script:displayedDay = [DateTime]::Today
     $main.FindName('DateStamp').Text = $script:displayedDay.ToString('yyyy年M月d日 · dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
     $dayTimer = [Windows.Threading.DispatcherTimer]::new()
@@ -1117,6 +1348,12 @@ try {
     $syncTimer.Interval = [TimeSpan]::FromSeconds(10)
     $syncTimer.Add_Tick({ Sync-MainTasks })
     $syncTimer.Start()
+    $script:quickSyncTimer = [Windows.Threading.DispatcherTimer]::new()
+    $script:quickSyncTimer.Interval = [TimeSpan]::FromMilliseconds(350)
+    $script:quickSyncTimer.Add_Tick({
+        $script:quickSyncTimer.Stop()
+        Sync-MainTasks $script:quickSyncMode
+    })
     $cardsButton = $main.FindName('DesktopCards')
     $cardsButton.ContextMenu.PlacementTarget = $cardsButton
     $cardsButton.Add_Click({
@@ -1136,7 +1373,8 @@ try {
         })
     }
     $main.FindName('Preferences').Add_Click({ Open-Preferences })
-    $main.FindName('CloudTasks').Add_Click({ Open-CloudTasks })
+    $main.FindName('UploadCloudTasks').Add_Click({ Invoke-ManualSync 'Upload' })
+    $main.FindName('DownloadCloudTasks').Add_Click({ Invoke-ManualSync 'Download' })
     $accountButton = $main.FindName('Account')
     $accountButton.Add_Click({ Open-Account })
     $accountButton.Add_ContextMenuOpening({
@@ -1160,10 +1398,7 @@ try {
     $closeButton = $main.FindName('CloseWindow')
     $closeButton.Add_Click({ $main.Close() })
     $exitItem = $closeButton.ContextMenu.Items[0]
-    $exitItem.Add_Click({
-        $script:exitRequested = $true
-        $main.Close()
-    })
+    $exitItem.Add_Click({ Exit-Dayboard })
     $main.Add_StateChanged({
         if ($main.WindowState -eq 'Maximized') { $main.FindName('MaximizeWindow').Content = [char]0xE923 }
         else { $main.FindName('MaximizeWindow').Content = [char]0xE922 }
@@ -1184,21 +1419,41 @@ try {
     foreach ($name in $taskFilters) {
         $main.FindName($name).Add_Click({
             param($sender, $eventArgs)
+            if (-not $script:editingId) {
+                if ($sender.Name -eq 'CalendarFilter' -and -not $dateInput.SelectedDate) {
+                    $dateInput.SelectedDate = $script:calendarDate
+                } elseif ($script:filter -eq 'CalendarFilter' -and $dateInput.SelectedDate -eq $script:calendarDate) {
+                    $dateInput.SelectedDate = $null
+                }
+            }
             $script:filter = $sender.Name
             Refresh-Views
         })
     }
     $main.Add_Closing({
         param($sender, $eventArgs)
-        if ($script:layout.minimizeOnClose -and -not $script:exitRequested -and $sender.WindowState -ne 'Minimized') {
+        if ($script:layout.trayOnClose -and -not $script:exitRequested) {
             $eventArgs.Cancel = $true
-            $sender.WindowState = 'Minimized'
+            if (-not $script:trayHidePending) {
+                $script:trayHidePending = $true
+                [void]$sender.Dispatcher.InvokeAsync([Action]{
+                    if (-not $script:trayHidePending) { return }
+                    try { Hide-MainWindowInTray }
+                    catch { Set-Status '无法显示托盘图标，主窗口仍然打开。' }
+                })
+            }
         }
     })
     $main.Add_Closed({
         $script:closingMain = $true
         $dayTimer.Stop()
         $syncTimer.Stop()
+        $script:quickSyncTimer.Stop()
+        if ($script:trayIcon) {
+            $script:trayIcon.Dispose()
+            $script:trayMenu.Dispose()
+            $script:trayImage.Dispose()
+        }
         foreach ($card in @($script:cards.Values)) { $card.Close() }
     })
     $main.Add_ContentRendered({
@@ -1243,6 +1498,15 @@ try {
         if ($main.FindName('TaskRows').Children[0] -isnot [Windows.Controls.TextBlock]) { throw '过期任务还出现在今天到期视图。' }
         $main.FindName('OverdueFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         if ($main.FindName('TaskRows').Children[0].Child.Children[1].Tag -ne $task.id) { throw '已逾期视图未找到对应待办。' }
+        $main.FindName('CalendarFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        Select-CalendarDate ([DateTime]::Today.AddDays(-1))
+        if ($main.FindName('CalendarDays').Children.Count -ne 42 -or $dateInput.SelectedDate -ne [DateTime]::Today.AddDays(-1) -or
+            $main.FindName('TaskRows').Children[0].Child.Children[1].Tag -ne $task.id) {
+            throw '主窗口日历未筛选选定日期或未预填新待办日期。'
+        }
+        Select-CalendarDate ([DateTime]::new(2027, 1, 31))
+        if ($main.FindName('CalendarDetails').Text -notmatch '春节 · 调休上班') { throw '主窗口日历缺少调休安排。' }
+        $main.FindName('OverdueFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $cardsButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $cardsMenu = $cardsButton.ContextMenu
         if (-not $cardsMenu.IsOpen -or $cardsMenu.Items[0].IsChecked) { throw '桌面卡片菜单状态错误。' }
@@ -1305,11 +1569,13 @@ try {
         Set-AutoStart $false
         if ([IO.File]::Exists($startupLink)) { throw '关闭自启动后仍有启动快捷方式。' }
         $closeButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-        if (-not $savedLayout.minimizeOnClose -or $main.WindowState -ne 'Minimized' -or
-            -not $main.ShowInTaskbar -or -not $script:mini.IsVisible -or $script:closingMain) {
-            throw '关闭主窗口后未最小化到任务栏，或桌面卡片被关闭。'
+        $main.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background)
+        if (-not $savedLayout.trayOnClose -or $main.IsVisible -or -not $script:trayIcon.Visible -or
+            -not $script:mini.IsVisible -or $script:closingMain) {
+            throw '关闭主窗口后未隐藏到托盘，或桌面卡片被关闭。'
         }
-        $main.WindowState = 'Normal'
+        $script:trayOpenItem.PerformClick()
+        if (-not $main.IsVisible -or $script:trayIcon.Visible) { throw '托盘菜单未恢复主窗口。' }
 
         Open-Card 'calendar'
         Open-Card 'search'
@@ -1513,20 +1779,39 @@ try {
         Start-MainSync $testSession
         $head = Invoke-CloudTasks $testKey 'GET' '/v1/tasks'
         if (-not ($head.tasks | Where-Object id -eq $offlineId) -or $script:syncState.pending.Count) { throw '恢复联网后未补传。' }
+        Add-Task '立即上传测试' $null
+        $uploadId = $script:tasks[0].id
+        if (-not $script:quickSyncTimer.IsEnabled) { throw '保存后没有触发自动上传。' }
+        $uploadButton = $main.FindName('UploadCloudTasks')
+        $uploadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ((Invoke-CloudTasks $testKey 'GET' '/v1/tasks').tasks.id -notcontains $uploadId -or $script:syncState.pending.Count) {
+            throw '手动上传没有清空待上传队列。'
+        }
         $phoneHeaders = @{ Authorization = 'Bearer ' + $testKey; 'X-Device-Kind' = 'harmony' }
         $phone = Invoke-RestMethod -Uri ($testUrl + '/v1/tasks/' + $offlineId) -Headers $phoneHeaders -Method Patch -ContentType 'application/json' -Body '{"completed":true}'
         [void](Invoke-RestMethod -Uri ($testUrl + '/v1/sync/ack') -Headers $phoneHeaders -Method Post -ContentType 'application/json' -Body (@{ revision = $phone.revision } | ConvertTo-Json))
+        $downloadButton = $main.FindName('DownloadCloudTasks')
+        $downloadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not (Find-Task $offlineId).completedAt -or $main.FindName('MainSyncStatus').Text -ne '已从云端拉取最新待办') {
+            throw '手动拉取没有更新鸿蒙任务。'
+        }
         Sync-MainTasks
         if (-not (Find-Task $offlineId).completedAt -or $main.FindName('MainSyncStatus').Text -ne '两端数据已同步') {
             throw 'Windows 未自动拉取鸿蒙完成状态或未显示两端已同步。'
         }
-        $exitItem.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        $script:trayExitItem.PerformClick()
         if (-not $script:closingMain -or $script:cards.Count -ne 0) { throw '显式退出未关闭主窗口和桌面卡片。' }
         $finalLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($finalLayout.openCards.Count -ne 3) { throw '重启前未保留打开中的卡片。' }
         Write-Output 'Windows smoke test passed.'
     } else {
-        [void]$main.ShowDialog()
+        $app = [Windows.Application]::Current
+        if ($app) { [void]$main.ShowDialog() }
+        else {
+            $app = [Windows.Application]::new()
+            $app.ShutdownMode = 'OnMainWindowClose'
+            [void]$app.Run($main)
+        }
     }
 } catch {
     if ($SmokeDirectory) { throw }

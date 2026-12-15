@@ -1,8 +1,17 @@
 import { util } from '@kit.ArkTS';
-import { Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, Todo, TaskFields } from '../sync/Cloud';
+import { common } from '@kit.AbilityKit';
+import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Snapshot, Todo,
+  TaskFields } from '../sync/Cloud';
+import { PendingChange, TaskStore } from '../sync/TaskStore';
 import { UpdatePanel } from './UpdatePanel';
+import { installedVersion } from '../sync/Updates';
+import { HolidayCalendar } from './Holidays';
 import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
-  isOverdue, matchingTasks, monthTitle, moveMonth } from './TaskViews';
+  isOverdue, matchingTasks, monthTitle, moveMonth, TaskDay, taskDays, taskDayTitle } from './TaskViews';
+
+enum AppSection {
+  Main, Settings, Account, Updates
+}
 
 @Entry
 @Component
@@ -13,6 +22,11 @@ struct Index {
   @State private query: string = '';
   @State private today: string = dateKey(new Date());
   @State private selectedDay: string = dateKey(new Date());
+  @State private browseCards: boolean = true;
+  @State private browseKey: string = dateKey(new Date());
+  @State private quickOpen: boolean = false;
+  @State private quickTitle: string = '';
+  @State private quickError: string = '';
   @State private editorOpen: boolean = false;
   @State private editorTitle: string = '';
   @State private editorNotes: string = '';
@@ -23,28 +37,38 @@ struct Index {
   @State private username: string = '';
   @State private password: string = '';
   @State private signedIn: boolean = false;
-  @State private settingsOpen: boolean = false;
-  @State private updatesOpen: boolean = false;
+  @State private screen: AppSection = AppSection.Main;
+  @State private versionLabel: string = '';
   @State private busy: boolean = false;
   @State private refreshing: boolean = false;
   @State private ready: boolean = false;
+  @State private pending: number = 0;
+  @State private syncAuthRequired: boolean = false;
+  @State private uploadError: string = '';
   @State private message: string = '';
   private cloud: Cloud | null = null;
   private clock: number = -1;
-  private draftId: string = '';
-  private draftKey: string = '';
+  private store: TaskStore | null = null;
   private original: Todo | null = null;
   private loading: Promise<void> | null = null;
+  private holidays: HolidayCalendar | null = null;
 
   async aboutToAppear(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      this.holidays = new HolidayCalendar(context.resourceManager.getRawFileContentSync('holidays-cn.json'));
+      this.versionLabel = 'v' + installedVersion();
+    } catch (_) {
+      // Account and task screens remain available if an optional resource cannot be loaded.
+    }
     const session = await loadSession();
     if (session) {
-      this.cloud = new Cloud(session.token);
-      this.username = session.username;
-      this.signedIn = true;
-      await this.refresh();
-    } else {
-      this.settingsOpen = true;
+      try {
+        this.openSession(session);
+        this.refresh();
+      } catch (_) {
+        this.message = '无法读取本机待办，请重试登录。';
+      }
     }
   }
 
@@ -64,46 +88,74 @@ struct Index {
     this.clock = -1;
   }
 
-  private apply(cloud: Cloud, snapshot: Snapshot): void {
-    if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision)) {
-      throw new Error('服务器数据格式有误。');
-    }
-    this.tasks = snapshot.tasks;
+  private openSession(session: AccountSession): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const store = new TaskStore(context.filesDir, session.accountId);
+    this.store = store;
+    this.cloud = new Cloud(session.token);
+    this.loading = null;
+    this.username = session.username;
+    this.signedIn = true;
+    this.syncAuthRequired = false;
+    this.uploadError = '';
+    this.display(store);
+  }
+
+  private display(store: TaskStore): void {
+    this.tasks = store.visible();
+    this.pending = store.pendingCount;
     this.ready = true;
-    cloud.seen(snapshot.revision).catch(() => {});
   }
 
-  private failed(error: Error): void {
-    this.message = /[\u4e00-\u9fff]/.test(error.message)
-      ? error.message : '暂时无法连接同步服务，请检查网络后重试。';
-    if (error.message === LOGIN_REQUIRED) {
-      this.resetAccount();
-      clearSession().catch(() => {});
+  private async sync(cloud: Cloud, store: TaskStore): Promise<void> {
+    let snapshot: Snapshot | undefined;
+    if (!store.next()) {
+      snapshot = await cloud.tasks();
+      if (this.cloud !== cloud) { return; }
+      store.accept(snapshot);
+      this.display(store);
     }
-  }
-
-  private async readTasks(cloud: Cloud): Promise<void> {
-    const snapshot = await cloud.tasks();
-    if (this.cloud === cloud) {
-      this.apply(cloud, snapshot);
+    let change = store.next();
+    while (change) {
+      if (change.kind === 'add') {
+        snapshot = await cloud.add(change.taskId, change.fields);
+      } else if (change.kind === 'complete') {
+        snapshot = await cloud.toggle(change.taskId, !!change.completed);
+      } else {
+        snapshot = await cloud.edit(change.taskId, change.fields);
+      }
+      if (this.cloud !== cloud) { return; }
+      store.accept(snapshot, change);
+      this.display(store);
+      change = store.next();
     }
+    this.uploadError = '';
+    if (snapshot) { cloud.seen(snapshot.revision).catch(() => {}); }
   }
 
   private async refresh(manual: boolean = false): Promise<void> {
     const cloud = this.cloud;
+    const store = this.store;
     try {
-      if (!cloud || this.busy) {
+      if (!cloud || !store || this.busy || this.syncAuthRequired) {
         return;
       }
       if (!this.loading) {
-        this.loading = this.readTasks(cloud).finally(() => { this.loading = null; });
+        this.loading = this.sync(cloud, store).finally(() => {
+          if (this.cloud === cloud) { this.loading = null; }
+        });
       }
       await this.loading;
     } catch (error) {
-      if (this.cloud === cloud && (error as Error).message === LOGIN_REQUIRED) {
-        this.failed(error as Error);
-      } else if (manual) {
-        this.getUIContext().getPromptAction().showToast({ message: '无法刷新，请检查网络后重试。' });
+      if (this.cloud === cloud) {
+        const message = (error as Error).message;
+        if (message === LOGIN_REQUIRED) {
+          this.syncAuthRequired = true;
+        } else if (this.pending > 0) {
+          this.uploadError = /[\u4e00-\u9fff]/.test(message) ? message : '暂未连接云端，将自动重试';
+        } else if (manual) {
+          this.getUIContext().getPromptAction().showToast({ message: '无法刷新，请检查网络后重试。' });
+        }
       }
     } finally {
       if (manual) {
@@ -124,35 +176,38 @@ struct Index {
     this.busy = true;
     try {
       const session = await new Cloud().signIn(name, this.password, register);
-      const cloud = new Cloud(session.token);
       await saveSession(session);
-      this.cloud = cloud;
-      this.signedIn = true;
-      this.username = session.username;
+      this.openSession(session);
       this.password = '';
-      this.settingsOpen = false;
-      await this.readTasks(cloud);
+      this.screen = AppSection.Main;
       this.message = '';
     } catch (error) {
-      this.failed(error as Error);
+      const reason = (error as Error).message;
+      this.message = /[\u4e00-\u9fff]/.test(reason) ? reason : '暂时无法登录，请检查网络后重试。';
     } finally {
       this.busy = false;
+      if (this.signedIn && !this.syncAuthRequired) { this.refresh(); }
     }
   }
 
   private resetAccount(): void {
     this.cloud = null;
+    this.store = null;
+    this.loading = null;
     this.signedIn = false;
     this.ready = false;
     this.tasks = [];
+    this.quickOpen = false;
+    this.quickTitle = '';
+    this.quickError = '';
     this.editorOpen = false;
     this.query = '';
     this.filter = '全部';
     this.page = '清单';
-    this.draftId = '';
-    this.draftKey = '';
+    this.pending = 0;
+    this.syncAuthRequired = false;
+    this.uploadError = '';
     this.original = null;
-    this.settingsOpen = true;
   }
 
   private async disconnect(): Promise<void> {
@@ -184,10 +239,46 @@ struct Index {
     this.editorOpen = true;
   }
 
-  private async saveTask(): Promise<void> {
-    const cloud = this.cloud;
+  private newTaskDate(): string | null {
+    if (this.page === '日历') { return this.selectedDay; }
+    if (this.page === '浏览' && this.browseCards && this.browseKey !== '~') { return this.browseKey; }
+    return null;
+  }
+
+  private addLocal(store: TaskStore, fields: TaskFields): void {
+    store.enqueue({ kind: 'add', taskId: util.generateRandomUUID(), time: new Date().toISOString(), fields: fields });
+    if (this.page === '清单') {
+      this.filter = '全部';
+      this.query = '';
+    }
+  }
+
+  private saveQuick(): void {
+    const store = this.store;
+    const title = this.quickTitle.trim();
+    if (!store || !title) { return; }
+    try {
+      this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0 });
+      this.display(store);
+      this.quickOpen = false;
+      this.quickTitle = '';
+      this.refresh();
+    } catch (_) {
+      this.quickError = '无法写入手机存储，已保留输入。';
+    }
+  }
+
+  private expandQuick(): void {
+    this.openEditor(null);
+    this.editorTitle = this.quickTitle;
+    this.editorDate = this.newTaskDate() ?? '';
+    this.quickOpen = false;
+  }
+
+  private saveTask(): void {
+    const store = this.store;
     const title = this.editorTitle.trim();
-    if (!cloud || this.busy) {
+    if (!store || this.busy) {
       return;
     }
     if (!title) {
@@ -198,11 +289,8 @@ struct Index {
       title: title, dueDate: this.editorDate || null, notes: this.editorNotes.trim(), priority: this.editorPriority
     };
     const original = this.original;
-    this.busy = true;
     try {
-      await this.loading?.catch(() => {});
-      if (this.cloud !== cloud) { return; }
-      let snapshot: Snapshot;
+      const time = new Date().toISOString();
       if (original) {
         const changes: TaskFields = {};
         if (original.title !== fields.title) { changes.title = fields.title; }
@@ -213,50 +301,32 @@ struct Index {
           this.editorOpen = false;
           return;
         }
-        snapshot = await cloud.edit(original.id, changes);
+        store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
       } else {
-        const key = JSON.stringify(fields);
-        if (key !== this.draftKey || !this.draftId) {
-          this.draftId = util.generateRandomUUID();
-          this.draftKey = key;
-        }
-        snapshot = await cloud.add(this.draftId, fields);
-        this.draftId = '';
-        this.draftKey = '';
-        if (this.page === '清单') {
-          this.filter = '全部';
-          this.query = '';
-        }
+        this.addLocal(store, fields);
+        this.quickTitle = '';
       }
+      this.display(store);
       this.editorOpen = false;
-      this.apply(cloud, snapshot);
-      this.message = '';
-    } catch (error) {
-      this.failed(error as Error);
-      this.editorError = this.message;
-    } finally {
-      this.busy = false;
+      this.refresh();
+    } catch (_) {
+      this.editorError = '未能写入手机存储，待办仍在编辑框中，请重试。';
     }
   }
 
-  private async setDone(task: Todo): Promise<void> {
-    const cloud = this.cloud;
-    if (!cloud || this.busy) {
+  private setDone(task: Todo): void {
+    const store = this.store;
+    if (!store || this.busy) {
       return;
     }
-    this.busy = true;
     try {
-      await this.loading?.catch(() => {});
-      if (this.cloud !== cloud) { return; }
-      this.apply(cloud, await cloud.toggle(task.id, task.completedAt === null));
-      this.message = '';
-    } catch (error) {
-      this.failed(error as Error);
-      if (this.signedIn) {
-        this.getUIContext().getPromptAction().showToast({ message: this.message });
-      }
-    } finally {
-      this.busy = false;
+      store.enqueue({ kind: 'complete', taskId: task.id, time: new Date().toISOString(),
+        fields: {}, completed: task.completedAt === null });
+      this.display(store);
+      this.refresh();
+    } catch (_) {
+      this.display(store);
+      this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，请重试。' });
     }
   }
 
@@ -284,6 +354,31 @@ struct Index {
 
   private selectDay(day: CalendarDay): void {
     this.selectedDay = day.date;
+  }
+
+  private holidayMark(key: string): string {
+    return this.holidays?.mark(key) ?? '';
+  }
+
+  private browseDays(): TaskDay[] {
+    return taskDays(matchingTasks(this.tasks, '全部', this.query, this.today).sort(
+      (first: Todo, second: Todo) => Number(!!first.completedAt) - Number(!!second.completedAt) ||
+        compareTasks(first, second)), this.today);
+  }
+
+  private browseIndex(): number {
+    const days = this.browseDays();
+    const previous = days.findIndex((day: TaskDay) => day.key === this.browseKey);
+    return previous >= 0 ? previous : days.findIndex((day: TaskDay) => day.key === this.today);
+  }
+
+  private selectBrowseIndex(index: number): void {
+    const day = this.browseDays()[index];
+    if (day) { this.browseKey = day.key; }
+  }
+
+  private dayDescription(key: string): string {
+    return this.holidays?.describe(key) ?? '';
   }
 
   @Builder
@@ -393,16 +488,31 @@ struct Index {
             Column({ space: 3 }) {
               Text(day.number.toString()).fontSize(14).fontWeight(day.date === this.today ? FontWeight.Bold : FontWeight.Regular)
                 .fontColor(day.date === this.selectedDay ? '#FFFFFF' : day.thisMonth ? '#17392D' : '#849289')
-              Blank().width(4).height(4).borderRadius(2)
-                .backgroundColor(day.date === this.selectedDay ? '#F5CC82' : '#A26C27')
-                .opacity(this.countsFor(day.date) ? 1 : 0)
-            }.justifyContent(FlexAlign.Center).height(39).layoutWeight(1).borderRadius(8)
+              Row({ space: 3 }) {
+                if (this.holidayMark(day.date)) {
+                  Text(this.holidayMark(day.date)).fontSize(10).fontWeight(FontWeight.Medium)
+                    .fontColor(day.date === this.selectedDay ? '#FFD99A' :
+                      this.holidayMark(day.date) === '休' ? '#A13625' : '#73511F')
+                }
+                if (this.countsFor(day.date)) {
+                  Blank().width(4).height(4).borderRadius(2)
+                    .backgroundColor(day.date === this.selectedDay ? '#F5CC82' : '#21614E')
+                }
+              }.height(12).justifyContent(FlexAlign.Center)
+            }.justifyContent(FlexAlign.Center).height(42).layoutWeight(1).borderRadius(8)
               .backgroundColor(day.date === this.selectedDay ? '#21614E' : day.date === this.today ? '#E7F0E5' : '#FFFFFF')
-              .accessibilityText(dayTitle(day.date) + '，' + this.countsFor(day.date).toString() + ' 项待完成')
+              .accessibilityText(dayTitle(day.date) + '，' + this.dayDescription(day.date) + '，' +
+                this.countsFor(day.date).toString() + ' 项待完成')
               .onClick(() => { this.selectDay(day); })
           }, (day: CalendarDay) => day.date)
         }.width('100%')
       }, (week: CalendarDay[]) => week[0].date)
+      if (this.holidays?.covers(this.selectedDay)) {
+        Text('休 放假  ·  班 调休上班').fontSize(11).fontColor('#526F60').width('100%').padding({ top: 3 })
+      } else {
+        Text('本版本内置 2025–2027 年放假及调休安排').fontSize(11).fontColor('#526F60')
+          .width('100%').padding({ top: 3 })
+      }
     }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
   }
 
@@ -410,8 +520,24 @@ struct Index {
   private workList() {
     Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 8 }) {
+        if (this.pending > 0 || this.syncAuthRequired) {
+          ListItem() {
+            Text(this.syncAuthRequired ? '云端登录已过期 · 前往设置重新登录' :
+              this.pending.toString() + ' 项更改待上传' + (this.uploadError ? ' · ' + this.uploadError : ''))
+              .fontSize(12).fontColor('#526F60').width('100%').padding({ left: 3, top: 2, bottom: 2 })
+              .onClick(() => {
+                if (this.syncAuthRequired) { this.screen = AppSection.Account; }
+              })
+          }
+        }
         if (this.page === '日历') {
           ListItem() { this.calendar() }
+          if (this.dayDescription(this.selectedDay)) {
+            ListItem() {
+              Text(this.dayDescription(this.selectedDay)).fontSize(14).fontColor('#73511F')
+                .width('100%').padding(11).borderRadius(10).backgroundColor('#F5EEDF')
+            }
+          }
         } else {
           ListItem() { this.todaySummary() }
           ListItem() {
@@ -439,24 +565,122 @@ struct Index {
             ListItem() { this.taskRow(task) }
           }, (task: Todo) => task.id + ':' + task.updatedAt)
         }
-      }.width('100%').height('100%').scrollBar(BarState.Auto)
+      }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
     }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
+  }
+
+  @Builder
+  private browseHeader(day: TaskDay, isCard: boolean) {
+    Column({ space: 5 }) {
+      Text(taskDayTitle(day.key)).fontSize(isCard ? 22 : 16).fontWeight(FontWeight.Medium).fontColor('#17392D')
+        .width('100%')
+      Text((day.tasks.length - day.completed).toString() + ' 项待完成 · ' + day.completed.toString() + ' 项已完成')
+        .fontSize(12).fontColor('#526F60').width('100%')
+      if (isCard && day.tasks.length > 0) {
+        Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
+          .width('100%').color('#21614E').style({ strokeWidth: 5 }).margin({ top: 4 })
+      }
+    }.width('100%').padding(isCard ? 14 : 7).borderRadius(12)
+      .backgroundColor(isCard ? '#E2EFE5' : Color.Transparent)
+  }
+
+  @Builder
+  private browseContent() {
+    TextInput({ placeholder: '搜索标题和备注', text: this.query })
+      .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
+      .onChange((value: string) => { this.query = value; })
+    Row({ space: 6 }) {
+      ForEach(['卡片', '列表'], (label: string) => {
+        Button(label, { type: ButtonType.Normal }).height(37).borderRadius(9)
+          .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#21614E')
+          .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : '#EAF1E9')
+          .onClick(() => { this.browseCards = label === '卡片'; })
+      }, (label: string) => label)
+      Blank()
+      if (this.browseCards) {
+        Button('‹', { type: ButtonType.Normal }).width(36).height(37).borderRadius(9)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('上一组')
+          .enabled(this.browseIndex() > 0).onClick(() => { this.selectBrowseIndex(this.browseIndex() - 1); })
+        Button('今天', { type: ButtonType.Normal }).height(37).borderRadius(9)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.browseKey = this.today; })
+        Button('›', { type: ButtonType.Normal }).width(36).height(37).borderRadius(9)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('下一组')
+          .enabled(this.browseIndex() + 1 < this.browseDays().length)
+          .onClick(() => { this.selectBrowseIndex(this.browseIndex() + 1); })
+      }
+    }.width('100%')
+    if (this.browseCards) {
+      Swiper() {
+        ForEach(this.browseDays(), (day: TaskDay) => {
+          List({ space: 7 }) {
+            ListItem() { this.browseHeader(day, true) }
+            if (day.tasks.length === 0) {
+              ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
+            } else {
+              ForEach(day.tasks, (task: Todo) => {
+                ListItem() { this.taskRow(task) }
+              }, (task: Todo) => task.id + ':' + task.updatedAt)
+            }
+          }.width('100%').height('100%').padding(7).borderRadius(14).backgroundColor('#EAF1E9').contentEndOffset(64)
+        }, (day: TaskDay) => day.key + ':' + day.tasks.map((task: Todo) => task.id + task.updatedAt).join(','))
+      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(10)
+        .onChange((index: number) => { this.selectBrowseIndex(index); })
+    } else {
+      Refresh({ refreshing: $$this.refreshing }) {
+        List({ space: 7 }) {
+          ForEach(this.browseDays(), (day: TaskDay) => {
+            ListItemGroup() {
+              ListItem() { this.browseHeader(day, false) }
+              if (day.tasks.length === 0) {
+                ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
+              } else {
+                ForEach(day.tasks, (task: Todo) => {
+                  ListItem() { this.taskRow(task) }
+                }, (task: Todo) => task.id + ':' + task.updatedAt)
+              }
+            }
+          }, (day: TaskDay) => day.key + ':' + day.tasks.map((task: Todo) => task.id + task.updatedAt).join(','))
+        }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
+      }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
+    }
+  }
+
+  @Builder
+  private settingRow(title: string, subtitle: string, target: AppSection) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        Column({ space: 5 }) {
+          Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D')
+          Text(subtitle).fontSize(13).fontColor('#526F60').maxLines(2)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Text('›').fontSize(25).fontColor('#658073')
+      }.width('100%').padding({ left: 15, right: 15, top: 13, bottom: 13 })
+    }.width('100%').borderRadius(12).backgroundColor('#FFFFFF').padding(0)
+      .onClick(() => { this.screen = target; })
+  }
+
+  @Builder
+  private settings() {
+    Column({ space: 9 }) {
+      this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
+        this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
+      this.settingRow('版本更新', this.versionLabel ? '当前版本 ' + this.versionLabel : '检查 GitHub 更新', AppSection.Updates)
+    }.width('100%')
   }
 
   @Builder
   private account() {
     Column({ space: 12 }) {
-      if (this.signedIn) {
+      if (this.signedIn && !this.syncAuthRequired) {
         Text(this.username).fontSize(21).fontWeight(FontWeight.Medium).width('100%')
-        Button('检查版本更新', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-          .backgroundColor('#EAF1E9').fontColor('#21614E').onClick(() => { this.updatesOpen = true; })
         Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
           .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.disconnect(); })
       } else {
-        Text('登录随身待办').fontSize(22).fontWeight(FontWeight.Medium).width('100%')
+        Text(this.syncAuthRequired ? '重新连接云端' : '登录随身待办')
+          .fontSize(22).fontWeight(FontWeight.Medium).width('100%')
         Text('使用 Windows 上的同一个账号').fontSize(13).fontColor('#526F60').width('100%')
         TextInput({ placeholder: '用户名', text: this.username }).maxLength(32).height(44)
-          .enabled(!this.busy).onChange((text: string) => { this.username = text; })
+          .enabled(!this.busy && !this.syncAuthRequired).onChange((text: string) => { this.username = text; })
         TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).maxLength(128).height(44)
           .enabled(!this.busy).onChange((text: string) => { this.password = text; })
           .onSubmit(() => { this.connect(false); })
@@ -465,11 +689,15 @@ struct Index {
         }
         Button('登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
           .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.connect(false); })
-        Button('注册账号', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-          .fontColor('#21614E').backgroundColor('#EAF1E9')
-          .enabled(!this.busy).onClick(() => { this.connect(true); })
-        Button('检查版本更新', { type: ButtonType.Normal }).fontColor('#21614E').backgroundColor('#FFFFFF')
-          .onClick(() => { this.updatesOpen = true; })
+        if (this.syncAuthRequired) {
+          Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .enabled(!this.busy).onClick(() => { this.disconnect(); })
+        } else {
+          Button('注册账号', { type: ButtonType.Normal }).borderRadius(10).width('100%')
+            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .enabled(!this.busy).onClick(() => { this.connect(true); })
+        }
       }
     }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
   }
@@ -521,57 +749,126 @@ struct Index {
         }
       }.width('100%').padding(16).borderRadius(15).backgroundColor('#FFFFFF')
     }.width('100%').layoutWeight(1).align(Alignment.Top)
-    Button(this.busy ? '正在保存…' : '保存待办', { type: ButtonType.Normal }).width('100%').height(46)
+    Button('保存待办', { type: ButtonType.Normal }).width('100%').height(46)
       .borderRadius(12).backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.saveTask(); })
+  }
+
+  @Builder
+  private quickEntry() {
+    Column({ space: 7 }) {
+      Row({ space: 7 }) {
+        TextInput({ placeholder: '输入待办，回车保存', text: this.quickTitle }).id('quick-task-title')
+          .layoutWeight(1).height(43).maxLength(160).defaultFocus(true).enterKeyType(EnterKeyType.Done)
+          .onChange((value: string) => { this.quickTitle = value; })
+          .onSubmit(() => { this.saveQuick(); })
+          .onAppear(() => {
+            setTimeout(() => {
+              if (this.quickOpen) { this.getUIContext().getFocusController().requestFocus('quick-task-title'); }
+            }, 0);
+          })
+        Button('保存', { type: ButtonType.Normal }).height(42).borderRadius(10).backgroundColor('#21614E')
+          .enabled(this.quickTitle.trim().length > 0).onClick(() => { this.saveQuick(); })
+      }.width('100%')
+      Row({ space: 8 }) {
+        Text(this.newTaskDate() ? '到期 ' + dayTitle(this.newTaskDate() ?? this.today) : '不设到期日')
+          .fontSize(12).fontColor('#526F60').layoutWeight(1)
+        Button('更多', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.expandQuick(); })
+        Button('关闭', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
+          .fontColor('#526F60').backgroundColor('#FFFFFF').onClick(() => { this.quickOpen = false; })
+      }.width('100%')
+      if (this.quickError) {
+        Text(this.quickError).fontSize(12).fontColor('#9A3C2A').width('100%')
+      }
+    }.width('100%').padding(9).borderRadius(14).backgroundColor('#FFFFFF')
   }
 
   @Builder
   private navigation() {
     Row({ space: 8 }) {
-      ForEach(['清单', '日历'], (label: string) => {
+      ForEach(['清单', '日历', '浏览'], (label: string) => {
         Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(11)
           .fontColor(this.page === label ? '#174F3F' : '#526F60')
           .fontWeight(this.page === label ? FontWeight.Bold : FontWeight.Regular)
           .backgroundColor(this.page === label ? '#DDEAE0' : '#FFFFFF')
           .onClick(() => { this.page = label; })
       }, (label: string) => label)
-      Button('＋ 新建', { type: ButtonType.Normal }).height(42).borderRadius(11).backgroundColor('#21614E')
-        .enabled(!this.busy).onClick(() => { this.openEditor(null); })
     }.width('100%').padding(5).backgroundColor('#FFFFFF').borderRadius(14)
   }
 
   onBackPress(): boolean {
+    if (this.quickOpen && this.screen === AppSection.Main) {
+      this.quickOpen = false;
+      return true;
+    }
     if (this.editorOpen && !this.busy) {
       this.editorOpen = false;
       return true;
     }
-    if (this.settingsOpen && this.signedIn && !this.updatesOpen && !this.busy) {
-      this.settingsOpen = false;
+    if (this.screen === AppSection.Account && !this.busy) {
+      this.screen = AppSection.Settings;
       return true;
     }
-    return this.updatesOpen || this.editorOpen;
+    if (this.screen === AppSection.Settings) {
+      this.screen = AppSection.Main;
+      return true;
+    }
+    return this.screen === AppSection.Updates || this.editorOpen;
+  }
+
+  private headerTitle(): string {
+    if (this.screen === AppSection.Settings) {
+      return '设置';
+    }
+    if (this.screen === AppSection.Account) {
+      return '账号管理';
+    }
+    if (this.signedIn && this.page === '日历') { return '待办日历'; }
+    if (this.signedIn && this.page === '浏览') { return '浏览待办'; }
+    return '随身待办';
   }
 
   build() {
     Column({ space: 12 }) {
-      if (this.updatesOpen) {
-        UpdatePanel({ onClose: () => { this.updatesOpen = false; } })
+      if (this.screen === AppSection.Updates) {
+        UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
       } else if (this.editorOpen && this.signedIn) {
         this.editor()
       } else {
         Row({ space: 8 }) {
-          Text(this.signedIn && !this.settingsOpen ? this.page === '日历' ? '待办日历' : '随身待办' : '随身待办')
-            .fontSize(29).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
-          if (this.signedIn) {
-            Button(this.settingsOpen ? '返回' : '账号', { type: ButtonType.Normal })
-              .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
-              .enabled(!this.busy).onClick(() => { this.settingsOpen = !this.settingsOpen; })
-          }
+          Text(this.headerTitle()).fontSize(29).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+          Button(this.screen === AppSection.Main ? '设置' : '返回', { type: ButtonType.Normal })
+            .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
+            .enabled(!this.busy).onClick(() => {
+              this.screen = this.screen === AppSection.Settings ? AppSection.Main : AppSection.Settings;
+            })
         }.width('100%')
-        if (this.settingsOpen || !this.signedIn) {
+        if (this.screen === AppSection.Settings) {
+          this.settings()
+        } else if (this.screen === AppSection.Account || !this.signedIn) {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
-          this.workList()
+          Stack({ alignContent: Alignment.BottomEnd }) {
+            Column({ space: 8 }) {
+              if (this.page === '浏览') {
+                if (this.pending > 0 || this.syncAuthRequired) {
+                  Text(this.syncAuthRequired ? '云端登录已过期 · 前往设置重新登录' : this.pending.toString() + ' 项更改待上传')
+                    .fontSize(12).fontColor('#526F60').width('100%')
+                }
+                this.browseContent()
+              } else {
+                this.workList()
+              }
+            }.height('100%').width('100%')
+            if (!this.quickOpen) {
+              Button('＋').width(55).height(55).fontSize(30).fontColor('#FFFFFF').backgroundColor('#21614E')
+                .margin({ right: 4, bottom: 8 }).accessibilityText('快速新建待办')
+                .enabled(!this.busy).onClick(() => { this.quickError = ''; this.quickOpen = true; })
+            }
+          }.width('100%').layoutWeight(1)
+          if (this.quickOpen) {
+            this.quickEntry()
+          }
           this.navigation()
         }
       }

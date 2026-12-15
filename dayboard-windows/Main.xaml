@@ -64,7 +64,13 @@
                             <Button x:Name="OverdueFilter" Content="已逾期" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="OpenFilter" Content="待完成" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
-                            <Button x:Name="CloudTasks" Content="待办同步" Style="{DynamicResource RailButton}" Margin="0,15,0,0"/>
+                            <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
+                            <TextBlock Text="云端同步" Style="{DynamicResource SectionLabel}" Margin="10,15,0,5"/>
+                            <Button x:Name="UploadCloudTasks" Content="上传待办" Style="{DynamicResource RailButton}"
+                                    ToolTip="重试上传所有尚未上传的新增和修改"/>
+                            <Button x:Name="DownloadCloudTasks" Content="从云端拉取" Style="{DynamicResource RailButton}"
+                                    ToolTip="先上传本机待同步修改，再加载最新的云端待办"/>
                             <TextBlock x:Name="MainSyncStatus" Text="登录账号后自动同步" Foreground="#536B60" FontSize="11"
                                        TextWrapping="Wrap" Margin="10,5,6,0"/>
                         </StackPanel>
@@ -104,7 +110,7 @@
                             <TextBlock x:Name="ViewTitle" Text="全部待办" FontSize="33" FontWeight="SemiBold" Margin="0,6,0,0"/>
                             </StackPanel>
                         </DockPanel>
-                        <Grid Grid.Row="1">
+                        <Grid x:Name="OverviewRegion" Grid.Row="1">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition x:Name="OverviewColumn" Width="*"/>
                             </Grid.ColumnDefinitions>
@@ -135,6 +141,20 @@
                                 </Grid>
                             </Border>
                         </Grid>
+                        <Border x:Name="BrowseToolbar" Grid.Row="1" Visibility="Collapsed" Background="#F2F7F3"
+                                CornerRadius="10" Padding="8" Margin="0,0,0,12">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button x:Name="BrowsePrevious" Content="‹" ToolTip="上一组" AutomationProperties.Name="上一组" Margin="0,0,4,0"/>
+                                    <Button x:Name="BrowseToday" Content="今天" Margin="0,0,4,0"/>
+                                    <Button x:Name="BrowseNext" Content="›" ToolTip="下一组" AutomationProperties.Name="下一组"/>
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="BrowseCards" Content="卡片" Margin="0,0,4,0"/>
+                                    <Button x:Name="BrowseList" Content="列表"/>
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
                         <Border Grid.Row="2" Background="#F7F9F8" BorderBrush="#DDE7E1" BorderThickness="1" CornerRadius="11" Padding="7" Margin="0,0,0,15">
                             <StackPanel>
                             <DockPanel>
@@ -182,9 +202,47 @@
                             </DockPanel>
                             </StackPanel>
                         </Border>
-                        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                            <StackPanel x:Name="TaskRows" Margin="0,0,2,0"/>
-                        </ScrollViewer>
+                        <Grid Grid.Row="3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <ScrollViewer x:Name="MainCalendarPanel" Visibility="Collapsed" Width="286" Margin="0,0,14,0"
+                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <Border Background="#F5F9F6" BorderBrush="#DDE7E1" BorderThickness="1" CornerRadius="12"
+                                        Padding="10" VerticalAlignment="Top">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,7">
+                                            <Button x:Name="MainPrevMonth" DockPanel.Dock="Left" Content="‹" Padding="8,3" AutomationProperties.Name="上个月"/>
+                                            <Button x:Name="MainNextMonth" DockPanel.Dock="Right" Content="›" Padding="8,3" AutomationProperties.Name="下个月"/>
+                                            <Button x:Name="MainCurrentMonth" DockPanel.Dock="Right" Content="今天" Padding="7,3" Margin="0,0,4,0"/>
+                                            <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"/>
+                                        </DockPanel>
+                                        <UniformGrid Columns="7" TextBlock.Foreground="#546B60" TextBlock.FontSize="12">
+                                            <TextBlock Text="一" TextAlignment="Center"/><TextBlock Text="二" TextAlignment="Center"/>
+                                            <TextBlock Text="三" TextAlignment="Center"/><TextBlock Text="四" TextAlignment="Center"/>
+                                            <TextBlock Text="五" TextAlignment="Center"/><TextBlock Text="六" TextAlignment="Center"/>
+                                            <TextBlock Text="日" TextAlignment="Center"/>
+                                        </UniformGrid>
+                                        <UniformGrid x:Name="CalendarDays" Columns="7" Rows="6" Height="220" Margin="0,3"/>
+                                        <TextBlock x:Name="CalendarDetails" Foreground="#465F53" FontSize="11" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                            </ScrollViewer>
+                            <DockPanel Grid.Column="1">
+                                <TextBlock x:Name="CalendarSelectionSummary" DockPanel.Dock="Top" Visibility="Collapsed"
+                                           FontSize="14" FontWeight="SemiBold" Margin="4,1,4,8" TextWrapping="Wrap"/>
+                                <Grid>
+                                <ScrollViewer x:Name="MainTaskScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <StackPanel x:Name="TaskRows" Margin="0,0,2,0"/>
+                                </ScrollViewer>
+                                <ScrollViewer x:Name="BrowseScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled">
+                                    <StackPanel x:Name="BrowseRows"/>
+                                </ScrollViewer>
+                                </Grid>
+                            </DockPanel>
+                        </Grid>
                         <TextBlock x:Name="Status" Grid.Row="4" Foreground="#5D7369" Margin="0,7,0,0" TextWrapping="Wrap" FontSize="12"/>
                     </Grid>
                 </Grid>
