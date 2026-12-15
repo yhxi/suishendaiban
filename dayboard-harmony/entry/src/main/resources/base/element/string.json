@@ -1,5 +1,6 @@
 {
   "string": [
+    { "name": "read_calendar_reason", "value": "按你的选择读取系统日程以只读同步到 Windows，或管理本应用创建的待办提醒。" },
     {
       "name": "entry_desc",
       "value": "查看和同步随身待办"

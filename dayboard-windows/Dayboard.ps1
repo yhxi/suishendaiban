@@ -32,6 +32,7 @@ function Read-AppResource($fileName) {
 . ([scriptblock]::Create((Read-AppResource 'CloudTasks.ps1')))
 $script:updateCode = Read-AppResource 'Updates.ps1'
 . ([scriptblock]::Create($script:updateCode))
+. ([scriptblock]::Create((Read-AppResource 'CalendarEvents.ps1')))
 
 function Read-Markup($fileName) {
     $source = [IO.StringReader]::new((Read-AppResource $fileName))
@@ -234,6 +235,7 @@ function Set-Account($account) {
     }
     Open-TaskProfile $newDataFile
     $script:account = $account
+    Reset-PhoneCalendar
     $script:filter = 'AllFilter'
     $script:viewOffsets=@{}
     $script:paintedView=$null
@@ -1052,6 +1054,7 @@ function Refresh-Views {
         $script:viewOffsets[$script:paintedView] = $script:paintedScroll.VerticalOffset
     }
     $calendarOpen = $script:filter -eq 'CalendarFilter'
+    if ($calendarOpen) { Update-PhoneCalendarView }
     $browseOpen = $script:filter -eq 'BrowseFilter'
     $main.FindName('MainCalendarPanel').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
     $main.FindName('CalendarSelectionSummary').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
@@ -1773,6 +1776,7 @@ try {
             Sync-MainTasks
         }
     })
+    Initialize-PhoneCalendar $main
     Set-Appearance
     if ($script:syncState) { Set-MainSyncStatus '正在连接同步服务' }
     Update-AutoStartTarget

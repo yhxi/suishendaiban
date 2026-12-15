@@ -95,6 +95,36 @@ def next_due_date(due, interval, anchor):
         raise ApiError("400 Bad Request", "无法生成下一次日期。") from None
 
 
+def calendar_events(body):
+    events = body.get("events")
+    if not isinstance(events, list) or len(events) > 2000:
+        raise ApiError("400 Bad Request", "Invalid calendar event count.")
+    result, seen = [], set()
+    for event in events:
+        if not isinstance(event, dict):
+            raise ApiError("400 Bad Request", "Invalid calendar event.")
+        identifier, title = event.get("id"), event.get("title")
+        start, end, all_day = event.get("startMs"), event.get("endMs"), event.get("allDay")
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[!-~]{1,160}", identifier)
+                or identifier in seen or not isinstance(title, str) or not 1 <= len(title.strip()) <= 160
+                or any(0xD800 <= ord(char) <= 0xDFFF for char in title)
+                or type(start) is not int or type(end) is not int or type(all_day) is not bool
+                or not -2208988800000 <= start <= end <= 7258118400000):
+            raise ApiError("400 Bad Request", "Invalid calendar event.")
+        item = {"id": identifier, "title": title.strip(), "startMs": start, "endMs": end, "allDay": all_day}
+        if "allDayStart" in event or "allDayEnd" in event:
+            first, last = event.get("allDayStart"), event.get("allDayEnd")
+            try:
+                if not all_day or date.fromisoformat(first).isoformat() != first or date.fromisoformat(last).isoformat() != last or first >= last:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                raise ApiError("400 Bad Request", "Invalid all-day date range.") from None
+            item.update(allDayStart=first, allDayEnd=last)
+        seen.add(identifier)
+        result.append(item)
+    return sorted(result, key=lambda event: (event["startMs"], event["id"]))
+
+
 def imported_timestamp(value, *, required):
     if value is None and not required:
         return None
@@ -135,6 +165,10 @@ class Workspace:
                     id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS task_organization_list ON task_organization (listId);
+                CREATE TABLE IF NOT EXISTS system_calendar (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    events TEXT NOT NULL, updatedAt TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS clients (
                     platform TEXT PRIMARY KEY, revision INTEGER NOT NULL, checkedAt TEXT NOT NULL
                 );
@@ -176,6 +210,19 @@ class Workspace:
             ]
             snapshot["lists"] = [dict(row) for row in db.execute("SELECT id, name FROM lists ORDER BY name, id")]
         return snapshot
+
+    def calendar(self, method, body=None):
+        events = calendar_events(body) if method == "PUT" else None
+        with self.transaction(write=method != "GET") as db:
+            if method == "PUT":
+                document = json.dumps(events, ensure_ascii=False, separators=(",", ":"))
+                db.execute("""INSERT INTO system_calendar VALUES (1, ?, ?)
+                              ON CONFLICT(singleton) DO UPDATE SET events=excluded.events, updatedAt=excluded.updatedAt
+                              WHERE system_calendar.events != excluded.events""", (document, now()))
+            elif method == "DELETE":
+                db.execute("DELETE FROM system_calendar WHERE singleton=1")
+            row = db.execute("SELECT events, updatedAt FROM system_calendar WHERE singleton=1").fetchone()
+            return {"events": json.loads(row["events"]), "updatedAt": row["updatedAt"]} if row else {"events": [], "updatedAt": None}
 
     def get(self):
         with self.transaction() as db:
@@ -482,7 +529,7 @@ def create_application(path=None, token_hash=None):
             path = environ["PATH_INFO"]
             method = environ["REQUEST_METHOD"]
             if path == "/healthz" and method == "GET":
-                result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True}
+                result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True, "systemCalendar": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -513,6 +560,10 @@ def create_application(path=None, token_hash=None):
                 elif re.fullmatch(r"/v1/lists/[^/]+", path) and method in ("PATCH", "DELETE"):
                     result = workspace.mutate_list(path.rsplit("/", 1)[1], method,
                                                    read_body(environ) if method == "PATCH" else None)
+                elif path == "/v1/calendar-events" and method in ("GET", "PUT", "DELETE"):
+                    if method != "GET" and environ.get("HTTP_X_DEVICE_KIND") != "harmony":
+                        raise ApiError("403 Forbidden", "Calendar is read-only on this device.")
+                    result = workspace.calendar(method, read_body(environ, limit=1024 * 1024) if method == "PUT" else None)
                 elif path == "/v1/sync/ack" and method == "POST":
                     result = workspace.acknowledge(environ.get("HTTP_X_DEVICE_KIND"), read_body(environ).get("revision"))
                 else:

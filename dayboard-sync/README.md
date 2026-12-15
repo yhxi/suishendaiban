@@ -16,3 +16,9 @@ Windows 和 HarmonyOS 登录同一账号后共享待办，每个账号有独立�
 - 待办支持 `listId` 和 `repeat`（`none`、`daily`、`weekly`、`monthly`）。完成当期后服务端在同一事务创建下一期；重复请求不多建，重新打开已完成的当期也不会删除下一期。每月按原日期计算，短月用最后一天。
 - 清单与重复设置保存在独立的新表中，不改旧待办表结构。自建同步服务须替换服务端代码并检查 `/healthz` 的 `customLists` 和 `recurringTasks`。
 - 回归测试：`python -B test_organizer.py` 和 `python -B smoke_todo.py <空临时目录>`。
+
+## 系统日历只读同步
+
+登录用户可以从鸿蒙上传自己明确选中的日历快照。服务只保存标题、时间和全天日期，不读取系统日历账号凭据，不存地点、备注或参与者。Windows 仅获取快照显示，不写回系统日历或待办。
+接口：GET /v1/calendar-events；鸿蒙的 PUT 替换整份快照，DELETE 清空云端副本。数据按随身待办账号隔离，不改变待办版本。Windows 的标准设备标识不能写入；设备标识不是独立鉴权边界，授权使用账号会话。
+自建升级后在 /healthz 检查 systemCalendar；可用 python -B test_system_calendar.py 验证隔离、只读与清空。

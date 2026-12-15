@@ -235,6 +235,12 @@
                                         </UniformGrid>
                                         <UniformGrid x:Name="CalendarDays" Columns="7" Rows="6" Height="220" Margin="0,3"/>
                                         <TextBlock x:Name="CalendarDetails" Foreground="#465F53" FontSize="11" TextWrapping="Wrap"/>
+                                        <Border Margin="0,12,0,0" Padding="10" Background="#EAF2EE" CornerRadius="8">
+                                            <StackPanel>
+                                                <TextBlock Text="手机系统日历 · 只读" Foreground="#244839" FontWeight="SemiBold"/>
+                                                <TextBlock x:Name="PhoneCalendarRows" Margin="0,5,0,0" Foreground="#465F53" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
                                     </StackPanel>
                                 </Border>
                             </ScrollViewer>

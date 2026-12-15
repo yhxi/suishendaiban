@@ -1,0 +1,119 @@
+﻿
+function Convert-PhoneCalendarEvent($raw) {
+    try {
+        if (-not $raw.id -or -not $raw.title -or $raw.startMs -isnot [ValueType] -or $raw.endMs -isnot [ValueType]) { return }
+        if ($raw.allDay -eq $true -and $raw.allDayStart -and $raw.allDayEnd) {
+            $format = 'yyyy-MM-dd'
+            $culture = [Globalization.CultureInfo]::InvariantCulture
+            $start = [DateTime]::ParseExact($raw.allDayStart, $format, $culture)
+            $end = [DateTime]::ParseExact($raw.allDayEnd, $format, $culture)
+        } elseif ($raw.allDay -eq $true) {
+            $start = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$raw.startMs).UtcDateTime.Date
+            $end = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$raw.endMs).UtcDateTime
+        } else {
+            $start = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$raw.startMs).LocalDateTime
+            $end = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$raw.endMs).LocalDateTime
+        }
+        if ($end -lt $start) { return }
+        [pscustomobject]@{ title=[string]$raw.title; start=$start; end=$end; allDay=($raw.allDay -eq $true) }
+    } catch {}
+}
+
+function Get-PhoneCalendarDay([object[]]$events, [datetime]$day) {
+    $day = $day.Date
+    $tomorrow = $day.AddDays(1)
+    foreach ($event in $events) {
+        if ($event.start -ge $tomorrow -or $event.end -lt $day -or ($event.end -eq $day -and ($event.start -lt $day -or $event.allDay))) { continue }
+        $time = if ($event.allDay) { '全天' } else {
+            $a = if ($event.start -lt $day) { '00:00' } else { $event.start.ToString('HH:mm') }
+            $b = if ($event.end -ge $tomorrow) { '24:00' } else { $event.end.ToString('HH:mm') }
+            if ($a -eq $b) { $a } else { "$a–$b" }
+        }
+        "$time  $($event.title)"
+    }
+}
+
+function Reset-PhoneCalendar {
+    $script:phoneCalendarGeneration++
+    $script:phoneCalendarEvents=@()
+    $script:phoneCalendarStatus=''
+    $script:phoneCalendarNextCheck=[datetime]::MinValue
+}
+
+function Update-PhoneCalendarView {
+    if ($script:filter -ne 'CalendarFilter') { return }
+    $rows=$main.FindName('PhoneCalendarRows')
+    if (-not $rows) { return }
+    $entries=@(Get-PhoneCalendarDay $script:phoneCalendarEvents $script:calendarDate)
+    $value = if ($entries.Count) { ($entries -join [Environment]::NewLine) } else {
+        if ($script:phoneCalendarStatus) { $script:phoneCalendarStatus }
+        elseif ($script:account) { '当日没有已同步的手机日程。' }
+        else { '登录同一账号后查看。' }
+    }
+    if ($entries.Count -and $script:phoneCalendarStatus) { $value += [Environment]::NewLine + $script:phoneCalendarStatus }
+    if ($rows.Text -cne $value) { $rows.Text=$value }
+}
+
+function Update-PhoneCalendarSync {
+    if ($script:phoneCalendarWorker -and $script:phoneCalendarWorker.call.IsCompleted) {
+        $worker=$script:phoneCalendarWorker
+        $script:phoneCalendarWorker=$null
+        try {
+            $result=$worker.engine.EndInvoke($worker.call)
+            if ($worker.generation -eq $script:phoneCalendarGeneration) {
+                if ($result.Count -ne 1 -or $worker.engine.HadErrors) { throw 'Calendar GET failed' }
+                $script:phoneCalendarEvents=@($result[0].events)
+                $script:phoneCalendarStatus=''
+                Update-PhoneCalendarView
+            }
+        } catch {
+            if ($worker.generation -eq $script:phoneCalendarGeneration) {
+                $script:phoneCalendarStatus='暂未更新手机日程。'
+                Update-PhoneCalendarView
+            }
+        } finally { $worker.engine.Dispose() }
+    }
+    if ($script:smokeMode -or $script:filter -ne 'CalendarFilter' -or -not $script:account -or
+        $script:phoneCalendarWorker -or [datetime]::UtcNow -lt $script:phoneCalendarNextCheck) { return }
+    $script:phoneCalendarNextCheck=[datetime]::UtcNow.AddSeconds(60)
+    $engine=$null
+    try {
+        $session=Get-CloudSession
+        if (-not $session.token) { return }
+        $engine=[PowerShell]::Create()
+        [void]$engine.AddScript({
+            param($cloudCode,$calendarCode,$token)
+            $ErrorActionPreference='Stop'
+            . ([scriptblock]::Create($cloudCode))
+            . ([scriptblock]::Create($calendarCode))
+            $payload=Invoke-CloudTasks $token 'GET' '/v1/calendar-events'
+            if ($null -eq $payload.PSObject.Properties['events']) { throw 'Invalid calendar snapshot' }
+            $events=@($payload.events | ForEach-Object { Convert-PhoneCalendarEvent $_ } | Sort-Object start)
+            [pscustomobject]@{ events=$events }
+        }.ToString()).AddArgument((Read-AppResource 'CloudTasks.ps1')).AddArgument((Read-AppResource 'CalendarEvents.ps1')).AddArgument($session.token)
+        $script:phoneCalendarWorker=@{engine=$engine;call=$engine.BeginInvoke();generation=$script:phoneCalendarGeneration}
+    } catch {
+        if ($engine) { $engine.Dispose() }
+        $script:phoneCalendarStatus='暂未更新手机日程。'
+        Update-PhoneCalendarView
+    }
+}
+
+function Initialize-PhoneCalendar($window) {
+    $script:phoneCalendarGeneration=0
+    Reset-PhoneCalendar
+    $script:phoneCalendarTimer=[Windows.Threading.DispatcherTimer]::new()
+    $script:phoneCalendarTimer.Interval=[TimeSpan]::FromSeconds(1)
+    $script:phoneCalendarTimer.Add_Tick({ Update-PhoneCalendarSync })
+    $window.Add_Closed({
+        $script:phoneCalendarTimer.Stop()
+        if ($script:phoneCalendarWorker) {
+            # Process shutdown terminates the remaining read. Do not block on the network.
+            $worker=$script:phoneCalendarWorker
+            if ($worker.call.IsCompleted) { $worker.engine.Dispose() }
+            else { try { [void]$worker.engine.BeginStop($null,$null) } catch {} }
+            $script:phoneCalendarWorker=$null
+        }
+    })
+    $script:phoneCalendarTimer.Start()
+}

@@ -2,6 +2,8 @@ import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
+import { SystemCalendar, CalendarSource } from '../sync/SystemCalendar';
+import { SharedCalendarEvent, eventsForDay, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
 import { TaskStore } from '../sync/TaskStore';
 import { SyncEngine } from '../sync/SyncEngine';
@@ -15,13 +17,24 @@ import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, 
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
 enum AppSection {
-  Main, Settings, Account, Updates
+  Main, Settings, Account, Updates, CalendarShare
 }
 
 @Entry
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
+  @State private calendarEvents: SharedCalendarEvent[] = [];
+  @State private calendarChoices: CalendarSource[] = [];
+  @State private calendarChoice: number = -1;
+  @State private calendarSharing: boolean = false;
+  @State private calendarPendingClear: boolean = false;
+  @State private calendarBusy: boolean = false;
+  @State private calendarConfirmClear: boolean = false;
+  @State private calendarLabel: string = '';
+  @State private calendarNotice: string = '';
+  private calendarShare: SystemCalendar | null = null;
+  private lastCalendarUpload: string = '';
   @State private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
   @State private selectedList: string = '';
@@ -123,6 +136,7 @@ struct Index {
 
   onPageShow(): void {
     this.openWidgetQuick();
+    this.refreshCalendar(false);
     this.today = dateKey(new Date());
     if (this.clock < 0) {
       this.clock = setInterval(() => {
@@ -146,6 +160,9 @@ struct Index {
     this.reminders = new LocalReminders(context, session.accountId);
     this.reminderMessage = '';
     this.cloud = new Cloud(session.token);
+    this.calendarShare = new SystemCalendar(context, session.accountId);
+    this.updateCalendarSettings();
+    this.refreshCalendar(false);
     this.loading = null;
     this.username = session.username;
     this.signedIn = true;
@@ -264,6 +281,14 @@ struct Index {
 
   private resetAccount(): void {
     this.cloud = null;
+    this.calendarShare = null;
+    this.calendarEvents = [];
+    this.calendarChoices = [];
+    this.calendarChoice = -1;
+    this.calendarNotice = '';
+    this.calendarConfirmClear = false;
+    this.lastCalendarUpload = '';
+    this.updateCalendarSettings();
     this.store = null;
     this.reminders = null;
     this.reminderMessage = '';
@@ -304,7 +329,7 @@ struct Index {
 
   private async disconnect(): Promise<void> {
     const cloud = this.cloud;
-    if (!cloud || this.busy) {
+    if (!cloud || this.busy || this.calendarBusy) {
       return;
     }
     this.busy = true;
@@ -844,6 +869,25 @@ struct Index {
       List({ space: 8, scroller: scroller }) {
         if (section === '日历') {
           ListItem() { this.calendar() }
+          if (this.calendarSharing) {
+            ListItem() {
+              Text('系统日程 · 只读').fontSize(16).fontColor('#17392D').width('100%').padding({ top: 5, bottom: 3 })
+            }
+            if (eventsForDay(this.calendarEvents, this.selectedDay).length === 0) {
+              ListItem() {
+                Text(this.calendarBusy ? '正在读取日程…' : '没有已读取的日程')
+                  .fontSize(13).fontColor('#526F60').width('100%').padding(9)
+              }
+            }
+            ForEach(eventsForDay(this.calendarEvents, this.selectedDay), (event: SharedCalendarEvent) => {
+              ListItem() {
+                Row({ space: 8 }) {
+                  Text(eventTimeLabel(event, this.selectedDay)).fontSize(12).fontColor('#526F60')
+                  Text(event.title).fontSize(14).fontColor('#17392D').layoutWeight(1).maxLines(3)
+                }.width('100%').padding(10).borderRadius(9).backgroundColor('#FFFFFF')
+              }
+            }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
+          }
           if (this.dayDescription(this.selectedDay)) {
             ListItem() {
               Text(this.dayDescription(this.selectedDay)).fontSize(14).fontColor('#73511F')
@@ -1038,11 +1082,189 @@ struct Index {
       .onClick(() => { this.screen = target; })
   }
 
+  private updateCalendarSettings(): void {
+    this.calendarSharing = this.calendarShare?.enabled ?? false;
+    this.calendarPendingClear = this.calendarShare?.pendingClear ?? false;
+    this.calendarLabel = this.calendarShare?.label ?? '';
+  }
+
+  private async chooseCalendars(): Promise<void> {
+    const share = this.calendarShare;
+    if (!share || this.calendarBusy) { return; }
+    this.calendarBusy = true;
+    this.calendarChoice = -1;
+    this.calendarChoices = [];
+    this.calendarNotice = '';
+    try {
+      const choices = await share.sources();
+      if (this.calendarShare !== share) { return; }
+      this.calendarChoices = choices;
+      if (!choices.length) { this.calendarNotice = '系统未向本应用提供可选日历。'; }
+    } catch (error) {
+      this.calendarNotice = (error as Error).message === '未获系统日历读取权限。' ?
+        '未获系统日历读取权限。请在系统设置里允许读取。' : '无法读取日历列表，请检查系统权限。';
+    } finally {
+      this.calendarBusy = false;
+    }
+  }
+
+  private enableCalendarSharing(): void {
+    const share = this.calendarShare;
+    const choice = this.calendarChoices[this.calendarChoice];
+    if (!share || !choice || this.calendarBusy) { return; }
+    try {
+      share.enable(choice);
+      this.calendarChoices = [];
+      this.calendarChoice = -1;
+      this.calendarEvents = [];
+      this.lastCalendarUpload = '';
+      this.updateCalendarSettings();
+      this.refreshCalendar(true);
+    } catch (_) {
+      this.calendarNotice = '未能保存共享选择，没有开始上传。';
+    }
+  }
+
+  private async refreshCalendar(manual: boolean): Promise<void> {
+    const share = this.calendarShare;
+    const cloud = this.cloud;
+    if (!share || !cloud || !share.enabled || this.calendarBusy || this.syncAuthRequired ||
+      (!manual && !share.dueForRefresh())) { return; }
+    this.calendarBusy = true;
+    this.calendarNotice = '正在读取所选日历…';
+    try {
+      const events = await share.read();
+      if (this.calendarShare !== share) { return; }
+      this.calendarEvents = events;
+      const signature = JSON.stringify(events);
+      if (!manual && signature === this.lastCalendarUpload) {
+        this.calendarNotice = '日程没有变化。';
+        return;
+      }
+      try {
+        const snapshot = await cloud.putCalendarEvents(events);
+        if (!Array.isArray(snapshot.events) || snapshot.events.length !== events.length ||
+          typeof snapshot.updatedAt !== 'string') { throw new Error('无效确认'); }
+        if (this.calendarShare !== share) { return; }
+        this.lastCalendarUpload = signature;
+        this.calendarNotice = '已同步 ' + events.length.toString() + ' 条日程到云端。';
+      } catch (error) {
+        const reason = (error as Error).message;
+        this.calendarNotice = reason.startsWith('本次日程数据超过') ? reason :
+          '手机日程已读取，但未确认云端更新；请联网后重试。';
+      }
+    } catch (error) {
+      const reason = (error as Error).message;
+      this.calendarNotice = reason.startsWith('可共享日程超过') || reason.startsWith('找不到选中的日历') ?
+        reason : '无法读取系统日历；未改动上次云端记录。';
+    } finally {
+      this.calendarBusy = false;
+    }
+  }
+
+  private async stopCalendarSharing(): Promise<void> {
+    const share = this.calendarShare;
+    const cloud = this.cloud;
+    if (!share || !cloud || this.calendarBusy) { return; }
+    this.calendarConfirmClear = false;
+    this.calendarBusy = true;
+    try {
+      share.disable();
+    } catch (_) {
+      this.calendarNotice = '未能保存关闭设置，请重试。';
+      this.calendarBusy = false;
+      return;
+    }
+    this.calendarEvents = [];
+    this.calendarChoices = [];
+    this.calendarChoice = -1;
+    this.lastCalendarUpload = '';
+    this.updateCalendarSettings();
+    try {
+      const snapshot = await cloud.clearCalendarEvents();
+      if (!Array.isArray(snapshot.events) || snapshot.events.length !== 0 || snapshot.updatedAt !== null) {
+        throw new Error('无效确认');
+      }
+      share.cleared();
+      this.calendarNotice = '已停止共享，云端副本已清除；系统日历未改动。';
+    } catch (_) {
+      this.calendarNotice = '已停止共享，但还未确认清除云端副本。请联网后点「重试清除」。';
+    } finally {
+      this.updateCalendarSettings();
+      this.calendarBusy = false;
+    }
+  }
+
+  @Builder
+  private calendarSharingSettings() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Text('只读共享系统日历').fontSize(22).fontColor('#17392D').width('100%')
+        Text('默认关闭。只有你选择的一个日历会共享给同一随身待办账号的 Windows。')
+          .fontSize(14).fontColor('#365549').width('100%')
+        Text('上传标题、起止时间和全天状态，范围为过去 7 天至未来 60 天。不传日历账号、备注、地点或参与人，不读写待办提醒日历。')
+          .fontSize(13).fontColor('#526F60').width('100%')
+        Text('开启后，应用打开或回到前台时检查更新（至少间隔 15 分钟）；不会在后台一直读取。')
+          .fontSize(13).fontColor('#526F60').width('100%')
+        if (!this.calendarShare?.canExpand) {
+          Text('当前系统只提供日程记录，重复事件不会展开为每一次。')
+            .fontSize(13).fontColor('#526F60').width('100%')
+        }
+        if (this.calendarSharing) {
+          Text('正在共享：' + this.calendarLabel).fontSize(15).fontColor('#17392D').width('100%')
+          Button('立即刷新', { type: ButtonType.Normal }).backgroundColor('#21614E').enabled(!this.calendarBusy)
+            .onClick(() => { this.refreshCalendar(true); })
+        }
+        if (!this.calendarPendingClear) {
+          Button(this.calendarSharing ? '更换所选日历' : '授权读取并选择日历', { type: ButtonType.Normal })
+            .backgroundColor('#EAF1E9').fontColor('#21614E').enabled(!this.calendarBusy)
+            .onClick(() => { this.chooseCalendars(); })
+          ForEach(this.calendarChoices, (choice: CalendarSource, index: number) => {
+            Button(choice.label, { type: ButtonType.Normal }).width('100%')
+              .fontColor(this.calendarChoice === index ? '#FFFFFF' : '#21614E')
+              .backgroundColor(this.calendarChoice === index ? '#21614E' : '#EAF1E9')
+              .enabled(!this.calendarBusy).onClick(() => { this.calendarChoice = index; })
+          }, (choice: CalendarSource) => choice.type.toString() + ':' + choice.name)
+          if (this.calendarChoices.length > 0) {
+            Button('确认并共享所选日历', { type: ButtonType.Normal })
+              .backgroundColor('#21614E').enabled(!this.calendarBusy && this.calendarChoice >= 0)
+              .onClick(() => { this.enableCalendarSharing(); })
+          }
+        }
+        if (this.calendarSharing && !this.calendarConfirmClear) {
+          Button('停止共享并清除云端副本', { type: ButtonType.Normal }).backgroundColor('#F8E6DF')
+            .fontColor('#9A3C2A').enabled(!this.calendarBusy).onClick(() => { this.calendarConfirmClear = true; })
+        }
+        if (this.calendarConfirmClear) {
+          Text('仅清除随身待办云端副本，不删除系统日程。').fontSize(13).fontColor('#9A3C2A').width('100%')
+          Row({ space: 8 }) {
+            Button('确认停用并清除', { type: ButtonType.Normal }).backgroundColor('#A23F32')
+              .enabled(!this.calendarBusy).onClick(() => { this.stopCalendarSharing(); })
+            Button('取消', { type: ButtonType.Normal }).backgroundColor('#EAF1E9').fontColor('#21614E')
+              .onClick(() => { this.calendarConfirmClear = false; })
+          }
+        }
+        if (this.calendarPendingClear) {
+          Text('已停止自动读取；云端副本尚未确认清除。').fontSize(13).fontColor('#9A3C2A').width('100%')
+          Button('重试清除', { type: ButtonType.Normal }).backgroundColor('#A23F32').enabled(!this.calendarBusy)
+            .onClick(() => { this.stopCalendarSharing(); })
+        }
+        if (this.calendarNotice) {
+          Text(this.calendarNotice).fontSize(13).fontColor('#365549').width('100%')
+        }
+      }.width('100%').padding(15).backgroundColor('#FFFFFF').borderRadius(15).alignItems(HorizontalAlign.Start)
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
+  }
+
   @Builder
   private settings() {
     Column({ space: 9 }) {
       this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
         this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
+      if (this.signedIn) {
+        this.settingRow('系统日历共享', this.calendarSharing ? '已开启 · Windows 只读' : '默认关闭 · 不读取系统日程',
+          AppSection.CalendarShare)
+      }
       this.settingRow('版本更新', this.versionLabel ? '当前版本 ' + this.versionLabel : '检查 GitHub 更新', AppSection.Updates)
     }.width('100%')
   }
@@ -1253,6 +1475,10 @@ struct Index {
       this.editorOpen = false;
       return true;
     }
+    if (this.screen === AppSection.CalendarShare) {
+      this.screen = AppSection.Settings;
+      return true;
+    }
     if (this.screen === AppSection.Account && !this.busy) {
       this.screen = AppSection.Settings;
       return true;
@@ -1268,6 +1494,7 @@ struct Index {
     if (this.screen === AppSection.Settings) {
       return '设置';
     }
+    if (this.screen === AppSection.CalendarShare) { return '系统日历'; }
     if (this.screen === AppSection.Account) {
       return '账号管理';
     }
@@ -1307,6 +1534,8 @@ struct Index {
         }.width('100%')
         if (this.screen === AppSection.Settings) {
           this.settings()
+        } else if (this.screen === AppSection.CalendarShare) {
+          this.calendarSharingSettings()
         } else if (this.screen === AppSection.Account || !this.signedIn) {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
