@@ -11,6 +11,8 @@
                 <MenuItem Header="调整大小" Tag="resize" IsCheckable="True"/>
                 <Separator/>
                 <MenuItem Header="隐藏此卡片" Tag="hide"/>
+                <Separator/>
+                <MenuItem x:Name="CardPinMenu" Header="桌面卡片置顶" Tag="pin" IsCheckable="True"/>
             </ContextMenu>
         </Border.ContextMenu>
         <Grid>
@@ -67,24 +69,28 @@
                         <StackPanel x:Name="MiniRows"/>
                     </ScrollViewer>
                 </Grid>
-                <Grid x:Name="CalendarContent" Visibility="Collapsed">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
+                <ScrollViewer x:Name="CalendarContent" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
                     <DockPanel Margin="0,0,0,6">
                         <Button x:Name="PrevMonth" DockPanel.Dock="Left" Content="‹" Width="28" AutomationProperties.Name="上个月"/>
                         <Button x:Name="NextMonth" DockPanel.Dock="Right" Content="›" Width="28" AutomationProperties.Name="下个月"/>
                         <Button x:Name="CurrentMonth" DockPanel.Dock="Right" Content="本月" Padding="6,2" Margin="0,0,5,0"/>
                         <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"/>
                     </DockPanel>
-                    <UniformGrid Grid.Row="1" Columns="7" x:Name="Weekdays"/>
-                    <UniformGrid Grid.Row="2" Columns="7" Rows="6" x:Name="CalendarDays" Margin="0,2,0,4"/>
-                    <TextBlock Grid.Row="3" x:Name="CalendarDetails" Foreground="#465F53"
-                               FontSize="11" Margin="0,3,12,0" TextWrapping="Wrap"/>
-                </Grid>
+                    <UniformGrid Columns="7" x:Name="Weekdays"/>
+                    <UniformGrid Columns="7" Rows="6" Height="222" x:Name="CalendarDays" Margin="0,2,0,4"/>
+                    <TextBlock x:Name="CalendarDetails" Foreground="#465F53"
+                               FontSize="10" Margin="0,3,2,0" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="MiniCalendarSelection" Foreground="#21372E" FontSize="11"
+                               FontWeight="SemiBold" Margin="0,8,2,3" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="MiniCalendarTaskRows" Foreground="#244839" FontSize="11" TextWrapping="Wrap"/>
+                    <StackPanel x:Name="MiniCalendarPhonePanel" Margin="0,6,2,0" Visibility="Collapsed">
+                        <TextBlock Text="手机日程 · 只读" Foreground="#25658A" FontSize="11" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="MiniCalendarPhoneRows" Foreground="#294C66" FontSize="11" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
                 <Grid x:Name="SearchContent" Visibility="Collapsed">
                     <DockPanel VerticalAlignment="Top" Margin="0,6,0,10">
                         <Button x:Name="SearchButton" DockPanel.Dock="Right" Content="搜索" Style="{DynamicResource PrimaryButton}" Padding="9,4"/>

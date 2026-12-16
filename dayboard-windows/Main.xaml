@@ -69,8 +69,7 @@
 
                             </StackPanel>
                             <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
-                            <TextBlock Text="日历" Style="{DynamicResource SectionLabel}" Margin="10,15,0,5"/>
-                            <Button x:Name="CalendarFilter" Content="打开日历" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
                             <TextBlock Text="云端同步" Style="{DynamicResource SectionLabel}" Margin="10,15,0,5"/>
                             <Button x:Name="UploadCloudTasks" Content="上传待办" Style="{DynamicResource RailButton}"
                                     ToolTip="重试上传所有尚未上传的新增和修改"/>

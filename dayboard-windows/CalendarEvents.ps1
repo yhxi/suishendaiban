@@ -85,6 +85,7 @@ function Update-PhoneCalendarSync {
                 if ($changed) {
                     $script:phoneCalendarRevision++
                     if ($script:filter -eq 'BrowseFilter') { Refresh-Views }
+                    elseif ($script:cards -and $script:cards.ContainsKey('calendar')) { Show-Calendar $script:cards['calendar'] }
                     if ($script:filter -eq 'CalendarFilter') { Show-Calendar $main $true }
                 }
             }
@@ -95,7 +96,7 @@ function Update-PhoneCalendarSync {
             }
         } finally { $worker.engine.Dispose() }
     }
-    if ($script:smokeMode -or $script:filter -notin @('CalendarFilter','BrowseFilter') -or -not $script:account -or
+    if ($script:smokeMode -or ($script:filter -notin @('CalendarFilter','BrowseFilter') -and -not ($script:cards -and $script:cards.ContainsKey('calendar') -and $script:cards['calendar'].IsVisible)) -or -not $script:account -or
         $script:phoneCalendarWorker -or [datetime]::UtcNow -lt $script:phoneCalendarNextCheck) { return }
     $script:phoneCalendarNextCheck=[datetime]::UtcNow.AddSeconds(60)
     $engine=$null

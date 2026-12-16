@@ -435,6 +435,8 @@ function Set-Appearance {
     $surfaceColor = [Windows.Media.Color]::FromArgb([byte](255 * $script:layout.opacity), $cardTint.R, $cardTint.G, $cardTint.B)
     foreach ($card in $script:cards.Values) {
         $card.Topmost = $script:layout.pinned
+        $pinMenu = $card.FindName('CardSurface').ContextMenu.Items | Where-Object { $_ -is [Windows.Controls.MenuItem] -and $_.Tag -eq 'pin' } | Select-Object -First 1
+        if ($pinMenu) { $pinMenu.IsChecked = $card.Topmost }
         $card.FindName('CardSurface').Background = [Windows.Media.SolidColorBrush]::new($surfaceColor)
         $card.FindName('CardTitle').Foreground = $color
         $card.FindName('QuickAdd').Foreground = $color
@@ -1127,6 +1129,7 @@ function Refresh-Views {
         else { '' }
         Add-TaskRows ($script:mini.FindName('MiniRows')) $pending $true
     }
+    if ($script:cards.ContainsKey('calendar')) { Show-Calendar $script:cards['calendar'] }
 }
 
 function Get-BrowseDateLabel([string]$key) {
@@ -1265,18 +1268,33 @@ function Select-CalendarDate([DateTime]$date) {
 function Invoke-CalendarCell($cell) {
     $window = [Windows.Window]::GetWindow($cell)
     if ($window -eq $main) { Select-CalendarDate $cell.Tag }
-    else { $window.FindName('CalendarDetails').Text = [string]$cell.ToolTip }
+    elseif ($window) {
+        $selected = [datetime]$cell.Tag
+        $window.FindName('CalendarDays').Tag = $selected
+        $window.DataContext = $selected.Date.AddDays(1 - $selected.Day)
+        Show-Calendar $window
+        $active = $window.FindName('CalendarDays').Children | Where-Object Tag -eq $selected | Select-Object -First 1
+        if ($active -and $window.IsVisible) { [void]$active.Focus() }
+    }
 }
 
 function Show-Calendar($card, [bool]$mainView = $false) {
     if (-not $script:holidayCalendar) { $script:holidayCalendar = Read-HolidayCalendar }
     $month = if ($mainView) { $script:calendarMonth } else { $card.DataContext }
+    $grid = $card.FindName('CalendarDays')
+    $selected = if ($mainView) { $script:calendarDate } elseif (
+        $grid.Tag -is [datetime] -and $grid.Tag.Year -eq $month.Year -and $grid.Tag.Month -eq $month.Month) {
+        $grid.Tag
+    } elseif ($month.Year -eq [datetime]::Today.Year -and $month.Month -eq [datetime]::Today.Month) {
+        [datetime]::Today
+    } else { $month }
+    if (-not $mainView) { $grid.Tag = $selected }
     $dueCounts = @{}
-    if ($mainView) {
-        foreach ($task in $script:tasks) {
-            $due = Read-TaskDueDate $task
-            if ($due) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
-        }
+    $selectedTasks = [Collections.Generic.List[object]]::new()
+    foreach ($task in $script:tasks) {
+        $due = Read-TaskDueDate $task
+        if ($due) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
+        if (-not $mainView -and $due -eq $selected) { $selectedTasks.Add($task) }
     }
     $card.FindName('MonthLabel').Text = $month.ToString('yyyy 年 M 月')
     $details = $card.FindName('CalendarDetails')
@@ -1287,12 +1305,26 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         $selectedHoliday = $script:holidayCalendar.days[$script:calendarDate]
         if ($selectedHoliday) { $details.Text += "`n$($selectedHoliday.name) · $($selectedHoliday.detail)" }
     }
-    $grid = $card.FindName('CalendarDays')
     $grid.Children.Clear()
     $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
-    if ($mainView) {
-        $eventDays = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents ([DateTime]::Today) '' $first ($first.AddDays(41))
-        $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+    $eventDays = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents ([DateTime]::Today) '' $first ($first.AddDays(41))
+    $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+    if (-not $mainView) {
+        $summary = $card.FindName('MiniCalendarSelection')
+        $lunarDate = Get-LunarCalendarLabel $selected
+        $summary.Text = $selected.ToString('M月d日')
+        if ($lunarDate) { $summary.Text += " · 农历$($lunarDate.full)" }
+        if ($lunarDate.term) { $summary.Text += " · $($lunarDate.term)" }
+        $selectedHoliday = $script:holidayCalendar.days[$selected]
+        if ($selectedHoliday) { $summary.Text += " · $($selectedHoliday.name)$($selectedHoliday.detail)" }
+        $taskRows = @($selectedTasks | ForEach-Object {
+            $status = if ($_.completedAt) { '已完成' } else { '待完成' }
+            "$status  $($_.title)"
+        })
+        $card.FindName('MiniCalendarTaskRows').Text = if ($taskRows.Count) { $taskRows -join [Environment]::NewLine } else { '当天没有到期待办' }
+        $phoneRows = @($eventDays[$selected.ToString('yyyy-MM-dd',$dateCulture)] | Where-Object { $_ })
+        $card.FindName('MiniCalendarPhonePanel').Visibility = if ($phoneRows.Count) { 'Visible' } else { 'Collapsed' }
+        $card.FindName('MiniCalendarPhoneRows').Text = $phoneRows -join [Environment]::NewLine
     }
     for ($offset = 0; $offset -lt 42; $offset++) {
         $date = $first.AddDays($offset)
@@ -1307,7 +1339,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         $cell.Tag = $date
         $cell.Margin = [Windows.Thickness]::new(1)
         $cell.CornerRadius = [Windows.CornerRadius]::new(6)
-        if ($mainView) { $cell.Background = New-Brush 'Transparent' }
+        $cell.Background = New-Brush 'Transparent'
         $holiday = $script:holidayCalendar.days[$date]
         if ($holiday) {
             $content = [Windows.Controls.StackPanel]::new()
@@ -1331,7 +1363,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
             [void]$content.Children.Add($badge)
             $cell.ToolTip = "$($date.ToString('M月d日')) · $($holiday.name)$($holiday.detail)"
         }
-        if ($mainView) {
+        if ($null -ne $date) {
             $count = [int]$dueCounts[$date]
             $dateKey = $date.ToString('yyyy-MM-dd', $dateCulture)
             $eventCount = $eventDays[$dateKey].Count
@@ -1366,7 +1398,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
                 if ($lunar) {
                     $lunarText = [Windows.Controls.TextBlock]::new()
                     $lunarText.Text = if ($lunar.term) { $lunar.term } else { $lunar.day }
-                    $lunarText.FontSize = 10
+                    $lunarText.FontSize = if ($mainView) { 10 } else { 9 }
                     $lunarText.HorizontalAlignment = 'Center'
                     $lunarText.TextTrimming = 'CharacterEllipsis'
                     $lunarText.Foreground = New-Brush $(if ($lunar.term) { '#17604E' } else { '#526F60' })
@@ -1377,7 +1409,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
                 $cell.Child = $dateStack
             }
         }
-        if ($holiday -or $mainView) {
+        if ($cell.ToolTip) {
             [Windows.Automation.AutomationProperties]::SetName($cell, $cell.ToolTip)
             $cell.Cursor = 'Hand'
             $cell.Focusable = $true
@@ -1398,7 +1430,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
                 }
             })
         }
-        if ($mainView -and $date -eq $script:calendarDate) {
+        if ($date -eq $selected) {
             $cell.BorderBrush = New-Brush '#17604E'
             $cell.BorderThickness = [Windows.Thickness]::new(2)
             if (-not $holiday) { $cell.Background = New-Brush '#D6E9E0' }
@@ -1539,6 +1571,13 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                             $window.FindName('CardResize').Visibility = if ($sender.IsChecked) { 'Visible' } else { 'Collapsed' }
                         }
                         'hide' { $window.Close() }
+                        'pin' {
+                            $previous = $script:layout.pinned
+                            $script:layout.pinned = [bool]$sender.IsChecked
+                            try { Write-Json $layoutFile $script:layout }
+                            catch { $script:layout.pinned = $previous; Set-Status '无法保存卡片置顶设置。' }
+                            Set-Appearance
+                        }
                     }
                 })
             }
@@ -1958,14 +1997,14 @@ try {
         $calendarCells = $monthCard.FindName('CalendarDays').Children
         $holidayCell = $calendarCells | Where-Object Tag -eq ([DateTime]::new(2027, 2, 5))
         $workCell = $calendarCells | Where-Object Tag -eq ([DateTime]::new(2027, 2, 14))
-        if ($holidayCell.Child.Children[1].Text -ne '休' -or $workCell.Child.Children[1].Text -ne '班' -or
-            $workCell.ToolTip -ne '2月14日 · 春节调休上班') {
+        if ($holidayCell.Child.Children[0].Children[1].Text -ne '休' -or $workCell.Child.Children[0].Children[1].Text -ne '班' -or
+            $workCell.ToolTip -notlike '2月14日 · 春节调休上班*') {
             throw '月历没有正确展示春节的放假和补班安排。'
         }
         $monthCard.DataContext = [DateTime]::new(2026, 12, 1)
         Show-Calendar $monthCard
         $newYearCell = $monthCard.FindName('CalendarDays').Children | Where-Object Tag -eq ([DateTime]::new(2027, 1, 1))
-        if ($newYearCell.Child.Children[1].Text -ne '休' -or $script:holidayCalendar.days.Count -ne 106) {
+        if ($newYearCell.Child.Children[0].Children[1].Text -ne '休' -or $script:holidayCalendar.days.Count -ne 106) {
             throw '月历跨年标记或节假日数据不完整。'
         }
         $monthCard.DataContext = [DateTime]::new(2028, 1, 1)
