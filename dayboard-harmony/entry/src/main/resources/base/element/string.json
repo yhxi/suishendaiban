@@ -1,6 +1,7 @@
 {
   "string": [
     { "name": "read_calendar_reason", "value": "按你的选择读取系统日程以只读同步到 Windows，或管理本应用创建的待办提醒。" },
+    { "name": "read_whole_calendar_reason", "value": "在随身待办中查看你选中的华为系统日历日程。共享到 Windows 另行设置。" },
     {
       "name": "entry_desc",
       "value": "查看和同步随身待办"

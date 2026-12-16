@@ -30,11 +30,18 @@ export interface CalendarWindow {
   end: number;
 }
 
-export function calendarWindow(now: Date): CalendarWindow {
+export interface CalendarCoverage extends CalendarWindow {
+  first: string;
+  last: string;
+}
+
+export function calendarWindow(now: Date, pastDays: number = 7, futureDays: number = 60): CalendarCoverage {
   const y = now.getFullYear();
   const m = now.getMonth();
   const d = now.getDate();
-  return { start: new Date(y, m, d - 7).getTime(), end: new Date(y, m, d + 61).getTime() };
+  const start = new Date(y, m, d - pastDays);
+  const end = new Date(y, m, d + futureDays + 1);
+  return { start: start.getTime(), end: end.getTime(), first: dateKey(start), last: dateKey(end) };
 }
 
 // Calendar providers commonly encode an all-day edge as UTC midnight; do not shift it into the prior local day.
@@ -98,18 +105,17 @@ export interface BrowseDay extends TaskDay {
 }
 
 export function browseCalendarDays(days: TaskDay[], events: SharedCalendarEvent[], today: string,
-  query: string): BrowseDay[] {
+  query: string, range: CalendarCoverage = calendarWindow(fromDateKey(today))): BrowseDay[] {
   const byDay = new Map<string, BrowseDay>();
   for (const day of days) {
     byDay.set(day.key, { key: day.key, tasks: day.tasks, completed: day.completed, events: [] });
   }
-  const range = calendarWindow(fromDateKey(today));
   const keyword = query.trim().toLowerCase();
   for (const event of events) {
     if (keyword && !event.title.toLowerCase().includes(keyword)) { continue; }
     const starts = event.allDayStart ?? dateKey(new Date(event.startMs));
     const ends = event.allDayEnd ?? dateKey(new Date(event.endMs - 1));
-    const date = fromDateKey(starts > dateKey(new Date(range.start)) ? starts : dateKey(new Date(range.start)));
+    const date = fromDateKey(starts > range.first ? starts : range.first);
     for (; date.getTime() < range.end; date.setDate(date.getDate() + 1)) {
       const key = dateKey(date);
       if (event.allDayEnd ? key >= ends : key > ends) { break; }

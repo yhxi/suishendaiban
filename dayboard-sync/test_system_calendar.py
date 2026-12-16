@@ -50,6 +50,22 @@ class CalendarTest(unittest.TestCase):
             for invalid in ([event, event], [dict(event, endMs=0)], [dict(event, allDayEnd="2026-12-15")], [dict(event, title=chr(0xD800))]):
                 request(path, "PUT", {"events": invalid}, one, expected=400)
             self.assertEqual(request(path, token=one), received)
+            later = {"id": "opaque-2", "title": "strategic management", "startMs": 1797661200000,
+                     "endMs": 1797690000000, "allDay": False}
+            partial = {"events": [later]}
+            request(path, "PATCH", partial, one, "windows", 403)
+            merged = request(path, "PATCH", partial, one)
+            self.assertEqual([item["title"] for item in merged["events"]], ["meeting", "strategic management"])
+            self.assertEqual(request(path, "PATCH", partial, one), merged)
+            self.assertEqual(request(path, token=two), empty)
+            changed = dict(later, title="moved")
+            window = {"start": 1797638400000, "end": 1797724800000, "first": "2026-12-19", "last": "2026-12-20"}
+            bounded = request(path, "PATCH", {"events": [changed], "window": window}, one)
+            self.assertEqual([item["title"] for item in bounded["events"]], ["meeting", "moved"])
+            request(path, "PATCH", {"events": [event], "window": window}, one, expected=400)
+            self.assertEqual(request(path, token=one, device="windows"), bounded)
+            cleared_window = request(path, "PATCH", {"events": [], "window": window}, one)
+            self.assertEqual([item["title"] for item in cleared_window["events"]], ["meeting"])
             self.assertEqual(request("/v1/tasks", token=one, device="windows"), before)
             request(path, "DELETE", token=one, device="windows", expected=403)
             self.assertEqual(request(path, "DELETE", token=one), empty)

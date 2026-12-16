@@ -4,9 +4,11 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { calendarManager } from '@kit.CalendarKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { calendarWindow, CalendarWindow, EventCandidate, SharedCalendarEvent, toSharedEvent } from './CalendarEvents';
+import { calendarWindow, CalendarCoverage, CalendarWindow, EventCandidate, SharedCalendarEvent, toSharedEvent } from './CalendarEvents';
 
 const READ: Permissions = 'ohos.permission.READ_CALENDAR';
+const READ_WHOLE: Permissions = 'ohos.permission.READ_WHOLE_CALENDAR';
+export const WHOLE_CALENDAR_REQUIRED = '请先授权读取华为日历中的系统日程。';
 const REMINDERS_PREFIX = 'xyz.yhxi.suishendaiban.reminders.';
 const LIMIT = 2000;
 
@@ -23,6 +25,8 @@ interface ShareConfig {
   source?: CalendarSource;
   salt?: string;
   pendingClear?: boolean;
+  pastDays?: number;
+  futureDays?: number;
 }
 
 export class SystemCalendar {
@@ -53,7 +57,23 @@ export class SystemCalendar {
   get pendingClear(): boolean { return this.config.pendingClear === true; }
   get label(): string { return this.config.source?.label ?? ''; }
   get canExpand(): boolean { return deviceInfo.sdkApiVersion >= 23; }
+  get needsExtendedAuthorization(): boolean { return deviceInfo.sdkApiVersion >= 21; }
   get partialRead(): boolean { return this.partial; }
+  get pastDays(): number { return this.config.pastDays ?? 7; }
+  get futureDays(): number { return this.config.futureDays ?? 60; }
+
+  coverage(now: Date): CalendarCoverage { return calendarWindow(now, this.pastDays, this.futureDays); }
+
+  setRange(pastDays: number, futureDays: number): void {
+    if (!Number.isInteger(pastDays) || !Number.isInteger(futureDays) ||
+      pastDays < 0 || pastDays > 365 || futureDays < 0 || futureDays > 365) {
+      throw new Error('过去和未来天数均须为 0 到 365 的整数。');
+    }
+    this.save({ enabled: this.config.enabled, source: this.config.source, salt: this.config.salt,
+      display: this.display, shared: this.shared, pendingClear: this.pendingClear,
+      pastDays: pastDays, futureDays: futureDays });
+    this.attemptedAt = 0;
+  }
 
   dueForRefresh(): boolean { return this.enabled && Date.now() - this.attemptedAt >= 15 * 60000; }
 
@@ -65,9 +85,24 @@ export class SystemCalendar {
     this.config = value;
   }
 
+  async isAuthorized(): Promise<boolean> {
+    const permission = this.needsExtendedAuthorization ? READ_WHOLE : READ;
+    const status = await abilityAccessCtrl.createAtManager()
+      .checkAccessToken(this.context.applicationInfo.accessTokenId, permission);
+    return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  }
+
+  async authorize(): Promise<void> {
+    if (await this.isAuthorized()) { return; }
+    const permission = this.needsExtendedAuthorization ? READ_WHOLE : READ;
+    const grant = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.context, [permission]);
+    if (grant.authResults[0] !== 0) {
+      throw new Error(this.needsExtendedAuthorization ? WHOLE_CALENDAR_REQUIRED : '未获系统日历读取权限。');
+    }
+  }
+
   async sources(): Promise<CalendarSource[]> {
-    const grant = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.context, [READ]);
-    if (grant.authResults[0] !== 0) { throw new Error('未获系统日历读取权限。'); }
+    await this.authorize();
     const records = await this.available();
     return records.map((calendar: calendarManager.Calendar, i: number): CalendarSource => {
       const account = calendar.getAccount();
@@ -79,8 +114,9 @@ export class SystemCalendar {
     if (source.name.startsWith(REMINDERS_PREFIX)) { throw new Error('不能分享本应用的提醒日历。'); }
     const previous = this.config.source;
     const sameSource = previous?.name === source.name && previous?.type === source.type;
-    this.save({ enabled: true, display: true, shared: this.shared, source: source, salt: sameSource && this.config.salt ?
-      this.config.salt : util.generateRandomUUID() });
+    this.save({ enabled: true, display: true, shared: this.shared, source: source,
+      pastDays: this.pastDays, futureDays: this.futureDays,
+      salt: sameSource && this.config.salt ? this.config.salt : util.generateRandomUUID() });
     this.attemptedAt = 0;
   }
 
@@ -104,7 +140,7 @@ export class SystemCalendar {
 
   private saveOptions(display: boolean, shared: boolean, pendingClear: boolean): void {
     this.save({ enabled: this.config.enabled, source: this.config.source, salt: this.config.salt,
-      display: display, shared: shared, pendingClear: pendingClear });
+      display: display, shared: shared, pendingClear: pendingClear, pastDays: this.pastDays, futureDays: this.futureDays });
   }
 
   private async available(): Promise<calendarManager.Calendar[]> {
@@ -143,10 +179,10 @@ export class SystemCalendar {
     return calendar.getEvents(calendarManager.EventFilter.filterByTime(start, end), keys);
   }
 
-  async read(): Promise<SharedCalendarEvent[]> {
+  async read(window: CalendarCoverage = this.coverage(new Date())): Promise<SharedCalendarEvent[]> {
     this.partial = false;
     try {
-      return await this.readSelected();
+      return await this.readSelected(window);
     } catch (error) {
       const code = (error as BusinessError).code;
       if (code === 201) { throw new Error('系统日历读取权限未授权。请在系统设置中允许随身待办读取日历。'); }
@@ -157,18 +193,20 @@ export class SystemCalendar {
     }
   }
 
-  private async readSelected(): Promise<SharedCalendarEvent[]> {
+  private async readSelected(window: CalendarCoverage): Promise<SharedCalendarEvent[]> {
     const source = this.config.source;
     const salt = this.config.salt;
     if (!this.enabled || !source || !salt) { throw new Error('请先选择系统日历。'); }
     this.attemptedAt = Date.now();
+    if (!await this.isAuthorized()) {
+      throw new Error(this.needsExtendedAuthorization ? WHOLE_CALENDAR_REQUIRED : '未获系统日历读取权限。');
+    }
     const sources = await this.available();
     const calendar = sources.find((value: calendarManager.Calendar) => {
       const account = value.getAccount();
       return account.name === source.name && account.type === source.type;
     });
     if (!calendar) { throw new Error('找不到选中的日历；未改动上次云端记录。'); }
-    const window = calendarWindow(new Date());
     const found = await this.records(calendar, window);
     if (!Array.isArray(found)) { throw new Error('系统日历未返回有效数据。'); }
     const events = new Map<string, SharedCalendarEvent>();

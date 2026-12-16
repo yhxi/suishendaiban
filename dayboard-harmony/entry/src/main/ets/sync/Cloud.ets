@@ -1,6 +1,6 @@
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
-import { CalendarSnapshot, SharedCalendarEvent } from './CalendarEvents';
+import { CalendarCoverage, CalendarSnapshot, SharedCalendarEvent } from './CalendarEvents';
 import { rcp } from '@kit.RemoteCommunicationKit';
 
 export type RepeatRule = 'none' | 'daily' | 'weekly' | 'monthly';
@@ -51,6 +51,7 @@ export interface TaskFields {
 }
 
 interface CalendarUpload {
+  window?: CalendarCoverage;
   events: SharedCalendarEvent[];
 }
 
@@ -239,13 +240,13 @@ export class Cloud {
     return JSON.parse(await this.request('GET', '/v1/calendar-events')) as CalendarSnapshot;
   }
 
-  async putCalendarEvents(events: SharedCalendarEvent[]): Promise<CalendarSnapshot> {
-    const body: CalendarUpload = { events: events };
+  async putCalendarEvents(events: SharedCalendarEvent[], window?: CalendarCoverage): Promise<CalendarSnapshot> {
+    const body: CalendarUpload = { events: events, window: window };
     const json = JSON.stringify(body);
     if (new util.TextEncoder().encodeInto(json).byteLength > 1024 * 1024) {
       throw new Error('本次日程数据超过上传大小，未覆盖上次记录。');
     }
-    return JSON.parse(await this.request('PUT', '/v1/calendar-events', json)) as CalendarSnapshot;
+    return JSON.parse(await this.request('PATCH', '/v1/calendar-events', json)) as CalendarSnapshot;
   }
 
   async clearCalendarEvents(): Promise<CalendarSnapshot> {

@@ -8,6 +8,7 @@ process.env.TZ = 'America/Los_Angeles';
 const files = new Map();
 let sdkApiVersion = 12;
 let granted = true;
+const grantedPermissions = new Set();
 let lastKeys, lastIds;
 let permissionRequests = [];
 let excludedReads = 0;
@@ -38,8 +39,13 @@ const selected = {
 };
 const reminders = {getAccount:()=>({name:'xyz.yhxi.suishendaiban.reminders.acc',type:0}),getEvents:async()=>{excludedReads++;return []}};
 const modules = {
-  '@kit.AbilityKit': {abilityAccessCtrl:{createAtManager:()=>({requestPermissionsFromUser:async (_,req)=>{
-    permissionRequests.push(req); return {authResults:[granted?0:-1]}; }})}},
+  '@kit.AbilityKit': {abilityAccessCtrl:{GrantStatus:{PERMISSION_GRANTED:0},createAtManager:()=>({
+    checkAccessToken:async (_,permission)=>grantedPermissions.has(permission)?0:-1,
+    requestPermissionsFromUser:async (_,req)=>{
+      permissionRequests.push(req);
+      if(granted) req.forEach(permission=>grantedPermissions.add(permission));
+      return {authResults:[granted?0:-1]};
+    }})}},
   '@kit.ArkTS': {util:{generateRandomUUID:crypto.randomUUID,TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s);}}}},
   '@kit.BasicServicesKit': {deviceInfo:{get sdkApiVersion(){return sdkApiVersion;}}},
   '@kit.CalendarKit': {calendarManager:{getCalendarManager:()=>({getAllCalendars:async()=>[selected,reminders]}),
@@ -62,7 +68,7 @@ function load(name){
 load('pages/TaskViews');
 const {toSharedEvent,eventsForDay,calendarWindow,eventTimeLabel,browseCalendarDays}=load('sync/CalendarEvents');
 const {SystemCalendar}=load('sync/SystemCalendar');
-const context={filesDir:'/mock'};
+const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
 (async()=>{
   let share=new SystemCalendar(context,'a');
   assert.equal(share.enabled,false);
@@ -78,6 +84,10 @@ const context={filesDir:'/mock'};
   share.enable(sources[0]);
   assert.equal(share.display,true);
   assert.equal(share.shared,false);
+  share.setRange(0, 120);
+  assert.equal(new SystemCalendar(context,'a').futureDays,120);
+  assert.equal(share.coverage(new Date(2026,11,16)).first,'2026-12-16');
+  assert.throws(()=>share.setRange(-1,365));
   assert.equal(share.dueForRefresh(),true);
   const events=await share.read();
   assert.equal(share.dueForRefresh(),false);
@@ -94,6 +104,10 @@ const context={filesDir:'/mock'};
   await assert.rejects(()=>share.read());
   failures=false;
   sdkApiVersion=23;
+  await assert.rejects(()=>share.read(), /请先授权读取华为日历/);
+  assert.equal(permissionRequests.length,2);
+  await share.authorize();
+  assert.deepEqual(permissionRequests[2],['ohos.permission.READ_WHOLE_CALENDAR']);
   const instances=await share.read();
   assert.equal(instances.length,2);
   assert.deepEqual(lastIds,[3]);
@@ -117,6 +131,7 @@ const context={filesDir:'/mock'};
   share.startSharing();
   assert.equal(new SystemCalendar(context,'a').shared,true);
   share.setDisplay(false);
+  assert.equal(new SystemCalendar(context,'a').futureDays,120);
   assert.equal(share.enabled,true);
   assert.equal(share.display,false);
   share.setDisplay(true);

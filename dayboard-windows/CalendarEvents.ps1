@@ -130,8 +130,8 @@ function Initialize-PhoneCalendar($window) {
 
 function Get-PhoneCalendarBrowseDays([object[]]$events, [datetime]$today, [string]$query) {
     $days=@{}
-    $first=$today.Date.AddDays(-7)
-    $last=$today.Date.AddDays(60)
+    $first=$today.Date.AddDays(-365)
+    $last=$today.Date.AddDays(365)
     $culture=[Globalization.CultureInfo]::InvariantCulture
     foreach ($event in $events) {
         if ($query -and $event.title.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }

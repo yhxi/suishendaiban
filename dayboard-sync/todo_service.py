@@ -124,6 +124,30 @@ def calendar_events(body):
         result.append(item)
     return sorted(result, key=lambda event: (event["startMs"], event["id"]))
 
+def calendar_window(body):
+    window = body.get("window")
+    if window is None:
+        return None
+    if not isinstance(window, dict):
+        raise ApiError("400 Bad Request", "Invalid calendar window.")
+    start, end = window.get("start"), window.get("end")
+    first, last = window.get("first"), window.get("last")
+    try:
+        days = (date.fromisoformat(last) - date.fromisoformat(first)).days
+        if (type(start) is not int or type(end) is not int or not 0 < end - start <= 733 * 86400000
+                or not 1 <= days <= 731 or date.fromisoformat(first).isoformat() != first
+                or date.fromisoformat(last).isoformat() != last):
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise ApiError("400 Bad Request", "Invalid calendar window.") from None
+    return window
+
+
+def calendar_event_in_window(event, window):
+    if event.get("allDayStart") and event.get("allDayEnd"):
+        return event["allDayStart"] < window["last"] and event["allDayEnd"] > window["first"]
+    return event["startMs"] < window["end"] and event["endMs"] > window["start"]
+
 
 def imported_timestamp(value, *, required):
     if value is None and not required:
@@ -212,9 +236,21 @@ class Workspace:
         return snapshot
 
     def calendar(self, method, body=None):
-        events = calendar_events(body) if method == "PUT" else None
+        events = calendar_events(body) if method in ("PUT", "PATCH") else None
+        window = calendar_window(body) if method == "PATCH" else None
+        if window and any(not calendar_event_in_window(event, window) for event in events):
+            raise ApiError("400 Bad Request", "Calendar event outside the refresh window.")
         with self.transaction(write=method != "GET") as db:
-            if method == "PUT":
+            if method == "PATCH" or window:
+                previous = db.execute("SELECT events FROM system_calendar WHERE singleton=1").fetchone()
+                prior_events = json.loads(previous["events"]) if previous else []
+                merged = {event["id"]: event for event in prior_events
+                          if not window or not calendar_event_in_window(event, window)}
+                merged.update((event["id"], event) for event in events)
+                if len(merged) > 2000:
+                    raise ApiError("409 Conflict", "日程超过共享容量，已保留原有日程。")
+                events = sorted(merged.values(), key=lambda event: (event["startMs"], event["id"]))
+            if method in ("PUT", "PATCH"):
                 document = json.dumps(events, ensure_ascii=False, separators=(",", ":"))
                 db.execute("""INSERT INTO system_calendar VALUES (1, ?, ?)
                               ON CONFLICT(singleton) DO UPDATE SET events=excluded.events, updatedAt=excluded.updatedAt
@@ -529,7 +565,8 @@ def create_application(path=None, token_hash=None):
             path = environ["PATH_INFO"]
             method = environ["REQUEST_METHOD"]
             if path == "/healthz" and method == "GET":
-                result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True, "systemCalendar": True}
+                result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True,
+                          "systemCalendar": True, "systemCalendarMerge": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -560,10 +597,11 @@ def create_application(path=None, token_hash=None):
                 elif re.fullmatch(r"/v1/lists/[^/]+", path) and method in ("PATCH", "DELETE"):
                     result = workspace.mutate_list(path.rsplit("/", 1)[1], method,
                                                    read_body(environ) if method == "PATCH" else None)
-                elif path == "/v1/calendar-events" and method in ("GET", "PUT", "DELETE"):
+                elif path == "/v1/calendar-events" and method in ("GET", "PUT", "PATCH", "DELETE"):
                     if method != "GET" and environ.get("HTTP_X_DEVICE_KIND") != "harmony":
                         raise ApiError("403 Forbidden", "Calendar is read-only on this device.")
-                    result = workspace.calendar(method, read_body(environ, limit=1024 * 1024) if method == "PUT" else None)
+                    body = read_body(environ, limit=1024 * 1024) if method in ("PUT", "PATCH") else None
+                    result = workspace.calendar(method, body)
                 elif path == "/v1/sync/ack" and method == "POST":
                     result = workspace.acknowledge(environ.get("HTTP_X_DEVICE_KIND"), read_body(environ).get("revision"))
                 else:
