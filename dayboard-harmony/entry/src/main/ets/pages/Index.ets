@@ -3,7 +3,7 @@ import { common } from '@kit.AbilityKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
-import { CalendarDelivery, BrowseDay, SharedCalendarEvent, browseCalendarDays, eventsForDay, eventTimeLabel } from '../sync/CalendarEvents';
+import { CalendarDelivery, BrowseDay, SharedCalendarEvent, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
 import { FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
@@ -12,12 +12,13 @@ import { LocalReminders } from '../reminders/LocalReminders';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
 import { LocalJournal } from './LocalJournal';
-import { nextTimedEvent, eventCountdown, upcomingTime } from './UpcomingEvent';
+import { eventCountdown, upcomingTime } from './UpcomingEvent';
+import { CalendarLocalPhase, CalendarReadView, calendarLocalCaption } from './CalendarReadView';
 import { FocusTimer } from './FocusTimer';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
-import { CalendarDay, calendarWeeks, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
+import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
@@ -42,6 +43,10 @@ struct Index {
   @State private focusStatus: string = 'idle';
   @State private focusSeconds: number = 25 * 60;
   @State private calendarEvents: SharedCalendarEvent[] = [];
+  @State private calendarLocalPhase: CalendarLocalPhase = 'unread';
+  @State private calendarLocalReadAt: number = 0;
+  private calendarView: CalendarReadView = new CalendarReadView();
+  private noCalendarEvents: SharedCalendarEvent[] = [];
   @State private calendarChoices: CalendarSource[] = [];
   @State private calendarChoice: number = -1;
   @State private calendarSharing: boolean = false;
@@ -334,7 +339,7 @@ struct Index {
     this.resetFocus();
     this.cloud = null;
     this.calendarShare = null;
-    this.calendarEvents = [];
+    this.resetLocalCalendarRead();
     this.calendarChoices = [];
     this.calendarChoice = -1;
     this.calendarNotice = '';
@@ -747,12 +752,19 @@ struct Index {
   }
 
   private systemCalendarCount(day: string): number {
-    return this.calendarDisplay ? eventsForDay(this.calendarEvents, day).length : 0;
+    return this.calendarDisplay ? this.calendarView.day(this.calendarEvents, day).length : 0;
+  }
+
+  private resetLocalCalendarRead(): void {
+    this.calendarEvents = [];
+    this.calendarLocalPhase = 'unread';
+    this.calendarLocalReadAt = 0;
+    this.calendarView = new CalendarReadView();
   }
 
   private browseDays(): BrowseDay[] {
-    return browseCalendarDays(this.viewCache.browse(this.tasks, this.browseQuery, this.today),
-      this.calendarDisplay ? this.calendarEvents : [], this.today, this.browseQuery,
+    return this.calendarView.browse(this.viewCache.browse(this.tasks, this.browseQuery, this.today),
+      this.calendarDisplay ? this.calendarEvents : this.noCalendarEvents, this.today, this.browseQuery,
       this.calendarShare?.coverage(fromDateKey(this.today)));
   }
 
@@ -935,21 +947,41 @@ struct Index {
   }
 
   private upcomingEvent(): SharedCalendarEvent | null {
-    return nextTimedEvent(this.calendarEvents, this.upcomingNow);
+    return this.calendarView.next(this.calendarEvents, this.upcomingNow);
+  }
+
+  private localCalendarCaption(hasEvent: boolean): string {
+    return calendarLocalCaption(this.calendarLocalPhase, hasEvent, this.calendarLocalReadAt ?
+      upcomingTime(this.calendarLocalReadAt, this.upcomingNow) : '');
   }
 
   @Builder
-  private upcomingCalendar() {
+  private upcomingCalendar(event: SharedCalendarEvent | null) {
     Column({ space: 5 }) {
       Text('下一项系统日程 · 只读').fontSize(12).fontColor('#526F60').width('100%')
-      Text(this.upcomingEvent()?.title ?? '').fontSize(17).fontWeight(FontWeight.Medium)
-        .fontColor('#17392D').width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Row({ space: 8 }) {
-        Text(upcomingTime(this.upcomingEvent()?.startMs ?? this.upcomingNow, this.upcomingNow))
-          .fontSize(13).fontColor('#526F60').layoutWeight(1)
-        Text(eventCountdown(this.upcomingEvent()?.startMs ?? this.upcomingNow, this.upcomingNow))
-          .fontSize(13).fontColor('#21614E')
-      }.width('100%')
+      if (event) {
+        Text(event.title).fontSize(17).fontWeight(FontWeight.Medium)
+          .fontColor('#17392D').width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 8 }) {
+          Text(upcomingTime(event.startMs, this.upcomingNow))
+            .fontSize(13).fontColor('#526F60').layoutWeight(1)
+          Text(eventCountdown(event.startMs, this.upcomingNow))
+            .fontSize(13).fontColor('#21614E')
+        }.width('100%')
+      }
+      if (this.localCalendarCaption(!!event)) {
+        Row({ space: 8 }) {
+          Text(this.localCalendarCaption(!!event)).fontSize(12).fontColor('#526F60').layoutWeight(1)
+          if (this.calendarLocalPhase !== 'ready' && this.calendarLocalPhase !== 'reading') {
+            Button(this.calendarNeedsReadPermission ? '日历设置' : '重试', { type: ButtonType.Normal })
+              .height(31).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+              .enabled(!this.calendarBusy).onClick(() => {
+                if (this.calendarNeedsReadPermission) { this.screen = AppSection.CalendarShare; }
+                else { this.refreshCalendar(true); }
+              })
+          }
+        }.width('100%')
+      }
     }.width('100%').padding(13).borderRadius(12).backgroundColor('#FFFFFF')
   }
 
@@ -974,7 +1006,7 @@ struct Index {
           Text(label).fontSize(12).fontColor('#526F60').textAlign(TextAlign.Center).layoutWeight(1)
         }, (label: string) => label)
       }.width('100%')
-      ForEach(calendarWeeks(this.selectedDay), (week: CalendarDay[]) => {
+      ForEach(this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
         Row() {
           ForEach(week, (day: CalendarDay) => {
             Column({ space: 3 }) {
@@ -1062,8 +1094,8 @@ struct Index {
     Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 8, scroller: scroller }) {
         if (section === '日历') {
-          if (this.calendarDisplay && this.upcomingEvent()) {
-            ListItem() { this.upcomingCalendar() }
+          if (this.calendarDisplay) {
+            ListItem() { this.upcomingCalendar(this.upcomingEvent()) }
           }
           ListItem() { this.calendar() }
         } else {
@@ -1090,16 +1122,19 @@ struct Index {
               .backgroundColor('#FFFFFF').borderRadius(12)
           }
         } else {
-          ForEach(this.visibleTasks(), (task: Todo) => {
-            ListItem() { this.taskRow(task) }
-              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
-          }, (task: Todo) => task.id + ':' + task.updatedAt)
+          Repeat<Todo>(this.visibleTasks())
+            .each((entry: RepeatItem<Todo>) => {
+              ListItem() { this.taskRow(entry.item) }
+                .swipeAction({ end: () => { this.deleteAction(entry.item); }, edgeEffect: SwipeEdgeEffect.None })
+            })
+            .key((task: Todo) => task.id + ':' + task.updatedAt)
+            .virtualScroll()
         }
         if (section === '日历' && this.systemCalendarCount(this.selectedDay) > 0) {
           ListItem() {
             Text('系统日程 · 只读').fontSize(16).fontColor('#17392D').width('100%').padding({ top: 5, bottom: 3 })
           }
-          ForEach(eventsForDay(this.calendarEvents, this.selectedDay), (event: SharedCalendarEvent) => {
+          ForEach(this.calendarView.day(this.calendarEvents, this.selectedDay), (event: SharedCalendarEvent) => {
             ListItem() {
               this.calendarEventRow(event, this.selectedDay)
             }
@@ -1374,7 +1409,7 @@ struct Index {
       share.enable(choice);
       this.calendarChoices = [];
       this.calendarChoice = -1;
-      this.calendarEvents = [];
+      this.resetLocalCalendarRead();
       this.lastCalendarUpload = '';
       this.resetCalendarDelivery();
       this.updateCalendarSettings();
@@ -1440,6 +1475,7 @@ struct Index {
     this.calendarBusy = true;
     this.calendarNotice = '';
     this.calendarReadSummary = '正在读取所选日历…';
+    this.calendarLocalPhase = 'reading';
     this.calendarRetry = false;
     try {
       const window = share.coverage(new Date());
@@ -1448,6 +1484,9 @@ struct Index {
       this.calendarNeedsReadPermission = false;
       this.calendarEvents = events;
       const partial = share.partialRead;
+      this.calendarLocalPhase = partial ? 'partial' : 'ready';
+      this.calendarLocalReadAt = Date.now();
+      this.upcomingNow = this.calendarLocalReadAt;
       this.calendarReadSummary = '已读取 ' + events.length.toString() + ' 条' + (partial ? '（部分日程暂无法读取）' : '');
       if (share.shared && (!cloud || this.syncAuthRequired)) {
         this.calendarCloudSummary = '待上传，请先登录';
@@ -1493,9 +1532,11 @@ struct Index {
       if (this.calendarShare !== share) { return; }
       this.resetCalendarDelivery();
       this.calendarReadSummary = '本次未能读取';
+      this.calendarLocalPhase = 'failed';
       this.calendarRetry = true;
       const reason = (error as Error).message;
       this.calendarNeedsReadPermission = reason === WHOLE_CALENDAR_REQUIRED;
+      if (this.calendarNeedsReadPermission) { this.calendarEvents = []; }
       this.calendarNotice = reason.startsWith('可共享日程超过') || reason.startsWith('找不到选中的日历') ||
         reason.startsWith('系统日历读取') || this.calendarNeedsReadPermission ?
         reason : '无法读取系统日历；未改动上次云端记录。';

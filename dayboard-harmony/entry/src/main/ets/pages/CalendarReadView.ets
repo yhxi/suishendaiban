@@ -1,0 +1,80 @@
+import { BrowseDay, CalendarCoverage, SharedCalendarEvent, browseCalendarDays, eventsForDay } from '../sync/CalendarEvents';
+import { CalendarDay, TaskDay, calendarWeeks } from './TaskViews';
+import { nextTimedEvent } from './UpcomingEvent';
+
+export type CalendarLocalPhase = 'unread' | 'reading' | 'ready' | 'partial' | 'failed';
+
+export function calendarLocalCaption(phase: CalendarLocalPhase, hasEvent: boolean, lastRead: string): string {
+  const previous = lastRead ? ' · 上次读取 ' + lastRead : '';
+  switch (phase) {
+    case 'reading': return '正在读取系统日历…' + previous;
+    case 'partial': return (hasEvent ? '部分日程未读到，下一项可能不完整' : '读取不完整，无法确认下一项') + previous;
+    case 'failed': return '本次未能读取系统日历' + previous;
+    case 'ready': return hasEvent ? '' : '所选范围内没有下一条定时日程';
+    default: return '尚未读取系统日历';
+  }
+}
+
+export class CalendarReadView {
+  private source: SharedCalendarEvent[] | null = null;
+  private dayRows: Map<string, SharedCalendarEvent[]> = new Map<string, SharedCalendarEvent[]>();
+  private now: number = -1;
+  private upcoming: SharedCalendarEvent | null = null;
+  private month: string = '';
+  private weeks: CalendarDay[][] = [];
+  private browseTasks: TaskDay[] | null = null;
+  private browseSource: SharedCalendarEvent[] | null = null;
+  private browseKey: string = '';
+  private grouped: BrowseDay[] = [];
+
+  private ensureSource(events: SharedCalendarEvent[]): void {
+    if (events === this.source) { return; }
+    this.source = events;
+    this.dayRows.clear();
+    this.now = -1;
+    this.upcoming = null;
+  }
+
+  day(events: SharedCalendarEvent[], key: string): SharedCalendarEvent[] {
+    this.ensureSource(events);
+    let rows = this.dayRows.get(key);
+    if (rows === undefined) {
+      rows = eventsForDay(events, key);
+      if (this.dayRows.size >= 100) {
+        for (const old of this.dayRows.keys()) { this.dayRows.delete(old); break; }
+      }
+      this.dayRows.set(key, rows);
+    }
+    return rows;
+  }
+
+  next(events: SharedCalendarEvent[], now: number): SharedCalendarEvent | null {
+    this.ensureSource(events);
+    if (this.now !== now) {
+      this.now = now;
+      this.upcoming = nextTimedEvent(events, now);
+    }
+    return this.upcoming;
+  }
+
+  monthWeeks(date: string): CalendarDay[][] {
+    const key = date.slice(0, 7);
+    if (key !== this.month) {
+      this.month = key;
+      this.weeks = calendarWeeks(date);
+    }
+    return this.weeks;
+  }
+
+  browse(tasks: TaskDay[], events: SharedCalendarEvent[], today: string, query: string,
+    range: CalendarCoverage | undefined): BrowseDay[] {
+    const key = JSON.stringify([today, query, range?.first, range?.last]);
+    if (tasks !== this.browseTasks || events !== this.browseSource || this.browseKey !== key) {
+      this.browseTasks = tasks;
+      this.browseSource = events;
+      this.browseKey = key;
+      this.grouped = browseCalendarDays(tasks, events, today, query, range);
+    }
+    return this.grouped;
+  }
+}
