@@ -122,17 +122,19 @@ function Get-RecentDeleted([object[]]$records, [DateTimeOffset]$now = [DateTimeO
 }
 
 function Save-Tasks([object[]]$items, $operation, [object[]]$lists = $script:lists,
-        [object[]]$recentlyDeleted = $script:recentlyDeleted) {
+        [object[]]$recentlyDeleted = $script:recentlyDeleted, $backupReceipt = $script:backupReceipt) {
     $recent=@(Get-RecentDeleted $recentlyDeleted)
     if ($script:syncState) {
-        if (-not $operation) { throw '缺少待同步操作。' }
-        $pending = @($script:syncState.pending) + $operation
-        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; supportsLists = $script:supportsLists; pending = $pending; revision = $null }
-        Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传"
+        if (-not $operation -and -not $PSBoundParameters.ContainsKey('backupReceipt')) { throw '缺少待同步操作。' }
+        $pending = @($script:syncState.pending)
+        if ($operation) { $pending += $operation }
+        $revision = if (-not $operation) { $script:syncState.revision }
+        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt; supportsLists = $script:supportsLists; pending = $pending; revision = $revision }
+        if ($operation) { Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传" }
     } else {
-        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent }
+        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt }
     }
-    $script:tasks = $items; $script:lists = $lists; $script:recentlyDeleted = $recent
+    $script:tasks = $items; $script:lists = $lists; $script:recentlyDeleted = $recent; $script:backupReceipt = $backupReceipt
     if ($script:syncState) { Request-MainSync }
 }
 
@@ -544,6 +546,7 @@ function Open-Preferences {
     $window.FindName('GlobalQuickHotkey').SelectedIndex = [int]$script:layout.quickHotkey
     $window.FindName('ExportTasksBackup').Add_Click({ param($sender,$e) Export-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('ImportTasksBackup').Add_Click({ param($sender,$e) Import-TaskBackup ([Windows.Window]::GetWindow($sender)) })
+    $window.FindName('ViewTasksBackupReceipt').Add_Click({ param($sender,$e) Show-TaskBackupReceipt ([Windows.Window]::GetWindow($sender)) })
     Initialize-UpdateControls $window $DayboardVersion
     $status = $window.FindName('SettingsAccountStatus')
     $signInButton = $window.FindName('SettingsSignIn')
@@ -999,6 +1002,50 @@ function Get-FailedTaskOperation($op) {
     }
 }
 
+function Test-FailedTaskListMissing($op) {
+    if (-not (Get-FailedTaskOperation $op) -or -not $op.body.listId) { return $false }
+    $listId = [string]$op.body.listId
+    return $op.failedField -eq 'missing-list' -or ($script:supportsLists -and $listId -notin @($script:lists | ForEach-Object { $_.id }))
+}
+
+function Get-FailedTaskFieldName([string]$field) {
+    switch ($field) {
+        'title' { '标题' }
+        'notes' { '备注' }
+        'dueDate' { '到期日期' }
+        'priority' { '优先级' }
+        'repeat' { '重复频率' }
+        { $_ -in @('missing-list','listId') } { '所属清单' }
+    }
+}
+
+function Focus-FailedTaskField([string]$field) {
+    $control = switch ($field) {
+        'title' { $inputBox }
+        'notes' { $notesInput }
+        'dueDate' { $dateInput }
+        'priority' { $priorityInput }
+        'repeat' { $main.FindName('TaskRepeat') }
+        { $_ -in @('missing-list','listId') } { $main.FindName('TaskList') }
+    }
+    if ($control) {
+        if ($field -ne 'title') { $main.FindName('TaskDetails').Visibility = 'Visible' }
+        [void]$control.Focus()
+        if ($control -is [Windows.Controls.TextBox]) { $control.SelectAll() }
+    }
+}
+
+function Retry-FailedTaskWithoutList($op) {
+    if (-not (Test-FailedTaskListMissing $op)) { throw '该同步项的清单状态已变化。' }
+    $task = Find-Task (Get-FailedTaskOperation $op)
+    if (-not $task) { throw '本机已找不到这条待办。' }
+    $replacement = $task.PSObject.Copy()
+    $replacement | Add-Member -NotePropertyName listId -NotePropertyValue $null -Force
+    $replacement.updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
+    Repair-SyncOperation $op @{listId=$null} $replacement
+    Refresh-Views
+}
+
 function Open-SyncFailures {
     $rows = @(
         foreach ($op in $script:syncState.pending) {
@@ -1014,22 +1061,35 @@ function Open-SyncFailures {
                 elseif ($op.method -eq 'DELETE') { '删除' }
                 elseif ($op.method -eq 'POST') { '新增' }
                 elseif ($editableId) { '修改' } else { '修改完成状态' }
-            @{ id=$op; label=("$action · $title（$($op.failedStatus)）") }
+            $field = Get-FailedTaskFieldName $op.failedField
+            $reason = if (Test-FailedTaskListMissing $op) { '目标清单已不存在' }
+                elseif ($editableId -and $field) { "请检查$field" } else { "错误 $($op.failedStatus)" }
+            @{ id=$op; label=("$action · $title · $reason") }
         }
     )
     $dialog = New-TaskBatchDialog '同步失败' '选择某项后，可修改这次同步操作或单独重试。' $rows $false $main
     $edit = Add-TaskBatchButton $dialog '修改待办' 'edit'
     $retry = Add-TaskBatchButton $dialog '重试此项' 'retry'
     $all = Add-TaskBatchButton $dialog '全部重试' 'all'
+    $noList = Add-TaskBatchButton $dialog '改为未分类并重试' 'no-list'
+    $noList.Visibility = 'Collapsed'
     $edit.IsEnabled = $false
     $retry.IsEnabled = $false
-    $dialog.Tag = @{ edit=$edit; retry=$retry; operation=$null }
+    $dialog.Tag = @{ edit=$edit; retry=$retry; noList=$noList; operation=$null }
     $dialog.FindName('Choices').Add_SelectionChanged({
         param($sender,$eventArgs)
         $window = [Windows.Window]::GetWindow($sender)
         $selected = $sender.SelectedItem
         $window.Tag.retry.IsEnabled = [bool]$selected
         $window.Tag.edit.IsEnabled = [bool]($selected -and (Find-Task (Get-FailedTaskOperation $selected.Tag)))
+        $window.Tag.noList.Visibility = if ($window.Tag.edit.IsEnabled -and (Test-FailedTaskListMissing $selected.Tag)) { 'Visible' } else { 'Collapsed' }
+        $window.Tag.retry.Visibility = if ($window.Tag.noList.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }
+    })
+    $noList.Add_Click({
+        param($sender,$eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        try { Retry-FailedTaskWithoutList $window.FindName('Choices').SelectedItem.Tag; $window.Close() }
+        catch { $window.FindName('Description').Text = $_.Exception.Message }
     })
     $edit.Add_Click({
         param($sender,$eventArgs)
@@ -1054,7 +1114,11 @@ function Open-SyncFailures {
         if ($task) {
             Set-Editor $task
             $script:editingFailedOperation = $op
-            Set-Status '修改后保存即可重试此项同步。'
+            $field = if (Test-FailedTaskListMissing $op) { 'missing-list' } else { [string]$op.failedField }
+            $name = Get-FailedTaskFieldName $field
+            if ($field -eq 'missing-list') { $main.FindName('TaskList').SelectedValue = '' }
+            Focus-FailedTaskField $field
+            Set-Status $(if ($name) { "请检查「$name」，保存后重试此项同步。" } else { '修改后保存即可重试此项同步。' })
         }
     }
 }
@@ -1149,6 +1213,12 @@ function Add-QuickTaskBatch([string[]]$titles, $due, $listId) {
     Save-Tasks ($items + $script:tasks) $ops
 }
 
+function Update-QuickEntryCount($view) {
+    $count = @($view.rows | Where-Object { $_.include.IsChecked }).Count
+    $view.save.IsEnabled = $count -gt 0
+    $view.save.Content = "保存 $count 条"
+}
+
 function Open-QuickTaskEntry($owner) {
     $previousFocus = [Windows.Input.Keyboard]::FocusedElement
     $dialog = [Windows.Window]::new()
@@ -1198,13 +1268,35 @@ function Open-QuickTaskEntry($owner) {
     $listPicker.Visibility = 'Collapsed'
     $panel.Children.Insert(3, $listPicker)
     $preview = [Windows.Controls.ListBox]::new()
-    $preview.MaxHeight = 130
+    $preview.MaxHeight = 236
+    $preview.Focusable = $false
+    [Windows.Input.KeyboardNavigation]::SetTabNavigation($preview, [Windows.Input.KeyboardNavigationMode]::Continue)
+    $preview.SetValue([Windows.Controls.ScrollViewer]::HorizontalScrollBarVisibilityProperty, [Windows.Controls.ScrollBarVisibility]::Disabled)
+    $preview.ItemContainerStyle = [Windows.Style]::new([Windows.Controls.ListBoxItem])
+    $preview.ItemContainerStyle.Setters.Add([Windows.Setter]::new([Windows.UIElement]::FocusableProperty, $false))
+    $preview.ItemContainerStyle.Setters.Add([Windows.Setter]::new([Windows.Controls.Control]::HorizontalContentAlignmentProperty,
+        [Windows.HorizontalAlignment]::Stretch))
     $preview.Visibility = 'Collapsed'
     $panel.Children.Insert(4, $preview)
-    $dialog.Tag = @{ field = $field; feedback = $feedback; save = $save; list = $listPicker; preview = $preview; titles = @() }
+    $reset = [Windows.Controls.Button]::new()
+    $reset.Content = '重新粘贴'
+    $reset.Visibility = 'Collapsed'
+    [void]$buttons.Children.Add($reset)
+    $dialog.Tag = @{ field = $field; feedback = $feedback; save = $save; list = $listPicker; preview = $preview; reset = $reset; rows = @() }
+    $reset.Add_Click({
+        param($sender,$eventArgs)
+        $view = [Windows.Window]::GetWindow($sender).Tag
+        $view.field.Clear()
+        [void]$view.field.Focus()
+    })
     $dialog.Add_PreviewKeyDown({
         param($sender,$eventArgs)
         if ($eventArgs.Key -eq 'Escape') { $eventArgs.Handled = $true; $sender.Close() }
+        if ($eventArgs.Key -eq 'Return' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control' -and
+            $sender.Tag.rows.Count -and $sender.Tag.save.IsEnabled) {
+            $eventArgs.Handled = $true
+            $sender.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        }
     })
     [Windows.DataObject]::AddPastingHandler($field, [Windows.DataObjectPastingEventHandler]{
         param($sender, $eventArgs)
@@ -1217,13 +1309,48 @@ function Open-QuickTaskEntry($owner) {
     $field.Add_TextChanged({
         param($sender, $eventArgs)
         $view = [Windows.Window]::GetWindow($sender).Tag
-        $view.titles = @($sender.Text -split '\r?\n|\r' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        $multiple = $view.titles.Count -gt 1
-        $view.list.Visibility = $view.preview.Visibility = if ($multiple) { 'Visible' } else { 'Collapsed' }
-        $view.preview.ItemsSource = $view.titles
-        $view.save.Content = if ($multiple) { '保存 ' + $view.titles.Count + ' 条' } else { '添加' }
-        $view.feedback.Text = if ($multiple) { '核对预览并选择清单后再保存。' } else { '' }
+        $titles = @($sender.Text -split '\r?\n|\r' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $multiple = $titles.Count -gt 1
+        $view.preview.Items.Clear()
+        $view.rows = @()
+        $view.list.Visibility = $view.preview.Visibility = $view.reset.Visibility = if ($multiple) { 'Visible' } else { 'Collapsed' }
+        $view.field.Visibility = if ($multiple) { 'Collapsed' } else { 'Visible' }
         $view.save.IsDefault = -not $multiple
+        $view.save.IsEnabled = $true
+        $view.save.Content = '添加'
+        $view.feedback.Text = ''
+        if (-not $multiple) { return }
+        if ($titles.Count -gt 100) {
+            $view.feedback.Text = '每批最多 100 条，请分批粘贴。'
+            $view.save.IsEnabled = $false
+            [void]$view.reset.Focus()
+            return
+        }
+        $view.rows = @(
+            for ($i=0; $i -lt $titles.Count; $i++) {
+                $row = [Windows.Controls.DockPanel]::new()
+                $include = [Windows.Controls.CheckBox]::new()
+                $include.IsChecked = $true
+                $include.VerticalAlignment = 'Center'
+                $include.Margin = [Windows.Thickness]::new(0,0,6,0)
+                [Windows.Automation.AutomationProperties]::SetName($include, "保留第 $($i+1) 条")
+                [Windows.Controls.DockPanel]::SetDock($include,'Left')
+                [void]$row.Children.Add($include)
+                $titleBox = [Windows.Controls.TextBox]::new()
+                $titleBox.Text = $titles[$i]
+                $titleBox.TextWrapping = 'Wrap'
+                $titleBox.MinHeight = 25
+                [Windows.Automation.AutomationProperties]::SetName($titleBox, "第 $($i+1) 条标题")
+                [void]$row.Children.Add($titleBox)
+                [void]$view.preview.Items.Add($row)
+                $include.Add_Checked({ param($sender,$e) Update-QuickEntryCount ([Windows.Window]::GetWindow($sender).Tag) })
+                $include.Add_Unchecked({ param($sender,$e) Update-QuickEntryCount ([Windows.Window]::GetWindow($sender).Tag) })
+                @{ include=$include; title=$titleBox }
+            }
+        )
+        $view.feedback.Text = '可直接改标题，取消勾选可跳过。Ctrl+Enter 保存选中项。'
+        Update-QuickEntryCount $view
+        [void]$view.rows[0].title.Focus()
     })
     $dialog.Add_Loaded({ param($sender, $eventArgs) [void]$sender.Tag.field.Focus() })
     $save.Add_Click({
@@ -1232,15 +1359,21 @@ function Open-QuickTaskEntry($owner) {
         $owner = $dialog.Owner
         $field = $dialog.Tag.field
         $feedback = $dialog.Tag.feedback
-        $titles = @($dialog.Tag.titles)
-        if (-not $titles.Count) { $feedback.Text = '请输入待办标题。'; [void]$field.Focus(); return }
+        $multiple = $dialog.Tag.rows.Count -gt 0
+        $titles = if ($multiple) {
+            @($dialog.Tag.rows | Where-Object { $_.include.IsChecked } | ForEach-Object { $_.title.Text.Trim() })
+        } elseif ($field.Text.Trim()) { @($field.Text.Trim()) }
+        if (-not @($titles | Where-Object { $_ }).Count) {
+            $feedback.Text = '请至少保留一条待办，并填写标题。'
+            return
+        }
         try {
             $due = if ($owner -eq $main -and $script:filter -eq 'CalendarFilter') { $script:calendarDate.ToString('yyyy-MM-dd') }
                 elseif ($owner -eq $main -and $script:filter -eq 'TodayFilter') { [datetime]::Today.ToString('yyyy-MM-dd') }
-            if (-not $owner -or $titles.Count -gt 1) { $due = $null }
+            if (-not $owner -or $multiple) { $due = $null }
             Add-QuickTaskBatch $titles $due $dialog.Tag.list.SelectedValue
             $dialog.DialogResult = $true
-        } catch { $feedback.Text = '未保存。' + $_.Exception.Message; [void]$field.Focus() }
+        } catch { $feedback.Text = '未保存。' + $_.Exception.Message; if (-not $multiple) { [void]$field.Focus() } }
     })
     $script:quickEntryOpen = $true
     $previousWindow = $script:quickPreviousWindow
@@ -3260,11 +3393,15 @@ try {
             $script:quickEntrySmokeTicks++
             $window = $main.OwnedWindows | Where-Object Title -eq '快速新增待办' | Select-Object -First 1
             if ($window -and $script:quickEntrySmokeTicks -eq 1) {
-                $data = [Windows.DataObject]::new([Windows.DataFormats]::UnicodeText, "第一条多行待办`r`n`r`n第二条多行待办")
+                $lines = @(1..10 | ForEach-Object { "多行待办 $_" })
+                $data = [Windows.DataObject]::new([Windows.DataFormats]::UnicodeText, ($lines -join [Environment]::NewLine))
                 $paste = [Windows.DataObjectPastingEventArgs]::new($data, $false, [Windows.DataFormats]::UnicodeText)
                 $paste.RoutedEvent = [Windows.DataObject]::PastingEvent
                 $window.Tag.field.RaiseEvent($paste)
-                if ($window.Tag.preview.Items.Count -eq 2 -and -not $window.Tag.save.IsDefault) {
+                if ($window.Tag.preview.Items.Count -eq 10 -and -not $window.Tag.save.IsDefault) {
+                    $window.Tag.rows[0].title.Text = '第一条已编辑待办'
+                    $window.Tag.rows[1].include.IsChecked = $false
+                    $window.Tag.rows[3].include.IsChecked = $false
                     $window.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
                 } else { $window.Close() }
             }
@@ -3275,9 +3412,34 @@ try {
         })
         $batchQuickSmoke.Start()
         try { Open-QuickTaskEntry $main } finally { $batchQuickSmoke.Stop() }
-        if (($script:tasks[0..1].title -join '|') -ne '第一条多行待办|第二条多行待办') { throw '多行预览或原子保存失败。' }
+        $expectedBatch = @('第一条已编辑待办','多行待办 3','多行待办 5','多行待办 6','多行待办 7','多行待办 8','多行待办 9','多行待办 10')
+        if (($script:tasks[0..7].title -join '|') -ne ($expectedBatch -join '|') -or
+            $script:tasks[8].title -ne '快捷新增验收') { throw '多行编辑、排除或原子保存失败。' }
         $backup = Get-TaskBackup | ConvertTo-Json -Depth 6 | ConvertFrom-Json
-        if ((Get-TaskBackupPlan $backup).duplicates -ne $script:tasks.Count) { throw '正式包备份未完整保留当前待办。' }
+        $backupPlan = Get-TaskBackupPlan $backup
+        if ($backupPlan.duplicates -ne $script:tasks.Count) { throw '正式包备份未完整保留当前待办。' }
+        $receipt = [pscustomobject]@{ createdAt=[DateTimeOffset]::UtcNow.ToString('o'); rows=$backupPlan.skipped }
+        Save-Tasks $script:tasks $null -backupReceipt $receipt
+        if (@(Get-TaskBackupReceiptRows | Where-Object status -eq '跳过重复').Count -ne $script:tasks.Count) {
+            throw '恢复明细未记录跳过的重复项。'
+        }
+        $receiptTimer = [Windows.Threading.DispatcherTimer]::new()
+        $receiptTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+        $receiptTimer.Add_Tick({
+            param($sender,$e)
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '恢复明细' | Select-Object -First 1
+            if ($dialog) {
+                $sender.Stop()
+                $dialog.Tag.filter.SelectedItem = '跳过重复'
+                $items = $dialog.FindName('Choices')
+                $items.SelectedIndex = 0
+                $script:receiptSmokeOK = $items.Items.Count -gt 0 -and $dialog.Tag.detail.Text -match '跳过重复'
+                $dialog.Close()
+            }
+        })
+        $receiptTimer.Start()
+        try { Show-TaskBackupReceipt $main } finally { $receiptTimer.Stop() }
+        if (-not $script:receiptSmokeOK) { throw '恢复明细窗口的筛选或选中明细失败。' }
 
         if (-not ('SuishenSmoke.Message' -as [type])) {
             Add-Type -Namespace SuishenSmoke -Name Message -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);'

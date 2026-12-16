@@ -59,6 +59,7 @@ function Get-TaskBackupPlan($backup) {
     $newTasks = @()
     $duplicates = 0
     $conflicts = @()
+    $skipped = [Collections.Generic.List[object]]::new()
     foreach ($task in $backup.tasks) {
         $date = [DateTime]::MinValue
         if (-not (Test-BackupId $task.id) -or $seen.ContainsKey([string]$task.id) -or
@@ -83,7 +84,13 @@ function Get-TaskBackupPlan($backup) {
             if ($current.title -ceq $task.title -and [string]$current.notes -ceq $task.notes -and
                 [string]$current.dueDate -eq [string]$task.dueDate -and [bool]$current.completedAt -eq [bool]$task.completedAt -and
                 [int]$current.priority -eq $task.priority -and $(if ($current.repeat) { $current.repeat } else { 'none' }) -eq $task.repeat -and
-                [string]$currentList -ceq [string]$backupList) { $duplicates++ } else { $conflicts += $task.title }
+                [string]$currentList -ceq [string]$backupList) {
+                $duplicates++
+                $skipped.Add([pscustomobject]@{ id=$current.id; kind='task'; title=$task.title; outcome='duplicate' })
+            } else {
+                $conflicts += $task.title
+                $skipped.Add([pscustomobject]@{ id=$current.id; kind='task'; title=$task.title; outcome='conflict' })
+            }
             continue
         }
         $newTasks += [pscustomobject]@{
@@ -94,7 +101,7 @@ function Get-TaskBackupPlan($backup) {
     if ($existingLists.Count + $newLists.Count -gt 100 -or $script:tasks.Count + $newTasks.Count -gt 3000) {
         throw '恢复后将超过 100 个清单或 3000 条待办。'
     }
-    [pscustomobject]@{ lists=$newLists; tasks=$newTasks; duplicates=$duplicates; conflicts=$conflicts }
+    [pscustomobject]@{ lists=$newLists; tasks=$newTasks; duplicates=$duplicates; conflicts=$conflicts; skipped=$skipped.ToArray() }
 }
 
 function Export-TaskBackup($owner) {
@@ -118,11 +125,7 @@ function Import-TaskBackup($owner) {
         $plan = Get-TaskBackupPlan $backup
         $details = "新增 $($plan.lists.Count) 个清单、$($plan.tasks.Count) 条待办。`n跳过重复 $($plan.duplicates) 条、保留当前冲突 $($plan.conflicts.Count) 条。"
         if ($plan.conflicts.Count) { $details += "`n冲突示例：" + (($plan.conflicts | Select-Object -First 5) -join '、') }
-        if (-not $plan.lists.Count -and -not $plan.tasks.Count) {
-            [void][Windows.MessageBox]::Show($owner,$details,'备份预览')
-            return
-        }
-        if ([Windows.MessageBox]::Show($owner,$details,'确认恢复备份','YesNo','Question') -ne 'Yes') { return }
+        if ([Windows.MessageBox]::Show($owner,$details,'确认恢复并记录结果','YesNo','Question') -ne 'Yes') { return }
         $fresh = Get-TaskBackupPlan $backup
         if (($plan | ConvertTo-Json -Depth 6 -Compress) -cne ($fresh | ConvertTo-Json -Depth 6 -Compress)) { throw '待办已发生变化，请重新预览。' }
         $ops = @(
@@ -132,8 +135,132 @@ function Import-TaskBackup($owner) {
                 New-SyncOperation 'POST' '/v1/tasks/merge' @{ tasks=@($plan.tasks[$i..$stop]) }
             }
         )
-        Save-Tasks (@($plan.tasks)+$script:tasks) $ops (@($script:lists | Where-Object { $_ })+@($plan.lists))
+        $rows = @(
+            foreach ($list in $plan.lists) { [pscustomobject]@{ id=$list.id; kind='list'; title=$list.name; outcome='added' } }
+            foreach ($task in $plan.tasks) { [pscustomobject]@{ id=$task.id; kind='task'; title=$task.title; listId=$task.listId; outcome='added' } }
+            $plan.skipped
+        )
+        $receipt = [pscustomobject]@{ createdAt=[DateTimeOffset]::UtcNow.ToString('o'); rows=$rows }
+        Save-Tasks (@($plan.tasks)+$script:tasks) $ops (@($script:lists | Where-Object { $_ })+@($plan.lists)) -backupReceipt $receipt
         Refresh-Views
-        [void][Windows.MessageBox]::Show($owner,'恢复内容已保存到本机。','随身待办')
+        Show-TaskBackupReceipt $owner
     } catch { [void][Windows.MessageBox]::Show($owner,('恢复未完成。' + $_.Exception.Message),'随身待办') }
+}
+
+function Get-TaskBackupReceiptRows {
+    if (-not $script:backupReceipt) { return }
+    $queued = @{}
+    $rejected = @{}
+    foreach ($operation in @($script:syncState.pending | Where-Object { $_ })) {
+        if ($operation.path -notin @('/v1/tasks/merge','/v1/lists')) { continue }
+        foreach ($key in (Get-SyncOperationKeys $operation).targets) {
+            $queued[$key] = $true
+            if ($operation.failedStatus) { $rejected[$key] = [int]$operation.failedStatus }
+        }
+    }
+    $cloudTasks = @{}
+    $cloudLists = @{}
+    $snapshot = $script:backupCloudSnapshot
+    $hasSnapshot = $null -ne $snapshot -or $null -ne $script:syncState.revision
+    $knownTasks = if ($snapshot) { $snapshot.tasks } elseif ($hasSnapshot) { $script:syncState.tasks }
+    $knownLists = if ($snapshot) { $snapshot.lists } elseif ($hasSnapshot) { $script:syncState.lists }
+    foreach ($task in $knownTasks) { if ($task) { $cloudTasks[[string]$task.id] = $true } }
+    foreach ($list in $knownLists) { if ($list) { $cloudLists[[string]$list.id] = $true } }
+    $seen = $script:backupCloudSeen
+    $peer = $snapshot -and $seen -and $seen.revision -eq $snapshot.revision -and
+        $null -ne $seen.harmony -and $seen.harmony.revision -eq $snapshot.revision
+    foreach ($row in $script:backupReceipt.rows) {
+        $key = $row.kind + ':' + $row.id
+        $dependency = 'list:' + $row.listId
+        $note = ''
+        $status = switch ($row.outcome) {
+            'duplicate' { '跳过重复' }
+            'conflict' { '保留冲突' }
+            default {
+                if (-not $script:syncState) { '仅存本机' }
+                elseif ($rejected.ContainsKey($key)) { $note = "云端拒绝此项（$($rejected[$key])）"; '同步失败' }
+                elseif ($row.listId -and $rejected.ContainsKey($dependency)) {
+                    $note = '所属清单恢复失败，请在处理同步失败中核对清单。'; '同步失败'
+                } elseif ($queued.ContainsKey($key)) { '待上传' }
+                elseif (($row.kind -eq 'task' -and $cloudTasks.ContainsKey([string]$row.id)) -or
+                    ($row.kind -eq 'list' -and $cloudLists.ContainsKey([string]$row.id))) {
+                    if ($peer) { '鸿蒙已确认' } else { '云端已接收' }
+                } elseif ($hasSnapshot) { $note = '最近一次云端清单中未找到此项。'; '待核对' }
+                else { '待云端核对' }
+            }
+        }
+        [pscustomobject]@{ source=$row; status=$status; note=$note }
+    }
+}
+
+function Update-TaskBackupReceiptView($window) {
+    $view = $window.Tag
+    if ($view.receipt -ne $script:backupReceipt) { $window.Close(); return }
+    $rows = @(Get-TaskBackupReceiptRows)
+    $added = @($rows | Where-Object { $_.source.outcome -eq 'added' }).Count
+    $duplicate = @($rows | Where-Object status -eq '跳过重复').Count
+    $conflict = @($rows | Where-Object status -eq '保留冲突').Count
+    $pending = @($rows | Where-Object status -eq '待上传').Count
+    $failed = @($rows | Where-Object status -eq '同步失败').Count
+    $window.FindName('Description').Text = "新增 $added 项 · 重复 $duplicate 项 · 冲突 $conflict 项 · 待上传 $pending 项 · 失败 $failed 项"
+    $filter = [string]$view.filter.SelectedItem
+    $items = if ($filter -eq '全部') { @($rows) } elseif ($filter -eq '新增') {
+        @($rows | Where-Object { $_.source.outcome -eq 'added' })
+    } else { @($rows | Where-Object status -eq $filter) }
+    $signature = ($items | ForEach-Object { $_.source.id + ':' + $_.source.outcome + ':' + $_.status + ':' + $_.note }) -join '|'
+    if ($view.filterKey -eq $filter -and $view.signature -eq $signature) { return }
+    $view.signature = $signature
+    $view.filterKey = $filter
+    $choices = $window.FindName('Choices')
+    $choices.Items.Clear()
+    foreach ($item in $items) {
+        $entry = [Windows.Controls.ListBoxItem]::new()
+        $entry.Tag = $item
+        $kind = if ($item.source.kind -eq 'list') { '清单' } else { '待办' }
+        $entry.Content = "$($item.status) · $kind · $($item.source.title)"
+        [void]$choices.Items.Add($entry)
+    }
+    $view.detail.Text = if ($items.Count) { '选择一项查看明细。' } else { '此分类没有记录。' }
+}
+
+function Show-TaskBackupReceipt($owner) {
+    if (-not $script:backupReceipt) {
+        [void][Windows.MessageBox]::Show($owner,'当前清单还没有恢复记录。','恢复明细')
+        return
+    }
+    $window = New-TaskBatchDialog '恢复明细' '' @() $false $owner
+    $panel = $window.Content
+    $filter = [Windows.Controls.ComboBox]::new()
+    $filter.ItemsSource = @('全部','新增','跳过重复','保留冲突','待上传','同步失败','云端已接收','鸿蒙已确认','待核对','待云端核对','仅存本机')
+    $filter.SelectedIndex = 0
+    [Windows.Automation.AutomationProperties]::SetName($filter,'筛选恢复明细')
+    [Windows.Controls.DockPanel]::SetDock($filter,'Top')
+    $panel.Children.Insert(1,$filter)
+    $detail = [Windows.Controls.TextBlock]::new()
+    $detail.TextWrapping = 'Wrap'
+    $detail.Margin = [Windows.Thickness]::new(0,8,0,0)
+    [Windows.Controls.DockPanel]::SetDock($detail,'Bottom')
+    $panel.Children.Insert(3,$detail)
+    $window.Tag = @{ receipt=$script:backupReceipt; filter=$filter; detail=$detail; filterKey=''; signature='' }
+    $filter.Add_SelectionChanged({ param($sender,$e) Update-TaskBackupReceiptView ([Windows.Window]::GetWindow($sender)) })
+    $window.FindName('Choices').Add_SelectionChanged({
+        param($sender,$e)
+        $current = $sender.SelectedItem.Tag
+        if (-not $current) { return }
+        $view = [Windows.Window]::GetWindow($sender).Tag
+        $task = if ($current.source.kind -eq 'task') { Find-Task $current.source.id }
+        $due = if ($task.dueDate) { " · 到期 $($task.dueDate)" } else { '' }
+        $title = if ($task) { $task.title } else { $current.source.title }
+        $view.detail.Text = "$title$due · $($current.status)" + $(if ($current.note) { "`n" + $current.note })
+    })
+    $close = Add-TaskBatchButton $window '关闭' 'close'
+    $close.IsCancel = $true
+    $close.Add_Click({ param($sender,$e) [Windows.Window]::GetWindow($sender).Close() })
+    Update-TaskBackupReceiptView $window
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromSeconds(1)
+    $timer.Tag = $window
+    $timer.Add_Tick({ param($sender,$e) Update-TaskBackupReceiptView $sender.Tag })
+    $timer.Start()
+    try { [void]$window.ShowDialog() } finally { $timer.Stop() }
 }

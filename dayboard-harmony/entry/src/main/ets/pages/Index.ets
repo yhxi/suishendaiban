@@ -5,7 +5,7 @@ import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_RE
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
-import { DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
+import { BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
@@ -35,6 +35,9 @@ struct Index {
   @State private tasks: Todo[] = [];
   @State private backupMessage: string = '';
   @State private backupPlan: BackupPlan | null = null;
+  @State private backupRows: BackupReceiptRow[] = [];
+  @State private backupFilter: string = '全部';
+  @State private backupDetail: string = '';
   private backupDocument: BackupDocument | null = null;
   private editingFailure: FailedTaskChange | null = null;
   @State private bulkOpen: boolean = false;
@@ -128,6 +131,7 @@ struct Index {
   @State private editorReminder: string = '';
   @State private pickerReminder: boolean = false;
   @State private reminderMessage: string = '';
+  @State private reminderTimes: Record<string, number> = {};
   @State private username: string = '';
   @State private password: string = '';
   @State private signedIn: boolean = false;
@@ -282,6 +286,7 @@ struct Index {
     }
     else if (this.syncFailures.length > 0) { this.syncFailures = []; this.syncExpanded = false; }
     this.lastSyncAt = store.lastSyncAt;
+    if (this.screen === AppSection.Backup) { this.backupRows = store.backupReceiptRows(this.syncState); }
     const wasReady = this.ready;
     this.ready = true;
     if (changed || !wasReady) { this.updateWidget(); }
@@ -310,11 +315,69 @@ struct Index {
   private reconcileReminders(): void {
     const reminders = this.reminders;
     if (!reminders || this.reminderApplying || !this.signedIn) { return; }
-    reminders.reconcileAll(this.tasks).catch((error: Error) => {
+    this.updateReminderTimes(reminders);
+    reminders.reconcileAll(this.tasks).then(() => { this.updateReminderTimes(reminders); }).catch((error: Error) => {
       if (this.reminders === reminders) {
         this.reminderMessage = error.message || '无法更新系统日历提醒。';
       }
     });
+  }
+
+  private updateReminderTimes(reminders: LocalReminders): void {
+    if (this.reminders !== reminders) { return; }
+    const future: Record<string, number> = {};
+    const now = Date.now();
+    for (const task of this.tasks) {
+      if (!task.completedAt && task.dueDate) {
+        const at = reminders.nextReminderFor(task.id, now);
+        if (at > 0) { future[task.id] = at; }
+      }
+    }
+    if (JSON.stringify(future) !== JSON.stringify(this.reminderTimes)) { this.reminderTimes = future; }
+  }
+
+  private reminderCaption(task: Todo): string {
+    const timestamp = this.reminderTimes[task.id] ?? 0;
+    if (timestamp <= this.upcomingNow) { return ''; }
+    const time = new Date(timestamp);
+    const date = dateKey(time);
+    const next = fromDateKey(this.today);
+    next.setDate(next.getDate() + 1);
+    const day = date === this.today ? (time.getHours() >= 18 ? '今晚' : '今天') :
+      date === dateKey(next) ? '明天' : date;
+    return day + ' ' + time.getHours().toString().padStart(2,'0') + ':' +
+      time.getMinutes().toString().padStart(2,'0') + ' 提醒';
+  }
+
+  private async adjustTaskReminder(task: Todo, choice: number): Promise<void> {
+    const reminders = this.reminders;
+    const current = this.tasks.find((item: Todo) => item.id === task.id);
+    if (!reminders || this.busy || !current?.dueDate || current.completedAt) { return; }
+    this.busy = true;
+    try {
+      if (choice < 0) {
+        await reminders.clear(task.id);
+        this.reminderMessage = '已取消此待办的提醒。';
+      } else {
+        await reminders.snooze(task.id, current.title, current.dueDate, choice);
+        this.reminderMessage = '已调整此待办的提醒。';
+      }
+      this.updateReminderTimes(reminders);
+    } catch (error) {
+      this.reminderMessage = (error as Error).message || '未能修改提醒。';
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  @Builder
+  private reminderActions(task: Todo) {
+    Menu() {
+      MenuItem({ content: '10 分钟后提醒' }).onClick(() => { this.adjustTaskReminder(task, 0); })
+      MenuItem({ content: '1 小时后提醒' }).onClick(() => { this.adjustTaskReminder(task, 1); })
+      MenuItem({ content: '今晚 21:00 提醒' }).onClick(() => { this.adjustTaskReminder(task, 2); })
+      MenuItem({ content: '取消提醒' }).onClick(() => { this.adjustTaskReminder(task, -1); })
+    }
   }
 
   private async refresh(manual: boolean = false): Promise<void> {
@@ -406,6 +469,7 @@ struct Index {
     this.store = null;
     this.reminders = null;
     this.reminderMessage = '';
+    this.reminderTimes = {};
     this.loading = null;
     this.signedIn = false;
     this.ready = false;
@@ -442,6 +506,8 @@ struct Index {
     this.syncFailures = [];
     this.backupPlan = null;
     this.backupDocument = null;
+    this.backupRows = [];
+    this.backupDetail = '';
     this.backupMessage = '';
     this.syncAuthRequired = false;
     this.uploadError = '';
@@ -651,6 +717,7 @@ struct Index {
     try {
       await reminders.snooze(task.id, task.title, due, choice);
       this.snoozeMessage = '暂缓提醒至 ' + new Date(reminders.snoozeFor(task.id)).toLocaleString();
+      this.updateReminderTimes(reminders);
     } catch (error) {
       this.snoozeMessage = (error as Error).message || '无法暂缓提醒。';
     } finally {
@@ -784,7 +851,42 @@ struct Index {
     this.openEditor(task);
     this.editingFailure = failure;
     if (this.editorList && !this.lists.some((list: TodoList) => list.id === this.editorList)) { this.editorList = ''; }
-    this.editorError = '保存后会更新这次失败的同步操作。';
+    const field = this.syncFieldLabel(failure.field ?? '');
+    this.editorError = field ? '请检查「' + field + '」后保存。' : '保存后会更新这次失败的同步操作。';
+    if (failure.field === 'dueDate') { this.showDatePicker = true; }
+    const id = failure.field === 'missing-list' ? 'listId' : failure.field ?? '';
+    if (field) {
+      setTimeout(() => {
+        if (this.editorOpen && this.editingFailure === failure) {
+          this.getUIContext().getFocusController().requestFocus('repair-' + id);
+        }
+      }, 100);
+    }
+  }
+
+  private syncFieldLabel(field: string): string {
+    switch (field) {
+      case 'title': return '标题';
+      case 'notes': return '备注';
+      case 'dueDate': return '到期日期';
+      case 'priority': return '优先级';
+      case 'repeat': return '重复频率';
+      case 'missing-list':
+      case 'listId': return '所属清单';
+      default: return '';
+    }
+  }
+
+  private retryUncategorized(failure: FailedTaskChange): void {
+    const store = this.store;
+    if (!store || this.busy) { return; }
+    try {
+      store.retryWithoutList(failure);
+      this.display(store);
+      this.refresh(true);
+    } catch (error) {
+      this.uploadError = (error as Error).message || '无法修改所属清单。';
+    }
   }
 
   private retryTaskSync(failure?: FailedTaskChange): void {
@@ -836,14 +938,21 @@ struct Index {
       if (this.syncExpanded && this.failed > 0) {
         ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
           Row({ space: 5 }) {
-            Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' + syncFailureAdvice(failure.status))
+            Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
+              (failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
+              '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
               .fontSize(12).fontColor('#773D2D').layoutWeight(1).maxLines(4)
             if ((failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
               Button('修改', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
                 .onClick(() => { this.editFailedTask(failure); })
             }
-            Button('重试此项', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
-              .onClick(() => { this.retryTaskSync(failure); })
+            if (failure.missingList && (failure.kind === 'add' || failure.kind === 'edit')) {
+              Button('改为未分类并重试', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+                .onClick(() => { this.retryUncategorized(failure); })
+            } else {
+              Button('重试此项', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+                .onClick(() => { this.retryTaskSync(failure); })
+            }
           }.width('100%')
         }, (failure: FailedTaskChange) => failure.taskId + ':' + failure.time + ':' + failure.kind)
         if (this.failed > 5) {
@@ -1051,36 +1160,43 @@ struct Index {
           if (checked !== !!task.completedAt) { this.setDone(task); }
         })
       Column({ space: 5 }) {
-        Row({ space: 6 }) {
-          if (task.priority > 0 && !task.completedAt) {
-            Text(task.priority === 2 ? '紧急' : '重要').fontSize(10).fontWeight(FontWeight.Medium)
-              .fontColor(task.priority === 2 ? '#9A3C2A' : '#765124')
-              .backgroundColor(task.priority === 2 ? '#F8E6DF' : '#F4EBDA')
-              .borderRadius(5).padding({ left: 5, right: 5, top: 2, bottom: 2 })
+        Column({ space: 5 }) {
+          Row({ space: 6 }) {
+            if (task.priority > 0 && !task.completedAt) {
+              Text(task.priority === 2 ? '紧急' : '重要').fontSize(10).fontWeight(FontWeight.Medium)
+                .fontColor(task.priority === 2 ? '#9A3C2A' : '#765124')
+                .backgroundColor(task.priority === 2 ? '#F8E6DF' : '#F4EBDA')
+                .borderRadius(5).padding({ left: 5, right: 5, top: 2, bottom: 2 })
+            }
+            Text(task.title).fontSize(16).fontWeight(FontWeight.Medium)
+              .fontColor(task.completedAt ? '#64776D' : '#17392D').layoutWeight(1).maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
+            Text('›').fontSize(22).fontColor('#658073')
+          }.width('100%')
+          if (task.dueDate) {
+            Text(dueLabel(task, this.today)).fontSize(12)
+              .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
           }
-          Text(task.title).fontSize(16).fontWeight(FontWeight.Medium)
-            .fontColor(task.completedAt ? '#64776D' : '#17392D').layoutWeight(1).maxLines(3)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
-          Text('›').fontSize(22).fontColor('#658073')
-        }.width('100%')
-        if (task.dueDate) {
-          Text(dueLabel(task, this.today)).fontSize(12)
-            .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
-        }
-        if (task.listId || (task.repeat && task.repeat !== 'none')) {
-          Text((task.listId ? this.listName(task.listId) : '') +
-            (task.repeat && task.repeat !== 'none' ? (task.listId ? ' · ' : '') + '重复待办' : ''))
-            .fontSize(11).fontColor('#526F60').maxLines(1)
-        }
-        if (task.notes) {
-          Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (task.listId || (task.repeat && task.repeat !== 'none')) {
+            Text((task.listId ? this.listName(task.listId) : '') +
+              (task.repeat && task.repeat !== 'none' ? (task.listId ? ' · ' : '') + '重复待办' : ''))
+              .fontSize(11).fontColor('#526F60').maxLines(1)
+          }
+          if (task.notes) {
+            Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.alignItems(HorizontalAlign.Start).width('100%')
+          .onClick(() => { this.openEditor(task); })
+          .bindContextMenu(() => { this.taskActions(task); }, ResponseType.LongPress)
+        if (this.page === '清单' && this.reminderCaption(task)) {
+          Button(this.reminderCaption(task), { type: ButtonType.Normal }).height(29).fontSize(11)
+            .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+            .bindMenu(() => { this.reminderActions(task); })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         .padding({ top: 12, bottom: 12, right: 13 })
-        .onClick(() => { this.openEditor(task); })
-        .bindContextMenu(() => { this.taskActions(task); }, ResponseType.LongPress)
       if (this.page === '清单' && !task.completedAt && task.dueDate && task.dueDate <= this.today) {
         Button('改到明天', { type: ButtonType.Normal }).height(38).fontSize(11).margin({ right: 8 })
           .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
@@ -1495,7 +1611,13 @@ struct Index {
         Text('›').fontSize(25).fontColor('#658073')
       }.width('100%').padding({ left: 15, right: 15, top: 13, bottom: 13 })
     }.width('100%').borderRadius(12).backgroundColor('#FFFFFF').padding(0)
-      .onClick(() => { if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); } else { this.screen = target; } })
+      .onClick(() => {
+        if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); }
+        else {
+          this.screen = target;
+          if (target === AppSection.Backup) { this.backupRows = this.store?.backupReceiptRows(this.syncState) ?? []; }
+        }
+      })
   }
 
   private updateCalendarSettings(): void {
@@ -2145,16 +2267,16 @@ struct Index {
           this.focusPanel(this.original)
         }
         Text('标题').fontSize(13).fontColor('#526F60').width('100%')
-        TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).maxLength(160).height(46)
+        TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).id('repair-title').maxLength(160).height(46)
           .onChange((value: string) => { this.editorTitle = value; })
         Text('备注').fontSize(13).fontColor('#526F60').width('100%')
-        TextArea({ placeholder: '补充细节', text: this.editorNotes }).maxLength(1000).height(90)
+        TextArea({ placeholder: '补充细节', text: this.editorNotes }).id('repair-notes').maxLength(1000).height(90)
           .onChange((value: string) => { this.editorNotes = value; })
         if (this.listSupport) {
           Text('所属清单 · ' + this.listName(this.editorList)).fontSize(13).fontColor('#526F60').width('100%')
           Scroll() {
             Row({ space: 7 }) {
-              Button('未分类', { type: ButtonType.Normal }).height(34)
+              Button('未分类', { type: ButtonType.Normal }).id('repair-listId').height(34)
                 .backgroundColor(!this.editorList ? '#21614E' : '#EAF1E9')
                 .fontColor(!this.editorList ? '#FFFFFF' : '#21614E')
                 .onClick(() => { this.editorList = ''; })
@@ -2169,7 +2291,7 @@ struct Index {
           Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
           Row({ space: 5 }) {
             ForEach(['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
-              Button(label, { type: ButtonType.Normal }).height(34).layoutWeight(1).fontSize(12)
+              Button(label, { type: ButtonType.Normal }).id(index === 0 ? 'repair-repeat' : 'repeat-' + index).height(34).layoutWeight(1).fontSize(12)
                 .backgroundColor(this.editorRepeat === this.repeatAt(index) ? '#21614E' : '#EAF1E9')
                 .fontColor(this.editorRepeat === this.repeatAt(index) ? '#FFFFFF' : '#21614E')
                 .onClick(() => { this.editorRepeat = this.repeatAt(index); })
@@ -2179,7 +2301,7 @@ struct Index {
         Text('优先级').fontSize(13).fontColor('#526F60').width('100%')
         Row({ space: 7 }) {
           ForEach(['普通', '重要', '紧急'], (label: string, index: number) => {
-            Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(38).borderRadius(9)
+            Button(label, { type: ButtonType.Normal }).id(index === 0 ? 'repair-priority' : 'priority-' + index).layoutWeight(1).height(38).borderRadius(9)
               .fontColor(this.editorPriority === index ? '#FFFFFF' : '#21614E')
               .backgroundColor(this.editorPriority === index ? '#21614E' : '#EAF1E9')
               .onClick(() => { this.editorPriority = index; })
@@ -2187,7 +2309,7 @@ struct Index {
         }.width('100%')
         Row({ space: 8 }) {
           Text('到期日期').fontSize(13).fontColor('#526F60').layoutWeight(1)
-          Button(this.editorDate || '选择日期', { type: ButtonType.Normal }).height(36).borderRadius(9)
+          Button(this.editorDate || '选择日期', { type: ButtonType.Normal }).id('repair-dueDate').height(36).borderRadius(9)
             .fontColor('#21614E').backgroundColor('#EAF1E9')
             .onClick(() => {
               if (!this.showDatePicker && !this.editorDate) { this.editorDate = this.today; }
@@ -2603,11 +2725,13 @@ struct Index {
         this.backupMessage = '待办已发生变化，请核对新的预览。';
         return;
       }
-      if (!current.lists.length && !current.tasks.length) { return; }
-      store.importBackup(current.lists, current.tasks);
+      store.importBackup(current.lists, current.tasks, current.skipped);
+      this.backupFilter = '全部';
+      this.backupDetail = '';
       this.backupPlan = null;
       this.backupDocument = null;
-      this.backupMessage = '恢复内容已保存到本机，将同步到当前账号。';
+      this.backupMessage = current.lists.length || current.tasks.length ?
+        '恢复内容已保存到本机，可在明细核对同步进度。' : '本次未新增项目，可在明细查看重复和冲突。';
       this.display(store);
       this.refresh();
     } catch (error) {
@@ -2633,14 +2757,59 @@ struct Index {
           Text('冲突示例：' + this.backupPlan.conflicts.slice(0, 5).join('、'))
             .fontSize(13).fontColor('#773D2D').width('100%')
         }
-        Button('确认恢复').width('100%').backgroundColor('#21614E')
-          .enabled(!this.busy && (this.backupPlan.lists.length > 0 || this.backupPlan.tasks.length > 0))
+        Button('确认并记录恢复结果').width('100%').backgroundColor('#21614E').enabled(!this.busy)
           .onClick(() => { this.confirmBackup(); })
       }
       if (this.backupMessage) {
         Text(this.backupMessage).fontSize(13).fontColor('#526F60').width('100%')
       }
-    }.width('100%').padding(12).backgroundColor('#FFFFFF').borderRadius(12)
+      if (!this.backupPlan && this.backupRows.length) {
+        Text('上次恢复明细').fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        Text('新增 ' + this.backupCount('新增') + ' · 重复 ' + this.backupCount('跳过重复') +
+          ' · 冲突 ' + this.backupCount('保留冲突') + ' · 待上传 ' + this.backupCount('待上传') + ' · 失败 ' + this.backupCount('同步失败'))
+          .fontSize(12).fontColor('#526F60').width('100%')
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(['全部','新增','跳过重复','保留冲突','待上传','同步失败','云端已接收','Windows 已确认','待核对'], (label: string) => {
+              Button(label, { type: ButtonType.Normal }).height(32).fontSize(11)
+                .backgroundColor(this.backupFilter === label ? '#21614E' : '#EAF1E9')
+                .fontColor(this.backupFilter === label ? '#FFFFFF' : '#21614E')
+                .onClick(() => { this.backupFilter = label; this.backupDetail = ''; })
+            }, (label: string) => label)
+          }
+        }.scrollable(ScrollDirection.Horizontal).width('100%')
+        if (this.backupDetail) {
+          Text(this.backupDetail).fontSize(13).fontColor('#526F60').width('100%').maxLines(4)
+        }
+        List({ space: 4 }) {
+          Repeat<BackupReceiptRow>(this.filteredBackupRows())
+            .each((entry: RepeatItem<BackupReceiptRow>) => {
+              ListItem() {
+                Button(entry.item.status + ' · ' + (entry.item.entry.kind === 'list' ? '清单 · ' : '待办 · ') +
+                  entry.item.entry.title, { type: ButtonType.Normal })
+                  .width('100%').fontSize(12).fontColor('#214839').backgroundColor('#F2F7F3')
+                  .onClick(() => { this.selectBackupRow(entry.item); })
+              }
+            }).key((row: BackupReceiptRow) => row.entry.kind + ':' + row.entry.id + ':' + row.entry.outcome).virtualScroll()
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+      }
+    }.width('100%').layoutWeight(1).padding(12).backgroundColor('#FFFFFF').borderRadius(12)
+  }
+
+  private backupCount(status: string): string {
+    return this.backupRows.filter((row: BackupReceiptRow) =>
+      status === '新增' ? row.entry.outcome === 'added' : row.status === status).length.toString();
+  }
+
+  private filteredBackupRows(): BackupReceiptRow[] {
+    return this.backupRows.filter((row: BackupReceiptRow) => this.backupFilter === '全部' ||
+      (this.backupFilter === '新增' ? row.entry.outcome === 'added' : row.status === this.backupFilter));
+  }
+
+  private selectBackupRow(row: BackupReceiptRow): void {
+    const task = row.entry.kind === 'task' ? this.tasks.find((item: Todo) => item.id === row.entry.id) : undefined;
+    this.backupDetail = (task?.title ?? row.entry.title) + (task?.dueDate ? ' · 到期 ' + task.dueDate : '') + ' · ' + row.status +
+      (row.note ? '\n' + row.note : '');
   }
 
   @Builder

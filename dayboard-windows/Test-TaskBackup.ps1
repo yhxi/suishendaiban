@@ -21,4 +21,22 @@ $script:tasks=$plan.tasks;$script:lists=$plan.lists
 if ((Get-TaskBackupPlan $backup).duplicates -ne 1) { throw 'Repeated import created a second task' }
 $backup.tasks[0].dueDate='2026-02-30'
 try { $null=Get-TaskBackupPlan $backup; throw 'Accepted invalid date' } catch { if ($_.Exception.Message -eq 'Accepted invalid date') { throw } }
-'PASS: backup format, stable cross-platform IDs, list mapping, idempotence, conflict preservation and validation.'
+$script:backupReceipt = [pscustomobject]@{rows=@(
+    [pscustomobject]@{id=$plan.tasks[0].id; kind='task'; title='Added'; listId=$plan.lists[0].id; outcome='added'},
+    [pscustomobject]@{id=$taskId; kind='task'; title='Duplicate'; outcome='duplicate'},
+    [pscustomobject]@{id=$taskId; kind='task'; title='Conflict'; outcome='conflict'}
+)}
+. ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CloudTasks.ps1'))))
+$merge = New-SyncOperation 'POST' '/v1/tasks/merge' @{tasks=$plan.tasks}
+$listOp = New-SyncOperation 'POST' '/v1/lists' @{id=$plan.lists[0].id;name='Work'}
+$script:syncState = @{ pending=@($listOp,$merge); revision=$null }
+$rows = @(Get-TaskBackupReceiptRows)
+if (($rows.status -join '|') -ne '待上传|跳过重复|保留冲突') { throw 'Offline restore classification failed' }
+$listOp | Add-Member -NotePropertyName failedStatus -NotePropertyValue 409
+if ((Get-TaskBackupReceiptRows | Select-Object -First 1).status -ne '同步失败') { throw 'Blocked list not reported' }
+$script:syncState.pending=@()
+$script:backupCloudSnapshot=[pscustomobject]@{ revision=42; tasks=$plan.tasks; lists=$plan.lists }
+if ((Get-TaskBackupReceiptRows | Select-Object -First 1).status -ne '云端已接收') { throw 'Cloud state not confirmed' }
+$script:backupCloudSeen=[pscustomobject]@{ revision=42; harmony=@{ revision=42 } }
+if ((Get-TaskBackupReceiptRows | Select-Object -First 1).status -ne '鸿蒙已确认') { throw 'Peer acknowledgement not confirmed' }
+'PASS: backup identity, idempotence, conflict preservation, validation, offline/rejected/received/acknowledged restore rows.'

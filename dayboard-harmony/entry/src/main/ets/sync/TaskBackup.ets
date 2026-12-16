@@ -12,7 +12,16 @@ export interface BackupDocument {
   tasks: Todo[];
 }
 
+export interface BackupReceiptEntry {
+  id: string;
+  kind: 'task' | 'list';
+  title: string;
+  outcome: 'added' | 'duplicate' | 'conflict';
+  listId?: string | null;
+}
+
 export interface BackupPlan {
+  skipped: BackupReceiptEntry[];
   lists: TodoList[];
   tasks: Todo[];
   duplicates: number;
@@ -60,7 +69,7 @@ export function planBackup(backup: BackupDocument, tasks: Todo[], lists: TodoLis
     !Array.isArray(backup.lists) || !Array.isArray(backup.tasks) || backup.lists.length > 100 || backup.tasks.length > 3000) {
     throw new Error('备份格式或版本无效。');
   }
-  const plan: BackupPlan = { lists: [], tasks: [], duplicates: 0, conflicts: [] };
+  const plan: BackupPlan = { lists: [], tasks: [], duplicates: 0, conflicts: [], skipped: [] };
   const mapped = new Map<string, TodoList>();
   const source = new Map<string, TodoList>();
   const destination = new Map<string, TodoList>();
@@ -105,8 +114,10 @@ export function planBackup(backup: BackupDocument, tasks: Todo[], lists: TodoLis
         !!current.completedAt === !!task.completedAt && current.priority === task.priority &&
         (current.repeat ?? 'none') === task.repeat && currentList === backupList) {
         plan.duplicates++;
+        plan.skipped.push({ id: current.id, kind: 'task', title: task.title, outcome: 'duplicate' });
       } else {
         plan.conflicts.push(task.title);
+        plan.skipped.push({ id: current.id, kind: 'task', title: task.title, outcome: 'conflict' });
       }
     } else {
       plan.tasks.push(copyTask(task, restoredId, list?.id ?? null));

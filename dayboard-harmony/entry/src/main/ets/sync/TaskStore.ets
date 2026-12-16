@@ -1,7 +1,8 @@
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { Snapshot, Todo, TaskFields, TodoList } from './Cloud';
+import { Snapshot, SyncState, Todo, TaskFields, TodoList } from './Cloud';
+import type { BackupReceiptEntry } from './TaskBackup';
 import { bulkCandidates, validBulkDate } from './BulkReschedule';
 
 export interface PendingChange {
@@ -13,6 +14,7 @@ export interface PendingChange {
   restored?: Todo;
   imported?: Todo[];
   rejectionStatus?: number;
+  rejectionField?: string;
 }
 
 export interface FailedTaskChange {
@@ -21,6 +23,8 @@ export interface FailedTaskChange {
   kind: string;
   status: number;
   time: string;
+  field?: string;
+  missingList?: boolean;
 }
 
 export const DELETED_TASK_RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
@@ -28,6 +32,12 @@ export const DELETED_TASK_RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
 export interface DeletedTask {
   task: Todo;
   deletedAt: number;
+}
+
+export interface BackupReceiptRow {
+  entry: BackupReceiptEntry;
+  status: string;
+  note: string;
 }
 
 interface TaskDocument {
@@ -38,6 +48,7 @@ interface TaskDocument {
   lastSyncAt?: string;
   revision?: number;
   deleted?: DeletedTask[];
+  backupReceipt?: BackupReceiptEntry[];
 }
 
 export class TaskStore {
@@ -99,7 +110,9 @@ export class TaskStore {
         const initial = this.document.pending.find((row: PendingChange) => row.taskId === change.taskId && !!row.fields.title);
         return {
           taskId: change.taskId, title: change.fields.title ?? change.restored?.title ?? task?.title ??
-            initial?.fields.title ?? '本机待办', kind: change.kind, status: change.rejectionStatus ?? 400, time: change.time
+            initial?.fields.title ?? '本机待办', kind: change.kind, status: change.rejectionStatus ?? 400, time: change.time,
+          field: change.rejectionField, missingList: !!change.fields.listId && (change.rejectionField === 'missing-list' ||
+            (this.listSupport && !this.lists.some((list: TodoList) => list.id === change.fields.listId)))
         };
       });
   }
@@ -123,19 +136,28 @@ export class TaskStore {
     return undefined;
   }
 
-  reject(change: PendingChange, status: number): void {
+  reject(change: PendingChange, status: number, field?: string): void {
     if (this.next() !== change) {
       throw new Error('Queue changed');
     }
     const rejected: PendingChange = {
       kind: change.kind, taskId: change.taskId, time: change.time, fields: change.fields,
-      completed: change.completed, restored: change.restored, imported: change.imported, rejectionStatus: status
+      completed: change.completed, restored: change.restored, imported: change.imported, rejectionStatus: status, rejectionField: field
     };
     const pending = this.document.pending.map((item: PendingChange) => item === change ? rejected : item);
     this.persist(this.document.tasks, pending);
   }
 
-  retryFailed(failure?: FailedTaskChange, fields?: TaskFields): void {
+  retryWithoutList(failure: FailedTaskChange): void {
+    const current = this.failedDetails().find((item: FailedTaskChange) =>
+      item.taskId === failure.taskId && item.kind === failure.kind && item.time === failure.time);
+    if (!current?.missingList || (current.kind !== 'add' && current.kind !== 'edit')) {
+      throw new Error('该同步项的清单状态已变化。');
+    }
+    this.retryFailed(current, { listId: null }, true);
+  }
+
+  retryFailed(failure?: FailedTaskChange, fields?: TaskFields, clearList: boolean = false): void {
     let changed = false;
     const pending: PendingChange[] = [];
     for (const change of this.document.pending) {
@@ -158,8 +180,12 @@ export class TaskStore {
       if (change.rejectionStatus !== undefined && (!failure || (!changed && change.taskId === failure.taskId &&
         change.kind === failure.kind && change.time === failure.time))) {
         changed = true;
+        const replacement: TaskFields = clearList ? {
+          title: change.fields.title, notes: change.fields.notes, dueDate: change.fields.dueDate,
+          priority: change.fields.priority, repeat: change.fields.repeat, listId: null
+        } : fields ?? change.fields;
         pending.push({
-          kind: change.kind, taskId: change.taskId, time: change.time, fields: fields ?? change.fields,
+          kind: change.kind, taskId: change.taskId, time: change.time, fields: replacement,
           completed: change.completed, restored: change.restored, imported: change.imported
         });
       } else {
@@ -174,7 +200,7 @@ export class TaskStore {
     this.persist(this.document.tasks, this.document.pending.concat(change));
   }
 
-  importBackup(lists: TodoList[], tasks: Todo[]): void {
+  importBackup(lists: TodoList[], tasks: Todo[], skipped: BackupReceiptEntry[] = []): void {
     const time = new Date().toISOString();
     const pending = this.document.pending.slice();
     lists.forEach((list: TodoList) => {
@@ -184,7 +210,44 @@ export class TaskStore {
       const batch = tasks.slice(index, index + 40);
       pending.push({ kind: 'import', taskId: batch[0].id, time: time, fields: {}, imported: batch });
     }
-    this.persist(this.document.tasks, pending);
+    const entries: BackupReceiptEntry[] = lists.map((list: TodoList): BackupReceiptEntry =>
+      ({ id: list.id, kind: 'list', title: list.name, outcome: 'added' }));
+    tasks.forEach((task: Todo) => {
+      entries.push({ id: task.id, kind: 'task', title: task.title, listId: task.listId, outcome: 'added' });
+    });
+    this.persist(this.document.tasks, pending, undefined, undefined, this.document.lists, undefined, entries.concat(skipped));
+  }
+
+  backupReceiptRows(state: SyncState | null): BackupReceiptRow[] {
+    const queued = new Set<string>();
+    const rejected = new Map<string, number>();
+    for (const change of this.document.pending) {
+      const targets = change.kind === 'import' ? (change.imported ?? []).map((task: Todo) => 'task:' + task.id) :
+        change.kind === 'list-add' ? ['list:' + change.taskId] : [];
+      for (const key of targets) {
+        queued.add(key);
+        if (change.rejectionStatus !== undefined) { rejected.set(key, change.rejectionStatus); }
+      }
+    }
+    const tasks = new Set(this.document.tasks.map((task: Todo) => task.id));
+    const lists = new Set((this.document.lists ?? []).map((list: TodoList) => list.id));
+    const peer = !!state && state.revision === this.revision && state.windows?.revision === state.revision;
+    return (this.document.backupReceipt ?? []).map((entry: BackupReceiptEntry): BackupReceiptRow => {
+      const key = entry.kind + ':' + entry.id;
+      const code = rejected.get(key);
+      let status: string;
+      let note = '';
+      if (entry.outcome === 'duplicate') { status = '跳过重复'; }
+      else if (entry.outcome === 'conflict') { status = '保留冲突'; }
+      else if (code !== undefined) { status = '同步失败'; note = '云端拒绝此项（' + code.toString() + '）'; }
+      else if (entry.listId && rejected.has('list:' + entry.listId)) {
+        status = '同步失败'; note = '所属清单恢复失败，请在同步详情中核对清单。';
+      } else if (queued.has(key)) { status = '待上传'; }
+      else if (entry.kind === 'task' ? tasks.has(entry.id) : lists.has(entry.id)) {
+        status = peer ? 'Windows 已确认' : '云端已接收';
+      } else { status = '待核对'; note = '最近一次云端清单中未找到此项。'; }
+      return { entry: entry, status: status, note: note };
+    });
   }
 
   bulkReschedule(confirmedIds: string[], dueDate: string | null): number {
@@ -316,9 +379,10 @@ export class TaskStore {
 
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
     revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists,
-    deleted: DeletedTask[] = this.retainDeleted(Date.now())): void {
+    deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt): void {
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
-      lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined };
+      lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined,
+      backupReceipt: backupReceipt };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

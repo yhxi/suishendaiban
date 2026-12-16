@@ -48,7 +48,8 @@
         <Button x:Name="SettingsRecentlyDeleted" Content="最近删除" Margin="0,0,0,8" Padding="12,5" HorizontalAlignment="Left"/>
         <WrapPanel Margin="0,0,0,8">
             <Button x:Name="ExportTasksBackup" Content="导出待办备份" Padding="12,5" Margin="0,0,8,4"/>
-            <Button x:Name="ImportTasksBackup" Content="恢复待办备份" Padding="12,5" Margin="0,0,0,4"/>
+            <Button x:Name="ImportTasksBackup" Content="恢复待办备份" Padding="12,5" Margin="0,0,8,4"/>
+            <Button x:Name="ViewTasksBackupReceipt" Content="上次恢复明细" Padding="12,5" Margin="0,0,0,4"/>
         </WrapPanel>
         <TextBlock Text="版本更新" FontWeight="SemiBold" Margin="0,0,0,6"/>
         <StackPanel Orientation="Horizontal" Margin="0,0,0,6">

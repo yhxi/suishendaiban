@@ -50,6 +50,17 @@ export class LocalReminders {
     return this.records.find((item: ReminderRecord) => item.id === taskId)?.time ?? '';
   }
 
+  nextReminderFor(taskId: string, now: number = Date.now()): number {
+    const record = this.records.find((item: ReminderRecord) => item.id === taskId);
+    if (!record || record.suspended || record.pending) { return 0; }
+    try {
+      const time = record.snoozeUntil ?? this.eventDate(record.date, record.time);
+      return time > now ? time : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   snoozeFor(taskId: string): number {
     const until = this.records.find((item: ReminderRecord) => item.id === taskId)?.snoozeUntil ?? 0;
     return until > Date.now() ? until : 0;

@@ -30,7 +30,7 @@ export class SyncEngine {
             const failure = error as Error;
             throw failure instanceof Error ? failure : new Error('Sync request failed');
           }
-          store.reject(change, error.status);
+          store.reject(change, error.status, error.field);
           changed(null);
           change = store.next();
           continue;

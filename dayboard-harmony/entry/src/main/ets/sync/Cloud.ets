@@ -119,24 +119,38 @@ interface RejectionBody {
   message?: string;
 }
 
-function hasRejectionBody(body: string | null | undefined): boolean {
-  if (!body) { return false; }
+function rejectionMessage(body: string | null | undefined): string {
+  if (!body) { return ''; }
   try {
     const value = JSON.parse(body) as RejectionBody;
-    return typeof value?.message === 'string' && value.message.length > 0;
+    return typeof value?.message === 'string' ? value.message : '';
   } catch (_) {
-    return false;
+    return '';
   }
+}
+
+export function rejectionField(message: string): string {
+  if (/清单(?:已删除|不存在)/.test(message)) { return 'missing-list'; }
+  if (/标题/.test(message)) { return 'title'; }
+  if (/备注/.test(message)) { return 'notes'; }
+  if (/到期|设置日期/.test(message)) { return 'dueDate'; }
+  if (/优先级/.test(message)) { return 'priority'; }
+  if (/重复频率/.test(message)) { return 'repeat'; }
+  if (/清单名称/.test(message)) { return 'listId'; }
+  return '';
 }
 
 export class CloudHttpError extends Error {
   readonly status: number;
   readonly reportedByService: boolean;
 
-  constructor(status: number, reportedByService: boolean) {
+  readonly field: string;
+
+  constructor(status: number, reportedByService: boolean, field: string = '') {
     super('HTTP ' + status.toString());
     this.status = status;
     this.reportedByService = reportedByService;
+    this.field = field;
   }
 }
 
@@ -175,7 +189,8 @@ export class Cloud {
       }
       const json = response.toString();
       if (response.statusCode !== 200 || !json) {
-        throw new CloudHttpError(response.statusCode, hasRejectionBody(json));
+        const reason = rejectionMessage(json);
+        throw new CloudHttpError(response.statusCode, !!reason, rejectionField(reason));
       }
       return json;
     } finally {

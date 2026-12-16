@@ -10,6 +10,7 @@ function Invoke-CloudTasks($token,$method,$path,$body){
  if($script:reject.ContainsKey($id)){
     $e=[InvalidOperationException]::new('synthetic HTTP rejection')
     $e.Data['httpStatus']=$script:reject[$id]
+    if($id -eq 'a'){$e.Data['field']=Get-SyncRejectionField '待办标题须为 1–160 个字符。'}
     throw $e
  }
  if($method -eq 'GET'){return [pscustomobject]@{tasks=@();lists=@();revision=1}}
@@ -26,10 +27,11 @@ $session=@{token='synthetic-only'}
 $script:reject=@{a=422; 'list-a'=409}
 $batch=@($a,$ae,$b,$c,$d,$de,$f)
 $r=Invoke-SyncBatch $session $batch Auto '' $null
+Assert (($r.outcomes | Where-Object status -eq 422).field -eq 'title') 'Validation field was lost'
 Assert (($script:calls -join ',') -eq 'a,b,list-a,f,tasks') 'Rejection must not run dependent operations or block unrelated ops'
 Assert ($r.sent -eq 2 -and $null -eq $r.errorStatus) 'Expected permanent errors isolated'
 $pending=@(Merge-SyncQueueResult $batch $batch $r)
-Assert ($pending.Count -eq 5 -and $pending[0].failedStatus -eq 422 -and $pending[2].failedStatus -eq 409) 'Durable failures and ordering missing'
+Assert ($pending.Count -eq 5 -and $pending[0].failedField -eq 'title' -and $pending[0].failedStatus -eq 422 -and $pending[2].failedStatus -eq 409) 'Durable failures and ordering missing'
 Assert (@(Get-RunnableSyncOperations $pending).Count -eq 0) 'Blocked queue was automatically retried'
 $local=@([pscustomobject]@{id='a';title='local a'},[pscustomobject]@{id='d';title='local d';listId='list-a'})
 $cloud=[pscustomobject]@{tasks=@([pscustomobject]@{id='a';title='cloud a'},[pscustomobject]@{id='x';title='cloud x'});lists=@([pscustomobject]@{id='list-a';name='cloud'},[pscustomobject]@{id='list-b';name='other'})}

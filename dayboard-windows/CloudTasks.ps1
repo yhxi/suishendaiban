@@ -27,6 +27,18 @@ function Write-CloudSession($session) {
     if ($script:account) { [IO.File]::WriteAllText((Join-Path $dataDirectory 'last-account.txt'), $script:account.id) }
 }
 
+function Get-SyncRejectionField([string]$message) {
+    switch -Regex ($message) {
+        '清单(?:已删除|不存在)' { return 'missing-list' }
+        '标题' { return 'title' }
+        '备注' { return 'notes' }
+        '到期|设置日期' { return 'dueDate' }
+        '优先级' { return 'priority' }
+        '重复频率' { return 'repeat' }
+        '清单名称' { return 'listId' }
+    }
+}
+
 function Invoke-CloudTasks($key, [string]$method, [string]$path, [hashtable]$body) {
     $url = 'https://todo.20350720.xyz'
     if ($script:smokeMode -and $env:SUISHEN_SMOKE_TASKS_URL) { $url = $env:SUISHEN_SMOKE_TASKS_URL }
@@ -51,6 +63,12 @@ function Invoke-CloudTasks($key, [string]$method, [string]$path, [hashtable]$bod
         }
         $error = [InvalidOperationException]::new($message)
         $error.Data['httpStatus'] = $status
+        if ($status -in @(400,404,409,413,422)) {
+            try {
+                $body = $_.ErrorDetails.Message | ConvertFrom-Json
+                $error.Data['field'] = Get-SyncRejectionField ([string]$body.message)
+            } catch {}
+        }
         throw $error
     }
 }
@@ -83,6 +101,7 @@ function Disconnect-CloudAccount {
 
 function Write-MainSyncState($state) {
     if (-not $state.ContainsKey('recentlyDeleted')) { $state.recentlyDeleted=@(Get-RecentDeleted $script:recentlyDeleted) }
+    if (-not $state.ContainsKey('backupReceipt')) { $state.backupReceipt = $script:backupReceipt }
     Write-Json $script:syncPath $state
     $script:syncState = $state
 }
@@ -107,6 +126,9 @@ function Open-TaskProfile([string]$path) {
     $script:lists = @()
     $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists
+    $script:backupReceipt = $state.backupReceipt
+    $script:backupCloudSnapshot = $null
+    $script:backupCloudSeen = $null
     if ($state) {
         $script:lists = @($state.lists | Where-Object { $_ })
         $script:recentlyDeleted = @(Get-RecentDeleted $state.recentlyDeleted)
@@ -115,6 +137,7 @@ function Open-TaskProfile([string]$path) {
         $local = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:lists = @($local.lists | Where-Object { $_ })
         $script:recentlyDeleted = @(Get-RecentDeleted $local.recentlyDeleted)
+        $script:backupReceipt = $local.backupReceipt
     }
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
@@ -201,14 +224,15 @@ function Merge-SyncQueueResult([object[]]$pending, [object[]]$batch, $result) {
             if ([object]::ReferenceEquals($original,$pending[$i])) { $position=$i; break }
         }
         if ($position -lt 0 -or $changes.ContainsKey($position)) { throw 'Sync queue changed' }
-        $changes[$position]=[int]$outcome.status
+        $changes[$position]=$outcome
     }
     for ($i=0; $i -lt $pending.Count; $i++) {
         $op=$pending[$i]
         if (-not $changes.ContainsKey($i)) { $op; continue }
-        if ($changes[$i] -eq 200) { continue }
+        if ($changes[$i].status -eq 200) { continue }
         $copy=$op.PSObject.Copy()
-        $copy | Add-Member -NotePropertyName failedStatus -NotePropertyValue $changes[$i] -Force
+        $copy | Add-Member -NotePropertyName failedStatus -NotePropertyValue ([int]$changes[$i].status) -Force
+        $copy | Add-Member -NotePropertyName failedField -NotePropertyValue ([string]$changes[$i].field) -Force
         $copy
     }
 }
@@ -310,7 +334,7 @@ function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$le
             } catch {
                 $status=[int]$_.Exception.Data['httpStatus']
                 if ($status -notin @(400,404,409,413,422)) { throw }
-                $result.outcomes+=@{index=$i;status=$status}
+                $result.outcomes+=@{index=$i;status=$status;field=[string]$_.Exception.Data['field']}
                 foreach ($key in $keys.targets) { $blocked[$key]=$true }
             }
         }
@@ -443,6 +467,12 @@ function Complete-MainSync {
                 $script:syncNeedsRefresh=$false
                 Refresh-Views
             }
+        }
+        if ($result.snapshot) {
+            $script:backupCloudSnapshot = $result.snapshot
+            $script:backupCloudSeen = if ($result.seen -and $result.seen.revision -eq $result.snapshot.revision) {
+                $result.seen
+            } else { $result.snapshot }
         }
         if ($null -ne $result.errorStatus) {
             if ($result.errorStatus -eq 401) { Set-MainSyncStatus '登录已过期 · 待办保存在本机' 'signin' }
