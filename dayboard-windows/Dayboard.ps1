@@ -1482,7 +1482,7 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             $card.FindName('MiniSummary').Visibility = 'Collapsed'
             if ($kind -eq 'calendar') {
                 $slot = 1
-                $card.Title = $card.FindName('CardTitle').Text = '月历'
+                $card.Title = $card.FindName('CardTitle').Text = '日历'
                 $card.MinHeight = 250
                 $card.FindName('CalendarContent').Visibility = 'Visible'
                 foreach ($day in @('一', '二', '三', '四', '五', '六', '日')) {
@@ -1498,7 +1498,11 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                         $window.DataContext = switch ($sender.Name) {
                             'PrevMonth' { $window.DataContext.AddMonths(-1) }
                             'NextMonth' { $window.DataContext.AddMonths(1) }
-                            'CurrentMonth' { [DateTime]::Today.AddDays(1 - [DateTime]::Today.Day) }
+                            'CurrentMonth' {
+                                $today = [DateTime]::Today
+                                $window.FindName('CalendarDays').Tag = $today
+                                $today.AddDays(1 - $today.Day)
+                            }
                         }
                         Show-Calendar $window
                     })

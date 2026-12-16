@@ -75,7 +75,7 @@
                     <DockPanel Margin="0,0,0,6">
                         <Button x:Name="PrevMonth" DockPanel.Dock="Left" Content="‹" Width="28" AutomationProperties.Name="上个月"/>
                         <Button x:Name="NextMonth" DockPanel.Dock="Right" Content="›" Width="28" AutomationProperties.Name="下个月"/>
-                        <Button x:Name="CurrentMonth" DockPanel.Dock="Right" Content="本月" Padding="6,2" Margin="0,0,5,0"/>
+                        <Button x:Name="CurrentMonth" DockPanel.Dock="Right" Content="今天" Padding="6,2" Margin="0,0,5,0"/>
                         <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold"/>
                     </DockPanel>
                     <UniformGrid Columns="7" x:Name="Weekdays"/>
