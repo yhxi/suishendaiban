@@ -2221,6 +2221,7 @@ try {
     $main.FindName('Preferences').Add_Click({ Open-Preferences })
     $main.FindName('UploadCloudTasks').Add_Click({ Invoke-ManualSync 'Upload' })
     $main.FindName('DownloadCloudTasks').Add_Click({ Invoke-ManualSync 'Download' })
+    $main.FindName('RetryFailedTasks').Add_Click({ Invoke-ManualSync 'Retry' })
     $accountButton = $main.FindName('Account')
     $accountButton.Add_Click({ Open-Account })
     $accountButton.Add_ContextMenuOpening({

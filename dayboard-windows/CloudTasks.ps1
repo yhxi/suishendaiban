@@ -112,9 +112,17 @@ function Open-TaskProfile([string]$path) {
     }
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
+    $script:syncOverlayRevision = $null
 }
 
 function Set-MainSyncStatus([string]$status) {
+    $failed = @($script:syncState.pending | Where-Object { $_.failedStatus }).Count
+    $retry = $main.FindName('RetryFailedTasks')
+    if ($retry) {
+        $retry.Visibility = if ($failed) { 'Visible' } else { 'Collapsed' }
+        $retry.IsEnabled = $null -eq $script:syncWorker
+    }
+    if ($failed) { $status += " · $failed 项发送被拒，仍保存在本机" }
     $main.FindName('MainSyncStatus').Text = $status
     if ($script:mini) { $script:mini.FindName('MiniSyncStatus').Text = $status }
 }
@@ -129,16 +137,131 @@ function Request-MainSync([string]$mode = 'Auto') {
     $script:quickSyncTimer.Start()
 }
 
+function Get-SyncOperationKeys($op) {
+    $targets=@()
+    $depends=@()
+    switch -Regex ($op.path) {
+        '^/v1/tasks$' { if ($op.body.id) { $targets+= 'task:'+[string]$op.body.id } }
+        '^/v1/tasks/merge$' {
+            foreach ($t in $op.body.tasks) {
+                if ($t.id) { $targets+='task:'+[string]$t.id }
+                if ($t.listId) { $depends+='list:'+[string]$t.listId }
+            }
+            break
+        }
+        '^/v1/tasks/([^/]+)$' { $targets+='task:'+$Matches[1] }
+        '^/v1/lists$' { if ($op.body.id) { $targets+='list:'+[string]$op.body.id } }
+        '^/v1/lists/([^/]+)$' { $targets+='list:'+$Matches[1] }
+    }
+    if ($op.body.listId) { $depends+='list:'+[string]$op.body.listId }
+    if (-not $targets.Count) { $targets+='*' }
+    @{ targets=$targets; all=@($targets + $depends) }
+}
+
+function Test-SyncOperationBlocked($keys, $blocked) {
+    if ($blocked.ContainsKey('*')) { return $true }
+    if ($keys.all -contains '*') { return $blocked.Count -gt 0 }
+    foreach ($key in $keys.all) { if ($blocked.ContainsKey($key)) { return $true } }
+    return $false
+}
+
+function Get-RunnableSyncOperations([object[]]$pending, [int]$limit = 4) {
+    $blocked=@{}
+    $count=0
+    foreach ($op in $pending) {
+        $keys=Get-SyncOperationKeys $op
+        if ($op.failedStatus -or (Test-SyncOperationBlocked $keys $blocked)) {
+            foreach ($key in $keys.targets) { $blocked[$key]=$true }
+            continue
+        }
+        $op
+        $count++
+        if ($count -ge $limit) { break }
+    }
+}
+
+function Merge-SyncQueueResult([object[]]$pending, [object[]]$batch, $result) {
+    $changes=@{}
+    foreach ($outcome in $result.outcomes) {
+        $index=[int]$outcome.index
+        if ($index -lt 0 -or $index -ge $batch.Count) { throw 'Invalid sync result' }
+        $original=$batch[$index]
+        $position=-1
+        for ($i=0; $i -lt $pending.Count; $i++) {
+            if ([object]::ReferenceEquals($original,$pending[$i])) { $position=$i; break }
+        }
+        if ($position -lt 0 -or $changes.ContainsKey($position)) { throw 'Sync queue changed' }
+        $changes[$position]=[int]$outcome.status
+    }
+    for ($i=0; $i -lt $pending.Count; $i++) {
+        $op=$pending[$i]
+        if (-not $changes.ContainsKey($i)) { $op; continue }
+        if ($changes[$i] -eq 200) { continue }
+        $copy=$op.PSObject.Copy()
+        $copy | Add-Member -NotePropertyName failedStatus -NotePropertyValue $changes[$i] -Force
+        $copy
+    }
+}
+
+function Merge-PendingSyncSnapshot($snapshot, [object[]]$pending, [object[]]$localTasks, [object[]]$localLists) {
+    $taskIds=@{}
+    $listIds=@{}
+    foreach ($op in $pending) {
+        $keys=Get-SyncOperationKeys $op
+        foreach ($key in $keys.targets) {
+            if ($key -eq '*') { return }
+            if ($key.StartsWith('task:')) { $taskIds[$key.Substring(5)]=$true }
+            if ($key.StartsWith('list:')) { $listIds[$key.Substring(5)]=$true }
+        }
+    }
+    foreach ($task in @($localTasks + $snapshot.tasks)) {
+        if ($task.listId -and $listIds.ContainsKey([string]$task.listId)) { $taskIds[[string]$task.id]=$true }
+    }
+    $tasks=@(foreach ($task in $snapshot.tasks) { if (-not $taskIds.ContainsKey([string]$task.id)) { $task } })
+    $tasks+=@(foreach ($task in $localTasks) { if ($taskIds.ContainsKey([string]$task.id)) { $task } })
+    $supports=$null -ne $snapshot.PSObject.Properties['lists']
+    $lists=@($localLists)
+    if ($supports) {
+        $lists=@(foreach ($list in $snapshot.lists) { if (-not $listIds.ContainsKey([string]$list.id)) { $list } })
+        $lists+=@(foreach ($list in $localLists) { if ($listIds.ContainsKey([string]$list.id)) { $list } })
+    }
+    @{ tasks=$tasks; lists=$lists; supportsLists=$supports }
+}
+
+function Reset-SyncOperationFailures {
+    if (-not @($script:syncState.pending | Where-Object { $_.failedStatus }).Count) { return }
+    $pending=@(foreach ($op in $script:syncState.pending) {
+        if (-not $op.failedStatus) { $op; continue }
+        [pscustomobject]@{method=$op.method;path=$op.path;body=$op.body}
+    })
+    Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$script:tasks; lists=$script:lists; supportsLists=$script:supportsLists; pending=$pending; revision=$null }
+}
+
 # Only this function runs on the worker. It never reads UI or writes a profile.
 function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$legacyProof, $appliedRevision) {
-    $result = [pscustomobject]@{ sent=0; snapshot=$null; seen=$null; errorStatus=$null; legacyHandled=$false; legacyAdopted=$false }
+    $result = [pscustomobject]@{ sent=0; outcomes=@(); snapshot=$null; seen=$null; errorStatus=$null; legacyHandled=$false; legacyAdopted=$false }
     try {
-        foreach ($op in $batch) {
+        $blocked=@{}
+        for ($i=0; $i -lt $batch.Count; $i++) {
+            $op=$batch[$i]
+            $keys=Get-SyncOperationKeys $op
+            if (Test-SyncOperationBlocked $keys $blocked) {
+                foreach ($key in $keys.targets) { $blocked[$key]=$true }
+                continue
+            }
             $body = @{}
             if ($op.body -is [Collections.IDictionary]) { $body=$op.body }
             elseif ($op.body) { foreach ($field in $op.body.PSObject.Properties) { $body[$field.Name]=$field.Value } }
-            [void](Invoke-CloudTasks $session.token $op.method $op.path $body)
-            $result.sent++
+            try {
+                [void](Invoke-CloudTasks $session.token $op.method $op.path $body)
+                $result.sent++
+                $result.outcomes+=@{index=$i;status=200}
+            } catch {
+                $status=[int]$_.Exception.Data['httpStatus']
+                if ($status -notin @(400,404,409,413,422)) { throw }
+                $result.outcomes+=@{index=$i;status=$status}
+                foreach ($key in $keys.targets) { $blocked[$key]=$true }
+            }
         }
         if ($legacyProof) {
             try {
@@ -179,10 +302,10 @@ function New-SyncWorker([string]$source, $session, [object[]]$batch, [string]$mo
     } catch { $engine.Dispose(); throw }
 }
 
-function Sync-MainTasks([ValidateSet('Auto','Upload','Download')][string]$mode='Auto') {
+function Sync-MainTasks([ValidateSet('Auto','Upload','Download','Retry')][string]$mode='Auto') {
     if (-not $script:syncState) { return }
     if ($script:syncWorker) {
-        if ($mode -ne 'Auto') { $script:afterSyncMode=$mode }
+        if ($mode -ne 'Auto' -and ($mode -eq 'Retry' -or $script:afterSyncMode -ne 'Retry')) { $script:afterSyncMode=$mode }
         return
     }
     if (-not $script:syncSession) { $script:syncSession=Get-CloudSession }
@@ -190,12 +313,16 @@ function Sync-MainTasks([ValidateSet('Auto','Upload','Download')][string]$mode='
         Set-MainSyncStatus '登录账号后自动同步'
         return
     }
-    $batch=@($script:syncState.pending | Select-Object -First 4)
+    if ($mode -eq 'Retry') {
+        try { Reset-SyncOperationFailures } catch { Set-MainSyncStatus '无法保存重试状态，待办仍保存在本机'; return }
+        $mode='Auto'
+    }
+    $batch=@(Get-RunnableSyncOperations $script:syncState.pending)
     $proof=$null
     if ($script:attemptedLegacy -ne $script:syncSession.accountId) {
         try { $proof=Read-ProtectedCloudValue (Join-Path $dataDirectory 'sync-key.dpapi') } catch {}
     }
-    $workerMode=if ($script:syncState.pending.Count -gt $batch.Count) { 'Upload' } else { $mode }
+    $workerMode=if ($batch.Count -eq 4 -and @(Get-RunnableSyncOperations $script:syncState.pending 5).Count -gt 4) { 'Upload' } else { $mode }
     try {
         if (-not $script:cloudWorkerSource) { $script:cloudWorkerSource=Read-AppResource 'CloudTasks.ps1' }
         $script:syncWorker=New-SyncWorker $script:cloudWorkerSource $script:syncSession $batch $workerMode $proof $script:syncPath $script:syncGeneration $(if (-not $batch.Count) { $script:syncState.revision })
@@ -229,20 +356,26 @@ function Complete-MainSync {
     }
     if (-not $result) { Set-MainSyncStatus '暂时无法连接 · 显示本机缓存'; return }
     try {
-        # Only remove the exact FIFO prefix the worker sent. New local edits are appended and win over its snapshot.
-        $pending=@($script:syncState.pending)
+        # Match acknowledged operations by identity, leaving newer and blocked changes intact.
         $sent=[int]$result.sent
-        if ($sent -gt $pending.Count -or $sent -gt $worker.batch.Count) { return }
-        for ($i=0; $i -lt $sent; $i++) {
-            if (-not [object]::ReferenceEquals($pending[$i],$worker.batch[$i])) { return }
-        }
-        $remaining=@($pending | Select-Object -Skip $sent)
-        if ($sent) {
+        $remaining=@(Merge-SyncQueueResult $script:syncState.pending $worker.batch $result)
+        if (@($result.outcomes).Count) {
             Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$script:tasks; lists=$script:lists; supportsLists=$script:supportsLists; pending=$remaining; revision=$null }
         }
         if ($result.legacyHandled) {
             $script:attemptedLegacy=$worker.session.accountId
             if ($result.legacyAdopted) { [IO.File]::Delete((Join-Path $dataDirectory 'sync-key.dpapi')) }
+        }
+        if ($remaining.Count -and $result.snapshot -and $script:syncOverlayRevision -ne $result.snapshot.revision) {
+            $overlay=Merge-PendingSyncSnapshot $result.snapshot $remaining $script:tasks $script:lists
+            if ($overlay) {
+                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$overlay.tasks; lists=$overlay.lists; supportsLists=$overlay.supportsLists; pending=$remaining; revision=$null }
+                $script:tasks=$overlay.tasks
+                $script:lists=$overlay.lists
+                $script:supportsLists=$overlay.supportsLists
+                $script:syncOverlayRevision=$result.snapshot.revision
+                Refresh-Views
+            }
         }
         if (-not $remaining.Count -and $result.snapshot) {
             $snap=$result.snapshot
@@ -266,7 +399,12 @@ function Complete-MainSync {
             else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' }
             return
         }
-        if ($remaining.Count) { Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项等待同步"; Request-MainSync $(if($requested){$requested}else{$worker.mode}); return }
+        if ($remaining.Count) {
+            if ($requested -eq 'Retry') { Request-MainSync 'Retry' }
+            elseif (@(Get-RunnableSyncOperations $remaining 1).Count) { Request-MainSync $(if($requested){$requested}else{$worker.mode}) }
+            Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项待同步"
+            return
+        }
         if ($requested) { Request-MainSync $requested }
         if ($worker.mode -eq 'Upload') { Set-MainSyncStatus $(if ($sent) { '待办已上传到云端' } else { '当前没有待上传的修改' }); return }
         $seen=$result.seen
@@ -311,7 +449,7 @@ function Start-MainSync($session) {
     Sync-MainTasks
 }
 
-function Invoke-ManualSync([ValidateSet('Upload', 'Download')] [string]$mode) {
+function Invoke-ManualSync([ValidateSet('Upload', 'Download', 'Retry')] [string]$mode) {
     if (-not $script:account) { Open-Account; return }
     if ($script:syncState -and (Get-CloudSession)) {
         if ($main.FindName('MainSyncStatus').Text -notmatch '过期') { Sync-MainTasks $mode; return }
