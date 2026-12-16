@@ -1956,8 +1956,8 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                 if ($null -ne $script:desktopCardHandles) { $script:desktopCardHandles[$source.Handle] = $sender }
                 $source.AddHook([Windows.Interop.HwndSourceHook]{
                     param($hwnd, $msg, $wParam, $lParam, [ref]$handled)
-                    if ($msg -eq 0x0046 -and $script:layout.onDesktop -and -not [CardStacking]::IsHosted($hwnd)) {
-                        [CardStacking]::KeepBelowOrdinaryWindows($lParam)
+                    if ($msg -eq 0x0046 -and $script:layout.onDesktop) {
+                        [CardStacking]::KeepBelowOrdinaryWindows($hwnd, $lParam)
                     }
                     if ($msg -eq 0x0082) { # WM_NCDESTROY
                         if ($null -ne $script:desktopCardHandles) {
@@ -1975,28 +1975,7 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         })
         $card.FindName('DragHandle').Add_MouseLeftButtonDown({
             param($sender, $eventArgs)
-            if ($eventArgs.LeftButton -ne 'Pressed') { return }
-            $window=[Windows.Window]::GetWindow($sender)
-            $handle=[Windows.Interop.WindowInteropHelper]::new($window).Handle
-            if ([CardStacking]::BeginHostedDrag($handle)) {
-                if (-not $sender.CaptureMouse()) { [CardStacking]::EndHostedDrag($handle) }
-                $eventArgs.Handled=$true
-            } else { $window.DragMove() }
-        })
-        $card.FindName('DragHandle').Add_MouseMove({
-            param($sender, $eventArgs)
-            if (-not $sender.IsMouseCaptured -or $eventArgs.LeftButton -ne 'Pressed') { return }
-            $window=[Windows.Window]::GetWindow($sender)
-            if ($window) { [CardStacking]::UpdateHostedDrag([Windows.Interop.WindowInteropHelper]::new($window).Handle) }
-        })
-        $card.FindName('DragHandle').Add_MouseLeftButtonUp({
-            param($sender, $eventArgs)
-            if ($sender.IsMouseCaptured) { $sender.ReleaseMouseCapture() }
-        })
-        $card.FindName('DragHandle').Add_LostMouseCapture({
-            param($sender, $eventArgs)
-            $window=[Windows.Window]::GetWindow($sender)
-            if ($window) { [CardStacking]::EndHostedDrag([Windows.Interop.WindowInteropHelper]::new($window).Handle) }
+            if ($eventArgs.LeftButton -eq 'Pressed') { [Windows.Window]::GetWindow($sender).DragMove() }
         })
         $card.FindName('CardResize').Add_DragDelta({
             param($sender, $eventArgs)
@@ -2179,7 +2158,7 @@ try {
         foreach ($card in @($script:cards.Values)) {
             $handle = [Windows.Interop.WindowInteropHelper]::new($card).Handle
             if ($card.IsVisible -and $handle -ne [IntPtr]::Zero -and -not [CardStacking]::IsHosted($handle)) {
-                [void][CardStacking]::TryHost($handle)
+                Set-CardLayer $card
             }
         }
     })
