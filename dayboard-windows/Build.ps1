@@ -60,6 +60,7 @@ using System.Reflection;
         '/target:winexe'
         '/platform:x64'
         ('/win32icon:' + (Join-Path $PSScriptRoot 'Dayboard.ico'))
+        ('/win32manifest:' + (Join-Path $PSScriptRoot 'WindowsCompatibility.manifest'))
         ('/resource:' + (Join-Path $PSScriptRoot 'Dayboard.ico') + ',Dayboard.ico')
         '/optimize+'
         '/utf8output'

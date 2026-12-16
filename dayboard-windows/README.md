@@ -30,3 +30,5 @@
 Windows 客户端从 %LOCALAPPDATA%\SuishenTodo\email-verification.json 读取 HTTPS 服务地址，内容如 {"baseUrl":"https://auth.example.com"}。填写或绑定邮箱时才需要该服务。已有本地账号可以离线打开缓存。邮箱绑定及邮箱登录由 Windows 本机处理，跨设备使用用户名登录。正式打包的测试使用临时本机收件箱。
 
 Windows 打包默认在后台进行，不启动随身待办窗口；会检查 PowerShell 和界面文件。只有显式运行 Build.ps1 -ShowUiSmoke 才会启动独立的交互验收窗口，测试使用临时目录，不碰日常待办。
+
+桌面卡片选择「贴在桌面」后，应用只在资源管理器桌面可用、窗口缩放模式兼容且卡片位置位于桌面宿主可见范围内时接入桌面层，以便 Win+D 显示桌面时保留卡片。不符合条件时继续使用普通的底层放置，Win+D 仍可能隐藏卡片；「标准」和「置顶」不变。

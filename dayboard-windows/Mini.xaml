@@ -126,6 +126,16 @@
                         <Button x:Name="PomodoroToggle" Content="开始" Style="{DynamicResource PrimaryButton}" Padding="12,4" Margin="0,0,6,0"/>
                         <Button x:Name="PomodoroReset" Content="重置" Padding="12,4"/>
                     </StackPanel>
+                    <StackPanel x:Name="PomodoroDurationForm" Orientation="Horizontal" Margin="0,6,0,0"
+                                ToolTip="计时中或暂停后，先重置这一轮才能更改。">
+                        <TextBlock Text="专注" FontSize="11" VerticalAlignment="Center"/>
+                        <TextBox x:Name="PomodoroFocusMinutes" Width="32" MaxLength="3" Margin="3,0,6,0"
+                                 AutomationProperties.Name="专注分钟"/>
+                        <TextBlock Text="休息" FontSize="11" VerticalAlignment="Center"/>
+                        <TextBox x:Name="PomodoroBreakMinutes" Width="32" MaxLength="3" Margin="3,0,4,0"
+                                 AutomationProperties.Name="休息分钟"/>
+                        <Button x:Name="PomodoroApplyDuration" Content="应用" Padding="5,1" AutomationProperties.Name="应用分钟设置"/>
+                    </StackPanel>
                     <TextBlock x:Name="PomodoroStatus" Foreground="#465F53" FontSize="11" Margin="0,3,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
                 <Grid x:Name="SearchContent" Visibility="Collapsed">

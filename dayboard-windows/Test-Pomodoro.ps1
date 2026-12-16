@@ -5,7 +5,7 @@ $source = Join-Path $PSScriptRoot 'Dayboard.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source,[ref]$tokens,[ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$wanted = @('New-PomodoroState','Get-PomodoroPhaseSeconds','Step-Pomodoro','Paint-PomodoroCard','Update-PomodoroCard','Initialize-PomodoroCard')
+$wanted = @('Write-Json','ConvertTo-PomodoroMinutes','Test-PomodoroCanChange','Set-PomodoroMinutes','New-PomodoroState','Get-PomodoroPhaseSeconds','Step-Pomodoro','Paint-PomodoroCard','Update-PomodoroCard','Initialize-PomodoroCard')
 foreach ($fn in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst]},$false)) {
     if ($fn.Name -in $wanted) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
@@ -45,3 +45,24 @@ Assert-True ($script:pomodoroState.deadline -eq $deadline) 'card recreation pres
 $card2.FindName('PomodoroReset').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
 Assert-True (-not $script:pomodoroTimer.IsEnabled -and $null -eq $script:pomodoroState.deadline) 'offscreen reset button'
 Write-Output 'Pomodoro deterministic state and offscreen WPF tests passed'
+
+$path=Join-Path ([IO.Path]::GetTempPath()) ('pomodoro-test-'+[guid]::NewGuid().ToString('N')+'.json')
+try {
+    $script:pomodoroState.settingsPath=$path
+    $card2.FindName('PomodoroFocusMinutes').Text='37'
+    $card2.FindName('PomodoroBreakMinutes').Text='8'
+    $card2.FindName('PomodoroApplyDuration').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+    Assert-True ($card2.FindName('PomodoroTime').Text -eq '37:00' -and -not $script:pomodoroTimer.IsEnabled) 'customization applies without starting'
+    $custom=New-PomodoroState $path
+    Assert-True ($custom.focusMinutes -eq 37 -and $custom.breakMinutes -eq 8 -and $custom.remaining -eq 2220 -and $null -eq $custom.deadline) 'duration persists, session stays stopped'
+    [void](Step-Pomodoro $custom 'toggle' $t)
+    Assert-True (-not (Test-PomodoroCanChange $custom)) 'locked while running'
+    [void](Step-Pomodoro $custom 'toggle' $t.AddSeconds(10))
+    Assert-True (-not (Test-PomodoroCanChange $custom)) 'locked while paused'
+    [void](Step-Pomodoro $custom 'toggle' $t.AddMinutes(1))
+    Assert-True ((Step-Pomodoro $custom 'tick' $t.AddHours(2)) -and $custom.remaining -eq 480 -and $null -eq $custom.deadline) 'custom break duration, no auto-start'
+    $rejected=$false
+    try { Set-PomodoroMinutes $custom 0 181 } catch { $rejected=$true }
+    Assert-True ($rejected -and $custom.focusMinutes -eq 37 -and $custom.breakMinutes -eq 8) 'invalid input keeps existing settings'
+} finally { [IO.File]::Delete($path) }
+'PASS: customized durations, persistence, offscreen apply, invalid values, pause, next phase and no auto-start.'

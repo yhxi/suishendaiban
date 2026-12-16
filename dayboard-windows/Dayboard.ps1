@@ -425,6 +425,8 @@ function Get-DefaultLayout {
 function Set-CardLayer($card) {
     $bottom = [bool]$script:layout.onDesktop
     $top = -not $bottom -and [bool]$script:layout.pinned
+    $handle = [Windows.Interop.WindowInteropHelper]::new($card).Handle
+    if (-not $bottom -and $handle -ne [IntPtr]::Zero) { [void][CardStacking]::TryUnhost($handle) }
     if ($card.Topmost -ne $top) { $card.Topmost = $top }
     foreach ($item in $card.FindName('CardSurface').ContextMenu.Items) {
         if ($item -isnot [Windows.Controls.MenuItem]) { continue }
@@ -434,9 +436,8 @@ function Set-CardLayer($card) {
             'normal' { $item.IsChecked = -not $bottom -and -not $top }
         }
     }
-    if ($bottom) {
-        $handle = [Windows.Interop.WindowInteropHelper]::new($card).Handle
-        if ($handle -ne [IntPtr]::Zero) { [void][CardStacking]::Lower($handle) }
+    if ($bottom -and $handle -ne [IntPtr]::Zero) {
+        if (-not [CardStacking]::TryHost($handle)) { [void][CardStacking]::Lower($handle) }
     }
 }
 
@@ -1652,13 +1653,49 @@ function Update-NextEventCard($card, [datetime]$now = [datetime]::Now) {
     }
 }
 
-function New-PomodoroState {
-    @{ phase = 'focus'; remaining = 1500.0; deadline = $null }
+function ConvertTo-PomodoroMinutes($value) {
+    $minutes = 0
+    if ([int]::TryParse(([string]$value).Trim(), [ref]$minutes) -and $minutes -ge 1 -and $minutes -le 180) { return $minutes }
+    return 0
 }
 
-function Get-PomodoroPhaseSeconds([string]$phase) {
-    if ($phase -eq 'break') { return 300.0 }
-    return 1500.0
+function New-PomodoroState([string]$path = '') {
+    $focus = 25
+    $rest = 5
+    if ($path -and [IO.File]::Exists($path)) {
+        try {
+            $saved = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+            if ($saved.version -eq 1) {
+                $f = ConvertTo-PomodoroMinutes $saved.focusMinutes
+                $r = ConvertTo-PomodoroMinutes $saved.breakMinutes
+                if ($f -and $r) { $focus = $f; $rest = $r }
+            }
+        } catch {}
+    }
+    @{ phase = 'focus'; remaining = (60.0 * $focus); deadline = $null; focusMinutes = $focus; breakMinutes = $rest; settingsPath = $path }
+}
+
+function Get-PomodoroPhaseSeconds([string]$phase, $state) {
+    if ($phase -eq 'break') { return (60.0 * $state.breakMinutes) }
+    return (60.0 * $state.focusMinutes)
+}
+
+function Test-PomodoroCanChange($state) {
+    $null -eq $state.deadline -and $state.remaining -eq (Get-PomodoroPhaseSeconds $state.phase $state)
+}
+
+function Set-PomodoroMinutes($state, $focusInput, $breakInput) {
+    if (-not (Test-PomodoroCanChange $state)) { throw '请先重置这一轮，再更改时长。' }
+    $focus = ConvertTo-PomodoroMinutes $focusInput
+    $rest = ConvertTo-PomodoroMinutes $breakInput
+    if (-not $focus -or -not $rest) { throw '请输入 1–180 之间的整数分钟。' }
+    if ($state.settingsPath) {
+        try { Write-Json $state.settingsPath @{version=1; focusMinutes=$focus; breakMinutes=$rest} }
+        catch { throw '无法保存时长，原设置未更改。' }
+    }
+    $state.focusMinutes = $focus
+    $state.breakMinutes = $rest
+    $state.remaining = Get-PomodoroPhaseSeconds $state.phase $state
 }
 
 function Step-Pomodoro($state, [string]$action, [DateTimeOffset]$now) {
@@ -1667,7 +1704,7 @@ function Step-Pomodoro($state, [string]$action, [DateTimeOffset]$now) {
         $remaining = ($state.deadline - $now).TotalSeconds
         if ($remaining -le 0) {
             $state.phase = if ($state.phase -eq 'focus') { 'break' } else { 'focus' }
-            $state.remaining = Get-PomodoroPhaseSeconds $state.phase
+            $state.remaining = Get-PomodoroPhaseSeconds $state.phase $state
             $state.deadline = $null
             $completed = $true
         } else {
@@ -1683,7 +1720,7 @@ function Step-Pomodoro($state, [string]$action, [DateTimeOffset]$now) {
         }
         'reset' {
             $state.deadline = $null
-            $state.remaining = Get-PomodoroPhaseSeconds $state.phase
+            $state.remaining = Get-PomodoroPhaseSeconds $state.phase $state
         }
     }
     return $completed
@@ -1692,9 +1729,10 @@ function Step-Pomodoro($state, [string]$action, [DateTimeOffset]$now) {
 function Paint-PomodoroCard($card, $state, [bool]$completed) {
     $seconds = [int][Math]::Ceiling($state.remaining)
     $card.FindName('PomodoroTime').Text = '{0:00}:{1:00}' -f [int][Math]::Floor($seconds / 60), ($seconds % 60)
-    $card.FindName('PomodoroPhase').Text = if ($state.phase -eq 'focus') { '专注 · 25 分钟' } else { '休息 · 5 分钟' }
+    $card.FindName('PomodoroPhase').Text = if ($state.phase -eq 'focus') { "专注 · $($state.focusMinutes) 分钟" } else { "休息 · $($state.breakMinutes) 分钟" }
+    $card.FindName('PomodoroDurationForm').IsEnabled = Test-PomodoroCanChange $state
     $card.FindName('PomodoroToggle').Content = if ($null -ne $state.deadline) { '暂停' }
-        elseif ($state.remaining -lt (Get-PomodoroPhaseSeconds $state.phase)) { '继续' }
+        elseif ($state.remaining -lt (Get-PomodoroPhaseSeconds $state.phase $state)) { '继续' }
         else { '开始' }
     if ($completed) {
         $card.FindName('PomodoroStatus').Text = if ($state.phase -eq 'break') { '专注结束，可以休息了' } else { '休息结束，可以继续专注了' }
@@ -1716,7 +1754,20 @@ function Update-PomodoroCard([string]$action = 'tick', $card = $null) {
 }
 
 function Initialize-PomodoroCard($card) {
-    if ($null -eq $script:pomodoroState) { $script:pomodoroState = New-PomodoroState }
+    if ($null -eq $script:pomodoroState) {
+        $path = if ($dataDirectory) { Join-Path $dataDirectory 'pomodoro-settings.json' } else { '' }
+        $script:pomodoroState = New-PomodoroState $path
+    }
+    $card.FindName('PomodoroFocusMinutes').Text = [string]$script:pomodoroState.focusMinutes
+    $card.FindName('PomodoroBreakMinutes').Text = [string]$script:pomodoroState.breakMinutes
+    $card.FindName('PomodoroApplyDuration').Add_Click({ param($sender, $eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        try {
+            Set-PomodoroMinutes $script:pomodoroState $window.FindName('PomodoroFocusMinutes').Text $window.FindName('PomodoroBreakMinutes').Text
+            Paint-PomodoroCard $window $script:pomodoroState $false
+            $window.FindName('PomodoroStatus').Text = '时长已保存'
+        } catch { $window.FindName('PomodoroStatus').Text = $_.Exception.Message }
+    })
     if ($null -eq $script:pomodoroTimer) {
         $script:pomodoroTimer = [Windows.Threading.DispatcherTimer]::new()
         $script:pomodoroTimer.Interval = [TimeSpan]::FromMilliseconds(250)
@@ -1902,10 +1953,21 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             param($sender, $eventArgs)
             $source = [Windows.Interop.HwndSource]::FromHwnd([Windows.Interop.WindowInteropHelper]::new($sender).Handle)
             if ($source -is [Windows.Interop.HwndSource]) {
+                if ($null -ne $script:desktopCardHandles) { $script:desktopCardHandles[$source.Handle] = $sender }
                 $source.AddHook([Windows.Interop.HwndSourceHook]{
                     param($hwnd, $msg, $wParam, $lParam, [ref]$handled)
-                    if ($msg -eq 0x0046 -and $script:layout.onDesktop) {
+                    if ($msg -eq 0x0046 -and $script:layout.onDesktop -and -not [CardStacking]::IsHosted($hwnd)) {
                         [CardStacking]::KeepBelowOrdinaryWindows($lParam)
+                    }
+                    if ($msg -eq 0x0082) { # WM_NCDESTROY
+                        if ($null -ne $script:desktopCardHandles) {
+                            $known=$script:desktopCardHandles[$hwnd]
+                            if ($known -and -not $script:closingMain -and $script:layout.onDesktop -and [CardStacking]::WasHosted($hwnd)) {
+                                $script:desktopRecover[[string]$known.Tag] = $known
+                            }
+                            $script:desktopCardHandles.Remove($hwnd)
+                        }
+                        [CardStacking]::Forget($hwnd)
                     }
                     return [IntPtr]::Zero
                 })
@@ -1913,7 +1975,28 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         })
         $card.FindName('DragHandle').Add_MouseLeftButtonDown({
             param($sender, $eventArgs)
-            if ($eventArgs.LeftButton -eq 'Pressed') { [Windows.Window]::GetWindow($sender).DragMove() }
+            if ($eventArgs.LeftButton -ne 'Pressed') { return }
+            $window=[Windows.Window]::GetWindow($sender)
+            $handle=[Windows.Interop.WindowInteropHelper]::new($window).Handle
+            if ([CardStacking]::BeginHostedDrag($handle)) {
+                if (-not $sender.CaptureMouse()) { [CardStacking]::EndHostedDrag($handle) }
+                $eventArgs.Handled=$true
+            } else { $window.DragMove() }
+        })
+        $card.FindName('DragHandle').Add_MouseMove({
+            param($sender, $eventArgs)
+            if (-not $sender.IsMouseCaptured -or $eventArgs.LeftButton -ne 'Pressed') { return }
+            $window=[Windows.Window]::GetWindow($sender)
+            if ($window) { [CardStacking]::UpdateHostedDrag([Windows.Interop.WindowInteropHelper]::new($window).Handle) }
+        })
+        $card.FindName('DragHandle').Add_MouseLeftButtonUp({
+            param($sender, $eventArgs)
+            if ($sender.IsMouseCaptured) { $sender.ReleaseMouseCapture() }
+        })
+        $card.FindName('DragHandle').Add_LostMouseCapture({
+            param($sender, $eventArgs)
+            $window=[Windows.Window]::GetWindow($sender)
+            if ($window) { [CardStacking]::EndHostedDrag([Windows.Interop.WindowInteropHelper]::new($window).Handle) }
         })
         $card.FindName('CardResize').Add_DragDelta({
             param($sender, $eventArgs)
@@ -1935,6 +2018,8 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         $card.Add_Closing({
             param($sender, $eventArgs)
             if ($eventArgs.Cancel) { return }
+            $handle = [Windows.Interop.WindowInteropHelper]::new($sender).Handle
+            if ($handle -ne [IntPtr]::Zero) { [void][CardStacking]::TryUnhost($handle) }
             $geometry = $script:layout
             if ($sender.Tag -ne 'todo') { $geometry = $script:layout.($sender.Tag) }
             $geometry.left = $sender.Left
@@ -2077,6 +2162,28 @@ try {
         }
     })
     $dayTimer.Start()
+    $script:desktopRecover = @{}
+    $script:desktopCardHandles = @{}
+    $desktopCardTimer = [Windows.Threading.DispatcherTimer]::new()
+    $desktopCardTimer.Interval = [TimeSpan]::FromSeconds(3)
+    $desktopCardTimer.Add_Tick({
+        if ($script:closingMain) { return }
+        if (-not $script:layout.onDesktop) { $script:desktopRecover.Clear(); return }
+        foreach ($kind in @($script:desktopRecover.Keys)) {
+            $oldCard=$script:desktopRecover[$kind]
+            $script:desktopRecover.Remove($kind)
+            if ($script:cards[$kind] -eq $oldCard) { $script:cards.Remove($kind) }
+            if ($kind -eq 'todo' -and $script:mini -eq $oldCard) { $script:mini = $null }
+            if ($kind -in $script:layout.openCards -and -not $script:cards.ContainsKey($kind)) { Open-Card $kind $false }
+        }
+        foreach ($card in @($script:cards.Values)) {
+            $handle = [Windows.Interop.WindowInteropHelper]::new($card).Handle
+            if ($card.IsVisible -and $handle -ne [IntPtr]::Zero -and -not [CardStacking]::IsHosted($handle)) {
+                [void][CardStacking]::TryHost($handle)
+            }
+        }
+    })
+    if (-not $script:smokeMode) { $desktopCardTimer.Start() }
     $syncTimer = [Windows.Threading.DispatcherTimer]::new()
     $syncTimer.Interval = [TimeSpan]::FromSeconds(10)
     $syncTimer.Add_Tick({ Sync-MainTasks })
@@ -2197,6 +2304,7 @@ try {
     $main.Add_Closed({
         $script:closingMain = $true
         $dayTimer.Stop()
+        $desktopCardTimer.Stop()
         $syncTimer.Stop()
         $script:quickSyncTimer.Stop()
         $script:syncResultTimer.Stop()
