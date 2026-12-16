@@ -11,6 +11,9 @@ import { SyncEngine } from '../sync/SyncEngine';
 import { LocalReminders } from '../reminders/LocalReminders';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
+import { LocalJournal } from './LocalJournal';
+import { nextTimedEvent, eventCountdown, upcomingTime } from './UpcomingEvent';
+import { FocusTimer } from './FocusTimer';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
@@ -26,6 +29,18 @@ enum AppSection {
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
+  @State private upcomingNow: number = Date.now();
+  @State private journalOpen: boolean = false;
+  @State private journalText: string = '';
+  @State private journalStatus: string = '';
+  @State private journalAvailable: boolean = false;
+  private journal: LocalJournal | null = null;
+  private journalSaveTimer: number = -1;
+  private focus: FocusTimer = new FocusTimer();
+  private focusClock: number = -1;
+  @State private focusTaskId: string = '';
+  @State private focusStatus: string = 'idle';
+  @State private focusSeconds: number = 25 * 60;
   @State private calendarEvents: SharedCalendarEvent[] = [];
   @State private calendarChoices: CalendarSource[] = [];
   @State private calendarChoice: number = -1;
@@ -135,7 +150,7 @@ struct Index {
   }
 
   private openWidgetQuick(): void {
-    if (!this.signedIn || this.busy || this.editorOpen || !TodoWidget.takeQuickEntry()) { return; }
+    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || !TodoWidget.takeQuickEntry()) { return; }
     this.screen = AppSection.Main;
     this.drawerOpen = false;
     this.page = '日历';
@@ -147,14 +162,20 @@ struct Index {
   aboutToDisappear(): void {
     TodoWidget.onQuickEntry = null;
     clearTimeout(this.undoTimer);
+    this.flushJournal();
+    this.stopFocusTicker();
   }
 
   onPageShow(): void {
     this.openWidgetQuick();
     this.refreshCalendar(false);
+    this.upcomingNow = Date.now();
+    this.tickFocus();
+    this.ensureFocusTicker();
     this.today = dateKey(new Date());
     if (this.clock < 0) {
       this.clock = setInterval(() => {
+        this.upcomingNow = Date.now();
         const today = dateKey(new Date());
         if (today !== this.today) { this.today = today; this.updateWidget(); }
         this.refresh();
@@ -165,6 +186,8 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.flushJournal();
+    this.stopFocusTicker();
     clearInterval(this.clock);
     this.clock = -1;
   }
@@ -173,6 +196,10 @@ struct Index {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const store = new TaskStore(context.filesDir, session.accountId);
     this.store = store;
+    this.flushJournal();
+    this.journal = new LocalJournal(context.filesDir, session.accountId);
+    this.journalOpen = false;
+    this.journalAvailable = false;
     this.reminders = new LocalReminders(context, session.accountId);
     this.reminderMessage = '';
     this.cloud = new Cloud(session.token);
@@ -298,6 +325,13 @@ struct Index {
   }
 
   private resetAccount(): void {
+    this.flushJournal();
+    this.journal = null;
+    this.journalOpen = false;
+    this.journalAvailable = false;
+    this.journalText = '';
+    this.journalStatus = '';
+    this.resetFocus();
     this.cloud = null;
     this.calendarShare = null;
     this.calendarEvents = [];
@@ -900,6 +934,25 @@ struct Index {
       .fontColor(selected ? '#FFFFFF' : lunarLabel(date).term ? '#286650' : active ? '#526F60' : '#75877A')
   }
 
+  private upcomingEvent(): SharedCalendarEvent | null {
+    return nextTimedEvent(this.calendarEvents, this.upcomingNow);
+  }
+
+  @Builder
+  private upcomingCalendar() {
+    Column({ space: 5 }) {
+      Text('下一项系统日程 · 只读').fontSize(12).fontColor('#526F60').width('100%')
+      Text(this.upcomingEvent()?.title ?? '').fontSize(17).fontWeight(FontWeight.Medium)
+        .fontColor('#17392D').width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Row({ space: 8 }) {
+        Text(upcomingTime(this.upcomingEvent()?.startMs ?? this.upcomingNow, this.upcomingNow))
+          .fontSize(13).fontColor('#526F60').layoutWeight(1)
+        Text(eventCountdown(this.upcomingEvent()?.startMs ?? this.upcomingNow, this.upcomingNow))
+          .fontSize(13).fontColor('#21614E')
+      }.width('100%')
+    }.width('100%').padding(13).borderRadius(12).backgroundColor('#FFFFFF')
+  }
+
   @Builder
   private calendar() {
     Column({ space: 8 }) {
@@ -1009,6 +1062,9 @@ struct Index {
     Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 8, scroller: scroller }) {
         if (section === '日历') {
+          if (this.calendarDisplay && this.upcomingEvent()) {
+            ListItem() { this.upcomingCalendar() }
+          }
           ListItem() { this.calendar() }
         } else {
           ListItem() { this.todaySummary() }
@@ -1672,6 +1728,76 @@ struct Index {
     }
   }
 
+  private stopFocusTicker(): void {
+    if (this.focusClock >= 0) { clearInterval(this.focusClock); this.focusClock = -1; }
+  }
+
+  private ensureFocusTicker(): void {
+    if (this.focusClock < 0 && this.focus.status() === 'running') {
+      this.focusClock = setInterval(() => { this.tickFocus(); }, 1000);
+    }
+  }
+
+  private tickFocus(): void {
+    const now = Date.now();
+    const completed = this.focus.takeCompletion(now);
+    const status = this.focus.status();
+    const seconds = Math.ceil(this.focus.remainingMs(now) / 1000);
+    if (this.focusStatus !== status) { this.focusStatus = status; }
+    if (this.focusSeconds !== seconds) { this.focusSeconds = seconds; }
+    if (status !== 'running') { this.stopFocusTicker(); }
+    if (completed) { this.getUIContext().getPromptAction().showToast({ message: '25 分钟专注结束。' }); }
+  }
+
+  private resetFocus(): void {
+    this.focus.reset();
+    this.focusTaskId = '';
+    this.tickFocus();
+  }
+
+  private toggleFocus(taskId: string): void {
+    if (this.focusTaskId !== taskId && (this.focusStatus === 'running' || this.focusStatus === 'paused')) { return; }
+    if (this.focusTaskId !== taskId || this.focusStatus === 'finished') { this.resetFocus(); }
+    this.focusTaskId = taskId;
+    if (this.focusStatus === 'running') { this.focus.pause(); }
+    else { this.focus.start(); }
+    this.tickFocus();
+    this.ensureFocusTicker();
+  }
+
+  private focusTime(): string {
+    return Math.floor(this.focusSeconds / 60).toString().padStart(2, '0') + ':' +
+      (this.focusSeconds % 60).toString().padStart(2, '0');
+  }
+
+  @Builder
+  private focusPanel(task: Todo) {
+    Column({ space: 5 }) {
+      Row({ space: 8 }) {
+        Text(this.focusTaskId === task.id && this.focusStatus !== 'idle' ?
+          (this.focusStatus === 'finished' ? '专注已结束' : '专注 · ' + this.focusTime()) : '专注 25 分钟')
+          .fontSize(14).fontColor('#17392D').layoutWeight(1)
+        if (!this.focusTaskId || this.focusTaskId === task.id || this.focusStatus === 'finished') {
+          Button(this.focusTaskId !== task.id || this.focusStatus === 'idle' ? '开始' :
+            this.focusStatus === 'running' ? '暂停' : this.focusStatus === 'paused' ? '继续' : '再来一次',
+            { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor('#21614E')
+            .onClick(() => { this.toggleFocus(task.id); })
+          if (this.focusTaskId === task.id && this.focusStatus !== 'idle') {
+            Button('重置', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E')
+              .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+          }
+        } else {
+          Button('结束旧计时', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E')
+            .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+        }
+      }.width('100%')
+      Text(this.focusTaskId && this.focusTaskId !== task.id &&
+        (this.focusStatus === 'running' || this.focusStatus === 'paused') ?
+        '另一个待办正在计时或已暂停。' : '计时不更改待办状态；返回应用时会更新。')
+        .fontSize(11).fontColor('#526F60').width('100%')
+    }.width('100%').padding(10).borderRadius(10).backgroundColor('#EAF1E9')
+  }
+
   @Builder
   private editor() {
     Row({ space: 8 }) {
@@ -1684,6 +1810,9 @@ struct Index {
       Column({ space: 12 }) {
         if (this.editorCopy) {
           Text('只复制内容和归类，不复制完成状态、重复设置或提醒。').fontSize(12).fontColor('#526F60').width('100%')
+        }
+        if (this.original) {
+          this.focusPanel(this.original)
         }
         Text('标题').fontSize(13).fontColor('#526F60').width('100%')
         TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).maxLength(160).height(46)
@@ -1829,6 +1958,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.journalOpen) { this.closeJournal(); return true; }
     if (this.drawerOpen) { this.drawerOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
       this.quickOpen = false;
@@ -1874,10 +2004,72 @@ struct Index {
     this.drawerOpen = false;
   }
 
+  private openJournal(): void {
+    const store = this.journal;
+    if (!store || this.busy) { return; }
+    this.drawerOpen = false;
+    this.journalOpen = true;
+    try {
+      this.journalText = store.load();
+      this.journalAvailable = true;
+      this.journalStatus = '仅保存在这台手机，不同步。';
+    } catch (_) {
+      this.journalAvailable = false;
+      this.journalStatus = '无法读取随记，请返回后重试。';
+    }
+  }
+
+  private scheduleJournalSave(value: string): void {
+    this.journalText = value;
+    this.journalStatus = '正在保存到本机…';
+    if (this.journalSaveTimer >= 0) { clearTimeout(this.journalSaveTimer); }
+    this.journalSaveTimer = setTimeout(() => { this.flushJournal(); }, 300);
+  }
+
+  private flushJournal(): boolean {
+    if (this.journalSaveTimer >= 0) { clearTimeout(this.journalSaveTimer); this.journalSaveTimer = -1; }
+    if (!this.journal || !this.journalOpen || !this.journalAvailable) { return true; }
+    try {
+      this.journal.save(this.journalText);
+      this.journalStatus = '已保存到本机，不同步。';
+      return true;
+    } catch (_) {
+      this.journalStatus = '保存失败，内容仍在编辑框。退出前请重试。';
+      return false;
+    }
+  }
+
+  private closeJournal(): void {
+    if (this.flushJournal()) { this.journalOpen = false; }
+  }
+
+  @Builder
+  private journalScreen() {
+    Row({ space: 8 }) {
+      Text('随记').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+        .onClick(() => { this.closeJournal(); })
+    }.width('100%')
+    if (this.journalAvailable) {
+      TextArea({ placeholder: '随手写点什么…', text: this.journalText }).width('100%').layoutWeight(1)
+        .maxLength(50000).padding(14).backgroundColor('#FFFFFF').borderRadius(12)
+        .onChange((value: string) => { this.scheduleJournalSave(value); })
+    }
+    Row({ space: 8 }) {
+      Text(this.journalStatus).fontSize(12).fontColor('#526F60').layoutWeight(1)
+      if (this.journalAvailable && this.journalStatus.startsWith('保存失败')) {
+        Button('重试保存', { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor('#21614E')
+          .onClick(() => { this.flushJournal(); })
+      }
+    }.width('100%')
+  }
+
   @Builder
   private mainContent() {
     Column({ space: 12 }) {
-      if (this.screen === AppSection.Updates) {
+      if (this.journalOpen && this.signedIn) {
+        this.journalScreen()
+      } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
       } else if (this.editorOpen && this.signedIn) {
         this.editor()
@@ -1962,6 +2154,7 @@ struct Index {
           overdueCount: pendingFilterCount(this.tasks, '逾期', this.today),
           importantCount: pendingFilterCount(this.tasks, '重要', this.today),
           onSelect: (value: string) => { this.showDrawerFilter(value); },
+          onJournal: () => { this.openJournal(); },
           onClose: () => { this.drawerOpen = false; }
         }).width('78%').height('100%').constraintSize({ maxWidth: 340 })
       }

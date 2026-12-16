@@ -416,6 +416,9 @@ function Get-DefaultLayout {
         calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
         search = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 140 }
         note = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 220 }
+        memory = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 158 }
+        pomodoro = [pscustomobject]@{ left = $null; top = $null; width = 280; height = 195 }
+        nextEvent = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 150 }
     }
 }
 
@@ -472,6 +475,7 @@ function Set-Appearance {
         $card.FindName('CardTitle').Foreground = $color
         $card.FindName('QuickAdd').Foreground = $color
         $card.FindName('SearchButton').Background = $color
+        $card.FindName('MemoryGauge').Foreground = $color
     }
     Refresh-Views
 }
@@ -1553,6 +1557,180 @@ function Initialize-NoteCard($card, [string]$path) {
     })
 }
 
+function Update-MemoryCard($card) {
+    $sample = [LocalPhysicalMemory]::Read()
+    $percent = $card.FindName('MemoryPercent')
+    $gauge = $card.FindName('MemoryGauge')
+    $amounts = $card.FindName('MemoryAmounts')
+    if (-not $sample) {
+        $percent.Text = '—'
+        $gauge.Visibility = 'Collapsed'
+        $amounts.Text = '暂时无法读取系统内存。'
+        return
+    }
+    $gauge.Visibility = 'Visible'
+    $gauge.Value = $sample.Percent
+    $percent.Text = '{0:0}%' -f $sample.Percent
+    $amounts.Text = '已用 {0:0.0} / {1:0.0} GB · 可用 {2:0.0} GB' -f ($sample.Used / 1GB), ($sample.Total / 1GB), ($sample.Available / 1GB)
+}
+
+function Initialize-MemoryCard($card) {
+    if (-not ('LocalPhysicalMemory' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'LocalPhysicalMemory.cs')
+    }
+    $timer = [Windows.Threading.DispatcherTimer]::new([Windows.Threading.DispatcherPriority]::Background)
+    $timer.Interval = [TimeSpan]::FromSeconds(3)
+    $timer.Tag = $card
+    $timer.Add_Tick({
+        param($sender, $eventArgs)
+        if ($sender.Tag -and $sender.Tag.IsVisible) { Update-MemoryCard $sender.Tag }
+        else { $sender.Stop() }
+    })
+    $content = $card.FindName('MemoryContent')
+    $content.Tag = $timer
+    $card.Add_IsVisibleChanged({
+        param($sender, $eventArgs)
+        $clock = $sender.FindName('MemoryContent').Tag
+        if (-not $clock) { return }
+        if ($sender.IsVisible) {
+            Update-MemoryCard $sender
+            $clock.Start()
+        } else { $clock.Stop() }
+    })
+    $card.Add_Closed({
+        param($sender, $eventArgs)
+        $panel = $sender.FindName('MemoryContent')
+        if ($panel.Tag) {
+            $panel.Tag.Stop()
+            $panel.Tag.Tag = $null
+            $panel.Tag = $null
+        }
+    })
+}
+
+function Get-NextDesktopEvent([object[]]$events, [datetime]$now = [datetime]::Now) {
+    $nowUtc = $now.ToUniversalTime()
+    $nearest = $null
+    $nearestStart = [datetime]::MaxValue
+    foreach ($event in $events) {
+        if (-not $event -or $event.allDay -or $event.start -isnot [datetime]) { continue }
+        $starts = $event.start.ToUniversalTime()
+        if ($starts -le $nowUtc -or $starts -ge $nearestStart) { continue }
+        $nearest = $event
+        $nearestStart = $starts
+    }
+    if ($nearest) {
+        $seconds = [long][Math]::Ceiling(($nearestStart - $nowUtc).TotalSeconds)
+        $remaining = if ($seconds -lt 60) { "$seconds 秒" } else {
+            $mins = [long][Math]::Ceiling($seconds / 60.0)
+            $days = [long][Math]::Floor($mins / 1440.0)
+            $hours = [long][Math]::Floor(($mins % 1440) / 60.0)
+            $parts = @()
+            if ($days) { $parts += "$days 天" }
+            if ($hours) { $parts += "$hours 小时" }
+            if ($mins % 60) { $parts += "$($mins % 60) 分钟" }
+            $parts -join ' '
+        }
+        [pscustomobject]@{
+            title = [string]$nearest.title
+            starts = $nearestStart.ToLocalTime().ToString('M月d日 HH:mm')
+            remaining = "还有 $remaining"
+        }
+    }
+}
+
+function Update-NextEventCard($card, [datetime]$now = [datetime]::Now) {
+    $next = if ($script:account) { Get-NextDesktopEvent $script:phoneCalendarEvents $now }
+    $headline = if ($next) { $next.title } else { '暂无即将开始的日程' }
+    $subtext = if ($next) { $next.starts + ' · ' + $next.remaining } else { '' }
+    $hint = if (-not $script:account) { '登录同一账号后查看手机日程' }
+        elseif ($script:phoneCalendarStatus) { '同步暂不可用，显示上次读取结果' }
+        else { '手机日程 · 只读' }
+    foreach ($item in @(@('NextEventTitle',$headline), @('NextEventTime',$subtext), @('NextEventHint',$hint))) {
+        $element = $card.FindName($item[0])
+        if ($element.Text -cne $item[1]) { $element.Text = $item[1] }
+    }
+}
+
+function New-PomodoroState {
+    @{ phase = 'focus'; remaining = 1500.0; deadline = $null }
+}
+
+function Get-PomodoroPhaseSeconds([string]$phase) {
+    if ($phase -eq 'break') { return 300.0 }
+    return 1500.0
+}
+
+function Step-Pomodoro($state, [string]$action, [DateTimeOffset]$now) {
+    $completed = $false
+    if ($null -ne $state.deadline) {
+        $remaining = ($state.deadline - $now).TotalSeconds
+        if ($remaining -le 0) {
+            $state.phase = if ($state.phase -eq 'focus') { 'break' } else { 'focus' }
+            $state.remaining = Get-PomodoroPhaseSeconds $state.phase
+            $state.deadline = $null
+            $completed = $true
+        } else {
+            $state.remaining = $remaining
+        }
+    }
+    switch ($action) {
+        'toggle' {
+            if (-not $completed) {
+                if ($null -eq $state.deadline) { $state.deadline = $now.AddSeconds($state.remaining) }
+                else { $state.deadline = $null }
+            }
+        }
+        'reset' {
+            $state.deadline = $null
+            $state.remaining = Get-PomodoroPhaseSeconds $state.phase
+        }
+    }
+    return $completed
+}
+
+function Paint-PomodoroCard($card, $state, [bool]$completed) {
+    $seconds = [int][Math]::Ceiling($state.remaining)
+    $card.FindName('PomodoroTime').Text = '{0:00}:{1:00}' -f [int][Math]::Floor($seconds / 60), ($seconds % 60)
+    $card.FindName('PomodoroPhase').Text = if ($state.phase -eq 'focus') { '专注 · 25 分钟' } else { '休息 · 5 分钟' }
+    $card.FindName('PomodoroToggle').Content = if ($null -ne $state.deadline) { '暂停' }
+        elseif ($state.remaining -lt (Get-PomodoroPhaseSeconds $state.phase)) { '继续' }
+        else { '开始' }
+    if ($completed) {
+        $card.FindName('PomodoroStatus').Text = if ($state.phase -eq 'break') { '专注结束，可以休息了' } else { '休息结束，可以继续专注了' }
+    }
+}
+
+function Update-PomodoroCard([string]$action = 'tick', $card = $null) {
+    $completed = Step-Pomodoro $script:pomodoroState $action ([DateTimeOffset]::UtcNow)
+    if ($null -eq $card -and $script:cards.ContainsKey('pomodoro')) { $card = $script:cards['pomodoro'] }
+    if ($card) {
+        if ($action -ne 'tick') { $card.FindName('PomodoroStatus').Text = '' }
+        Paint-PomodoroCard $card $script:pomodoroState $completed
+    }
+    if ($completed -and -not $script:smokeMode) {
+        try { [Media.SystemSounds]::Asterisk.Play() } catch {}
+    }
+    if ($null -eq $script:pomodoroState.deadline) { $script:pomodoroTimer.Stop() }
+    elseif (-not $script:pomodoroTimer.IsEnabled) { $script:pomodoroTimer.Start() }
+}
+
+function Initialize-PomodoroCard($card) {
+    if ($null -eq $script:pomodoroState) { $script:pomodoroState = New-PomodoroState }
+    if ($null -eq $script:pomodoroTimer) {
+        $script:pomodoroTimer = [Windows.Threading.DispatcherTimer]::new()
+        $script:pomodoroTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+        $script:pomodoroTimer.Add_Tick({ Update-PomodoroCard })
+    }
+    $card.FindName('PomodoroToggle').Add_Click({ param($sender, $eventArgs)
+        Update-PomodoroCard 'toggle' ([Windows.Window]::GetWindow($sender))
+    })
+    $card.FindName('PomodoroReset').Add_Click({ param($sender, $eventArgs)
+        Update-PomodoroCard 'reset' ([Windows.Window]::GetWindow($sender))
+    })
+    Update-PomodoroCard 'tick' $card
+}
+
 function Open-Card([string]$kind, [bool]$activate = $true) {
     if (-not $script:cards.ContainsKey($kind)) {
         $card = Open-Window 'Mini.xaml'
@@ -1598,6 +1776,24 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                 $card.MinHeight = 145
                 $card.FindName('NoteContent').Visibility = 'Visible'
                 Initialize-NoteCard $card (Join-Path $dataDirectory 'desktop-note.json')
+            } elseif ($kind -eq 'memory') {
+                $slot = 4
+                $card.Title = $card.FindName('CardTitle').Text = '内存'
+                $card.MinHeight = 140
+                $card.FindName('MemoryContent').Visibility = 'Visible'
+                Initialize-MemoryCard $card
+            } elseif ($kind -eq 'pomodoro') {
+                $slot = 5
+                $card.Title = $card.FindName('CardTitle').Text = '番茄钟'
+                $card.MinHeight = 185
+                $card.FindName('PomodoroContent').Visibility = 'Visible'
+                Initialize-PomodoroCard $card
+            } elseif ($kind -eq 'nextEvent') {
+                $slot = 6
+                $card.Title = $card.FindName('CardTitle').Text = '下一场日程'
+                $card.MinHeight = 135
+                $card.FindName('NextEventContent').Visibility = 'Visible'
+                Update-NextEventCard $card
             } else {
                 $slot = 2
                 $card.Title = $card.FindName('CardTitle').Text = '网页搜索'
@@ -1650,6 +1846,26 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             $card.Left = [Math]::Max($area.Left, $card.Left - 364)
             $noteTop = $area.Top + 44 + [double]$script:layout.calendar.height
             $card.Top = [Math]::Max($area.Top, [Math]::Min($noteTop, $area.Bottom - $card.Height - 24))
+        }
+        if ($slot -eq 4) {
+            $memoryLeft = $card.Left - 728
+            if ($memoryLeft -ge $area.Left) { $card.Left = $memoryLeft }
+            else {
+                $memoryTop = $area.Top + 64 + [double]$script:layout.height + [double]$script:layout.search.height
+                $card.Top = [Math]::Max($area.Top, [Math]::Min($memoryTop, $area.Bottom - $card.Height - 24))
+            }
+        }
+        if ($slot -eq 6) {
+            $card.Left = [Math]::Max($area.Left, $card.Left - 364)
+            $eventTop = $area.Top + 64 + [double]$script:layout.calendar.height + [double]$script:layout.note.height
+            $card.Top = [Math]::Max($area.Top, [Math]::Min($eventTop, $area.Bottom - $card.Height - 24))
+        }
+        if ($slot -eq 5) {
+            $timerLeft = $card.Left - 728
+            $timerTop = $area.Top + 44 + [double]$script:layout.memory.height
+            if ($timerLeft -ge $area.Left) { $card.Left = $timerLeft }
+            else { $timerTop += 40 + [double]$script:layout.height + [double]$script:layout.search.height }
+            $card.Top = [Math]::Max($area.Top, [Math]::Min($timerTop, $area.Bottom - $card.Height - 24))
         }
         $system = [Windows.SystemParameters]
         if ($null -ne $geometry.left -and $geometry.left -ge $system::VirtualScreenLeft -and
@@ -2002,7 +2218,7 @@ try {
                 if ($cachedAccount) { Set-Account $cachedAccount }
             }
             foreach ($kind in @($script:layout.openCards)) {
-                if ($kind -in @('todo', 'calendar', 'search', 'note')) { Open-Card $kind $false }
+                if ($kind -in @('todo', 'calendar', 'search', 'note', 'memory', 'pomodoro', 'nextEvent')) { Open-Card $kind $false }
             }
             Sync-MainTasks
         }

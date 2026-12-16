@@ -96,7 +96,9 @@ function Update-PhoneCalendarSync {
             }
         } finally { $worker.engine.Dispose() }
     }
-    if ($script:smokeMode -or ($script:filter -notin @('CalendarFilter','BrowseFilter') -and -not ($script:cards -and $script:cards.ContainsKey('calendar') -and $script:cards['calendar'].IsVisible)) -or -not $script:account -or
+    $eventCardOpen = $script:cards -and $script:cards.ContainsKey('nextEvent') -and $script:cards['nextEvent'].IsVisible
+    if ($eventCardOpen) { Update-NextEventCard $script:cards['nextEvent'] }
+    if ($script:smokeMode -or (-not $eventCardOpen -and $script:filter -notin @('CalendarFilter','BrowseFilter') -and -not ($script:cards -and $script:cards.ContainsKey('calendar') -and $script:cards['calendar'].IsVisible)) -or -not $script:account -or
         $script:phoneCalendarWorker -or [datetime]::UtcNow -lt $script:phoneCalendarNextCheck) { return }
     $script:phoneCalendarNextCheck=[datetime]::UtcNow.AddSeconds(60)
     $engine=$null

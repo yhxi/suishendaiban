@@ -20,6 +20,7 @@ export struct TodoDrawer {
   @Prop importantCount: number = 0;
   onSelect: (value: string) => void = (_: string) => {};
   onClose: () => void = () => {};
+  onJournal: () => void = () => {};
 
   @Builder
   private category(label: string, symbol: string, count: number, key: string = label) {
@@ -71,6 +72,9 @@ export struct TodoDrawer {
         this.category('今天', '◷', this.todayCount)
         this.category('逾期', '!', this.overdueCount)
         this.category('重要', '☆', this.importantCount)
+        Button('随记  ›', { type: ButtonType.Normal }).width('100%').height(43).fontSize(15)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10)
+          .onClick(() => { this.onJournal(); })
         if (this.listSupport) {
           Row() {
             Text('自定义清单').fontSize(15).fontColor('#526F60').layoutWeight(1)

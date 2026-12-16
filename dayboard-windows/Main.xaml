@@ -24,6 +24,9 @@
                                     <MenuItem Header="月历卡" Tag="calendar" IsCheckable="True"/>
                                     <MenuItem Header="搜索卡" Tag="search" IsCheckable="True"/>
                                     <MenuItem Header="随记卡片" Tag="note" IsCheckable="True"/>
+                                    <MenuItem Header="内存卡片" Tag="memory" IsCheckable="True"/>
+                                    <MenuItem Header="番茄钟" Tag="pomodoro" IsCheckable="True"/>
+                                    <MenuItem Header="下一场日程" Tag="nextEvent" IsCheckable="True"/>
                                 </ContextMenu>
                             </Button.ContextMenu>
                             <StackPanel Orientation="Horizontal">

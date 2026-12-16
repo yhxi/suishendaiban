@@ -101,6 +101,33 @@
                              Background="Transparent" BorderBrush="#62859B8E" BorderThickness="1"
                              Padding="7,5" AutomationProperties.Name="本机随记"/>
                 </DockPanel>
+                <StackPanel x:Name="MemoryContent" Visibility="Collapsed" Margin="0,4,0,10">
+                    <DockPanel Margin="0,0,0,5">
+                        <TextBlock DockPanel.Dock="Right" x:Name="MemoryPercent" Text="—" FontWeight="SemiBold" FontSize="19"/>
+                        <TextBlock Text="物理内存" Foreground="#465F53" FontSize="12" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <ProgressBar x:Name="MemoryGauge" Minimum="0" Maximum="100" Height="7"
+                                 Foreground="#17604E" Background="#87D3E5DC" BorderThickness="0"
+                                 AutomationProperties.Name="物理内存使用率"/>
+                    <TextBlock x:Name="MemoryAmounts" Text="等待读取…" Foreground="#465F53" FontSize="12"
+                               Margin="0,7,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel x:Name="NextEventContent" Visibility="Collapsed" Margin="0,2,0,6">
+                    <TextBlock x:Name="NextEventTitle" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                    <TextBlock x:Name="NextEventTime" FontSize="12" Foreground="#17604E" Margin="0,5,0,0"/>
+                    <TextBlock x:Name="NextEventHint" FontSize="11" Foreground="#586F65" Margin="0,5,0,0"/>
+                </StackPanel>
+                <StackPanel x:Name="PomodoroContent" Visibility="Collapsed" Margin="0,0,0,7">
+                    <TextBlock x:Name="PomodoroPhase" Foreground="#465F53" FontSize="12"/>
+                    <TextBlock x:Name="PomodoroTime" Foreground="#21372E" FontSize="31" FontFamily="Consolas"
+                               Margin="0,0,0,3" AutomationProperties.Name="番茄钟剩余时间"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="PomodoroToggle" Content="开始" Style="{DynamicResource PrimaryButton}" Padding="12,4" Margin="0,0,6,0"/>
+                        <Button x:Name="PomodoroReset" Content="重置" Padding="12,4"/>
+                    </StackPanel>
+                    <TextBlock x:Name="PomodoroStatus" Foreground="#465F53" FontSize="11" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
                 <Grid x:Name="SearchContent" Visibility="Collapsed">
                     <DockPanel VerticalAlignment="Top" Margin="0,6,0,10">
                         <Button x:Name="SearchButton" DockPanel.Dock="Right" Content="搜索" Style="{DynamicResource PrimaryButton}" Padding="9,4"/>
