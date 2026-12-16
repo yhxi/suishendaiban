@@ -5,7 +5,8 @@ import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_RE
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
-import { FailedTaskChange, TaskStore } from '../sync/TaskStore';
+import { DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
+import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
 import { LocalReminders } from '../reminders/LocalReminders';
@@ -24,13 +25,23 @@ import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
 enum AppSection {
-  Main, Settings, Account, Updates, CalendarShare
+  Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted
 }
 
 @Entry
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
+  @State private bulkOpen: boolean = false;
+  @State private bulkQuery: string = '';
+  @State private bulkIds: string[] = [];
+  @State private bulkDate: string = '';
+  @State private bulkDayChoice: number = 1;
+  @State private bulkConfirmed: string[] = [];
+  @State private bulkError: string = '';
+  private bulkSource: Todo[] | null = null;
+  private bulkFilter: string = '';
+  private bulkVisible: Todo[] = [];
   @State private upcomingNow: number = Date.now();
   @State private journalOpen: boolean = false;
   @State private journalText: string = '';
@@ -52,6 +63,7 @@ struct Index {
   @State private calendarEvents: SharedCalendarEvent[] = [];
   @State private calendarLocalPhase: CalendarLocalPhase = 'unread';
   @State private calendarLocalReadAt: number = 0;
+  @State private calendarRecurringIncomplete: boolean = false;
   private calendarView: CalendarReadView = new CalendarReadView();
   private noCalendarEvents: SharedCalendarEvent[] = [];
   @State private calendarChoices: CalendarSource[] = [];
@@ -124,6 +136,8 @@ struct Index {
   @State private editorCopy: boolean = false;
   @State private lastSyncAt: string = '';
   @State private syncState: SyncState | null = null;
+  @State private deletedTasks: DeletedTask[] = [];
+  @State private deletedError: string = '';
   @State private undoTask: Todo | null = null;
   private undoTimer: number = -1;
   @State private syncAuthRequired: boolean = false;
@@ -162,7 +176,7 @@ struct Index {
   }
 
   private openWidgetQuick(): void {
-    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || !TodoWidget.takeQuickEntry()) { return; }
+    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen || !TodoWidget.takeQuickEntry()) { return; }
     this.screen = AppSection.Main;
     this.drawerOpen = false;
     this.page = '日历';
@@ -338,6 +352,9 @@ struct Index {
   }
 
   private resetAccount(): void {
+    this.closeBulkReschedule();
+    this.bulkSource = null;
+    this.bulkVisible = [];
     this.flushJournal();
     this.journal = null;
     this.journalOpen = false;
@@ -376,6 +393,8 @@ struct Index {
     this.selectedList = '';
     this.syncState = null;
     this.lastSyncAt = '';
+    this.deletedTasks = [];
+    this.deletedError = '';
     this.undoTask = null;
     clearTimeout(this.undoTimer);
     this.updateWidget();
@@ -630,7 +649,7 @@ struct Index {
     const store = this.store;
     if (!store || this.busy) { return; }
     try {
-      store.enqueue({ kind: 'remove', taskId: task.id, time: new Date().toISOString(), fields: {} });
+      store.removeTasks([task]);
       this.undoTask = task;
       this.editorOpen = false;
       this.display(store);
@@ -647,7 +666,7 @@ struct Index {
     const store = this.store;
     if (!task || !store) { return; }
     try {
-      store.enqueue({ kind: 'restore', taskId: task.id, time: new Date().toISOString(), fields: {}, restored: task });
+      if (!store.restoreDeleted(task.id)) { throw new Error('Deletion unavailable'); }
       this.undoTask = null;
       clearTimeout(this.undoTimer);
       this.display(store);
@@ -774,6 +793,7 @@ struct Index {
     this.calendarEvents = [];
     this.calendarLocalPhase = 'unread';
     this.calendarLocalReadAt = 0;
+    this.calendarRecurringIncomplete = false;
     this.calendarView = new CalendarReadView();
   }
 
@@ -966,8 +986,7 @@ struct Index {
   }
 
   private localCalendarCaption(hasEvent: boolean): string {
-    return calendarLocalCaption(this.calendarLocalPhase, hasEvent, this.calendarLocalReadAt ?
-      upcomingTime(this.calendarLocalReadAt, this.upcomingNow) : '');
+    return calendarLocalCaption(this.calendarLocalPhase, hasEvent, this.calendarRecurringIncomplete);
   }
 
   @Builder
@@ -996,6 +1015,11 @@ struct Index {
               })
           }
         }.width('100%')
+        if (this.calendarLocalReadAt > 0 && this.calendarLocalPhase !== 'ready') {
+          Text((this.calendarLocalPhase === 'partial' ? '读取时间 ' : '上次读取 ') +
+            upcomingTime(this.calendarLocalReadAt, this.upcomingNow))
+            .fontSize(11).fontColor('#526F60').width('100%').maxLines(1)
+        }
       }
     }.width('100%').padding(13).borderRadius(12).backgroundColor('#FFFFFF')
   }
@@ -1121,6 +1145,16 @@ struct Index {
               .onChange((value: string) => { this.query = value; })
           }
           ListItem() { this.filters() }
+          if (this.tasks.some((task: Todo) => !task.completedAt)) {
+            ListItem() {
+              Row() {
+                Blank()
+                Button('批量改期', { type: ButtonType.Normal }).height(34).fontSize(12).borderRadius(9)
+                  .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                  .onClick(() => { this.openBulkReschedule(); })
+              }.width('100%')
+            }
+          }
         }
         ListItem() {
           Row() {
@@ -1346,7 +1380,7 @@ struct Index {
         Text('›').fontSize(25).fontColor('#658073')
       }.width('100%').padding({ left: 15, right: 15, top: 13, bottom: 13 })
     }.width('100%').borderRadius(12).backgroundColor('#FFFFFF').padding(0)
-      .onClick(() => { this.screen = target; })
+      .onClick(() => { if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); } else { this.screen = target; } })
   }
 
   private updateCalendarSettings(): void {
@@ -1499,6 +1533,7 @@ struct Index {
       this.calendarNeedsReadPermission = false;
       this.calendarEvents = events;
       const partial = share.partialRead;
+      this.calendarRecurringIncomplete = share.recurringReadIncomplete;
       this.calendarLocalPhase = partial ? 'partial' : 'ready';
       this.calendarLocalReadAt = Date.now();
       this.upcomingNow = this.calendarLocalReadAt;
@@ -1727,12 +1762,74 @@ struct Index {
     }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
+  private showRecentlyDeleted(): void {
+    this.deletedError = '';
+    this.deletedTasks = this.store?.recentlyDeleted() ?? [];
+    this.screen = AppSection.RecentlyDeleted;
+  }
+
+  private restoreRecentTask(taskId: string): void {
+    const store = this.store;
+    if (!store || this.busy) { return; }
+    this.deletedError = '';
+    try {
+      if (!store.restoreDeleted(taskId)) {
+        this.deletedError = '这条记录已过期或已恢复。';
+      } else {
+        if (this.undoTask?.id === taskId) {
+          this.undoTask = null;
+          clearTimeout(this.undoTimer);
+        }
+        this.display(store);
+        this.refresh();
+      }
+      this.deletedTasks = store.recentlyDeleted();
+    } catch (_) {
+      this.deletedError = '无法在本机保存恢复操作，待办仍在最近删除中。';
+    }
+  }
+
+  private deletedLabel(at: number): string {
+    const d = new Date(at);
+    return (d.getMonth() + 1).toString() + ' 月 ' + d.getDate().toString() + ' 日删除';
+  }
+
+  @Builder
+  private recentlyDeletedPage() {
+    Column({ space: 9 }) {
+      Text('仅显示在此设备删除的待办，保留 7 天。').fontSize(13).fontColor('#526F60').width('100%')
+      if (this.deletedError) { Text(this.deletedError).fontSize(12).fontColor('#9A3C2A').width('100%') }
+      if (!this.deletedTasks.length) {
+        Text('没有最近删除的待办').fontSize(15).fontColor('#526F60').margin({ top: 18 }).width('100%')
+      } else {
+        List({ space: 8 }) {
+          ForEach(this.deletedTasks, (entry: DeletedTask) => {
+            ListItem() {
+              Row({ space: 8 }) {
+                Column({ space: 4 }) {
+                  Text(entry.task.title).fontSize(16).fontColor('#17392D').maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                  Text(this.deletedLabel(entry.deletedAt)).fontSize(12).fontColor('#526F60').width('100%')
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button('恢复', { type: ButtonType.Normal }).height(36).fontSize(13).fontColor('#21614E')
+                  .backgroundColor('#EAF1E9').enabled(!this.busy)
+                  .accessibilityText('恢复待办 ' + entry.task.title)
+                  .onClick(() => { this.restoreRecentTask(entry.task.id); })
+              }.width('100%').padding(12).borderRadius(12).backgroundColor('#FFFFFF')
+            }
+          }, (entry: DeletedTask) => entry.task.id)
+        }.width('100%').layoutWeight(1)
+      }
+    }.width('100%').layoutWeight(1)
+  }
+
   @Builder
   private settings() {
     Column({ space: 9 }) {
       this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
         this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
       if (this.signedIn) {
+        this.settingRow('最近删除', '恢复本机 7 天内删除的待办', AppSection.RecentlyDeleted)
         this.settingRow('联动系统日历', this.calendarSharing ? '已共享到 Windows' :
           this.calendarDisplay ? '已在手机显示' : '选择日历和显示范围',
           AppSection.CalendarShare)
@@ -2075,6 +2172,11 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.bulkOpen) {
+      if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; }
+      else { this.closeBulkReschedule(); }
+      return true;
+    }
     if (this.journalOpen) { this.closeJournal(); return true; }
     if (this.drawerOpen) { this.drawerOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
@@ -2085,7 +2187,7 @@ struct Index {
       this.editorOpen = false;
       return true;
     }
-    if (this.screen === AppSection.CalendarShare) {
+    if (this.screen === AppSection.CalendarShare || this.screen === AppSection.RecentlyDeleted) {
       this.screen = AppSection.Settings;
       return true;
     }
@@ -2105,6 +2207,7 @@ struct Index {
       return '设置';
     }
     if (this.screen === AppSection.CalendarShare) { return '联动系统日历'; }
+    if (this.screen === AppSection.RecentlyDeleted) { return '最近删除'; }
     if (this.screen === AppSection.Account) {
       return '账号管理';
     }
@@ -2181,10 +2284,151 @@ struct Index {
     }.width('100%')
   }
 
+  private openBulkReschedule(): void {
+    if (this.busy || !this.store) { return; }
+    if (this.page === '清单') { this.rememberOffset(this.listScroller, this.page); }
+    this.quickOpen = false;
+    this.bulkOpen = true;
+    this.bulkIds = [];
+    this.bulkConfirmed = [];
+    this.bulkQuery = '';
+    this.bulkError = '';
+    this.setBulkDay(1);
+  }
+
+  private closeBulkReschedule(): void {
+    this.bulkOpen = false;
+    this.bulkIds = [];
+    this.bulkConfirmed = [];
+    this.bulkQuery = '';
+    this.bulkError = '';
+  }
+
+  private setBulkDay(choice: number): void {
+    this.bulkDayChoice = choice;
+    this.bulkDate = quickRescheduleDate(dateKey(new Date()), choice);
+    this.bulkConfirmed = [];
+    this.bulkError = '';
+  }
+
+  private bulkRows(): Todo[] {
+    if (this.bulkSource !== this.tasks || this.bulkFilter !== this.bulkQuery) {
+      this.bulkSource = this.tasks;
+      this.bulkFilter = this.bulkQuery;
+      this.bulkVisible = bulkSearch(this.tasks, this.bulkQuery);
+    }
+    return this.bulkVisible;
+  }
+
+  private bulkCount(): number {
+    return bulkCandidates(this.tasks, this.bulkIds, this.bulkDate).length;
+  }
+
+  private toggleBulkTask(id: string, checked: boolean): void {
+    if (checked && !this.bulkIds.includes(id)) { this.bulkIds = this.bulkIds.concat(id); }
+    else if (!checked) { this.bulkIds = this.bulkIds.filter((value: string) => value !== id); }
+    this.bulkError = '';
+  }
+
+  private prepareBulkReschedule(): void {
+    this.bulkError = '';
+    this.bulkConfirmed = bulkCandidates(this.tasks, this.bulkIds, this.bulkDate).map((row: Todo) => row.id);
+  }
+
+  private saveBulkReschedule(): void {
+    const store = this.store;
+    if (!store || this.busy || this.bulkConfirmed.length === 0) { return; }
+    let count: number;
+    try {
+      count = store.bulkReschedule(this.bulkConfirmed, this.bulkDate);
+    } catch (_) {
+      this.bulkError = '保存失败，未提交这批改期。可重试。';
+      return;
+    }
+    if (count === 0) {
+      this.bulkConfirmed = [];
+      this.bulkError = '有待办状态已变化，请重新核对确认。';
+      return;
+    }
+    this.closeBulkReschedule();
+    this.display(store);
+    this.refresh();
+    this.getUIContext().getPromptAction().showToast({ message: '已在本机改期 ' + count.toString() + ' 项。' });
+  }
+
+  @Builder
+  private bulkReschedulePage() {
+    Row({ space: 8 }) {
+      Text('批量改期').fontSize(26).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+        .onClick(() => {
+          if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; this.bulkError = ''; }
+          else { this.closeBulkReschedule(); }
+        })
+    }.width('100%')
+    if (this.bulkConfirmed.length > 0) {
+      Column({ space: 9 }) {
+        Text('确认将 ' + this.bulkConfirmed.length.toString() + ' 项待办改到 ' + dayTitle(this.bulkDate) + '？')
+          .fontSize(18).fontColor('#17392D').width('100%')
+        Text('只改截止日期。先保存在本机，再按原同步队列上传。')
+          .fontSize(13).fontColor('#526F60').width('100%')
+      }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+      Blank().layoutWeight(1)
+    } else {
+      Row({ space: 8 }) {
+        Button('明天', { type: ButtonType.Normal }).height(36)
+          .fontColor(this.bulkDayChoice === 1 ? '#FFFFFF' : '#21614E')
+          .backgroundColor(this.bulkDayChoice === 1 ? '#21614E' : '#EAF1E9')
+          .onClick(() => { this.setBulkDay(1); })
+        Button('下周一', { type: ButtonType.Normal }).height(36)
+          .fontColor(this.bulkDayChoice === 2 ? '#FFFFFF' : '#21614E')
+          .backgroundColor(this.bulkDayChoice === 2 ? '#21614E' : '#EAF1E9')
+          .onClick(() => { this.setBulkDay(2); })
+        Text(dayTitle(this.bulkDate)).fontSize(13).fontColor('#526F60').layoutWeight(1)
+      }.width('100%')
+      TextInput({ placeholder: '搜索未完成的待办', text: this.bulkQuery }).height(41).backgroundColor('#FFFFFF')
+        .onChange((value: string) => { this.bulkQuery = value; })
+      if (this.bulkRows().length === 0) {
+        Text('没有符合条件的未完成待办').fontSize(13).fontColor('#526F60').padding(10)
+      }
+      List({ space: 6 }) {
+        Repeat<Todo>(this.bulkRows())
+          .each((entry: RepeatItem<Todo>) => {
+            ListItem() {
+              Row({ space: 8 }) {
+                Checkbox({ name: 'bulk:' + entry.item.id }).select(this.bulkIds.includes(entry.item.id))
+                  .enabled(entry.item.dueDate !== this.bulkDate).selectedColor('#21614E')
+                  .accessibilityText('选择 ' + entry.item.title)
+                  .onChange((checked: boolean) => { this.toggleBulkTask(entry.item.id, checked); })
+                Column({ space: 4 }) {
+                  Text(entry.item.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(2)
+                  Text(entry.item.dueDate === this.bulkDate ? '已在目标日期' :
+                    entry.item.dueDate ? dueLabel(entry.item, this.today) : '无截止日期')
+                    .fontSize(12).fontColor('#526F60').width('100%')
+                }.layoutWeight(1)
+              }.width('100%').padding(8).borderRadius(10).backgroundColor('#FFFFFF')
+            }
+          }).key((task: Todo) => task.id + ':' + task.updatedAt).virtualScroll()
+      }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+    }
+    if (this.bulkError) {
+      Text(this.bulkError).fontSize(13).fontColor('#9A3C2A').width('100%')
+    }
+    Button(this.bulkConfirmed.length > 0 ? '确认改期 ' + this.bulkConfirmed.length.toString() + ' 项' :
+      '下一步 · 已选 ' + this.bulkCount().toString() + ' 项', { type: ButtonType.Normal })
+      .width('100%').height(44).borderRadius(10).backgroundColor('#21614E')
+      .enabled(!this.busy && this.bulkCount() > 0).onClick(() => {
+        if (this.bulkConfirmed.length > 0) { this.saveBulkReschedule(); }
+        else { this.prepareBulkReschedule(); }
+      })
+  }
+
   @Builder
   private mainContent() {
     Column({ space: 12 }) {
-      if (this.journalOpen && this.signedIn) {
+      if (this.bulkOpen && this.signedIn) {
+        this.bulkReschedulePage()
+      } else if (this.journalOpen && this.signedIn) {
         this.journalScreen()
       } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
@@ -2208,6 +2452,8 @@ struct Index {
           this.settings()
         } else if (this.screen === AppSection.CalendarShare) {
           this.calendarSharingSettings()
+        } else if (this.screen === AppSection.RecentlyDeleted && this.signedIn) {
+          this.recentlyDeletedPage()
         } else if (this.screen === AppSection.Account || !this.signedIn) {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {

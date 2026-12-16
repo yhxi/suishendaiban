@@ -82,6 +82,7 @@ function Disconnect-CloudAccount {
 }
 
 function Write-MainSyncState($state) {
+    if (-not $state.ContainsKey('recentlyDeleted')) { $state.recentlyDeleted=@(Get-RecentDeleted $script:recentlyDeleted) }
     Write-Json $script:syncPath $state
     $script:syncState = $state
 }
@@ -104,11 +105,16 @@ function Open-TaskProfile([string]$path) {
     $script:tasks = @($tasks | Where-Object { $null -ne $_ })
     $script:activeList = ''
     $script:lists = @()
+    $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists
-    if ($state) { $script:lists = @($state.lists | Where-Object { $_ }) }
+    if ($state) {
+        $script:lists = @($state.lists | Where-Object { $_ })
+        $script:recentlyDeleted = @(Get-RecentDeleted $state.recentlyDeleted)
+    }
     elseif ([IO.File]::Exists($path)) {
         $local = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
         $script:lists = @($local.lists | Where-Object { $_ })
+        $script:recentlyDeleted = @(Get-RecentDeleted $local.recentlyDeleted)
     }
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
@@ -149,7 +155,7 @@ function Get-SyncOperationKeys($op) {
             }
             break
         }
-        '^/v1/tasks/([^/]+)$' { $targets+='task:'+$Matches[1] }
+        '^/v1/tasks/([^/]+)(?:/restore)?$' { $targets+='task:'+$Matches[1] }
         '^/v1/lists$' { if ($op.body.id) { $targets+='list:'+[string]$op.body.id } }
         '^/v1/lists/([^/]+)$' { $targets+='list:'+$Matches[1] }
     }

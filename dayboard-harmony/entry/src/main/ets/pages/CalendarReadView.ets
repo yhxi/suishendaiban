@@ -4,12 +4,11 @@ import { nextTimedEvent } from './UpcomingEvent';
 
 export type CalendarLocalPhase = 'unread' | 'reading' | 'ready' | 'partial' | 'failed';
 
-export function calendarLocalCaption(phase: CalendarLocalPhase, hasEvent: boolean, lastRead: string): string {
-  const previous = lastRead ? ' · 上次读取 ' + lastRead : '';
+export function calendarLocalCaption(phase: CalendarLocalPhase, hasEvent: boolean, incompleteRepeats: boolean): string {
   switch (phase) {
-    case 'reading': return '正在读取系统日历…' + previous;
-    case 'partial': return (hasEvent ? '部分日程未读到，下一项可能不完整' : '读取不完整，无法确认下一项') + previous;
-    case 'failed': return '本次未能读取系统日历' + previous;
+    case 'reading': return '正在读取系统日历…';
+    case 'partial': return incompleteRepeats ? '重复日程未读全' : '部分日程未读全';
+    case 'failed': return '系统日历读取失败';
     case 'ready': return hasEvent ? '' : '所选范围内没有下一条定时日程';
     default: return '尚未读取系统日历';
   }

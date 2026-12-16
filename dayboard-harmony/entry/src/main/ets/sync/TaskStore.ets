@@ -2,6 +2,7 @@ import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { Snapshot, Todo, TaskFields, TodoList } from './Cloud';
+import { bulkCandidates, validBulkDate } from './BulkReschedule';
 
 export interface PendingChange {
   kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore';
@@ -21,6 +22,13 @@ export interface FailedTaskChange {
   time: string;
 }
 
+export const DELETED_TASK_RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
+
+export interface DeletedTask {
+  task: Todo;
+  deletedAt: number;
+}
+
 interface TaskDocument {
   version: number;
   tasks: Todo[];
@@ -28,6 +36,7 @@ interface TaskDocument {
   pending: PendingChange[];
   lastSyncAt?: string;
   revision?: number;
+  deleted?: DeletedTask[];
 }
 
 export class TaskStore {
@@ -128,6 +137,66 @@ export class TaskStore {
     this.persist(this.document.tasks, this.document.pending.concat(change));
   }
 
+  bulkReschedule(confirmedIds: string[], dueDate: string): number {
+    if (!validBulkDate(dueDate) || confirmedIds.length === 0) { return 0; }
+    const rows = bulkCandidates(this.visible(), confirmedIds, dueDate);
+    // An intervening completion/deletion/no-op requires confirmation again, never a partial local write.
+    if (rows.length !== confirmedIds.length) { return 0; }
+    const time = new Date().toISOString();
+    const changes = rows.map((task: Todo): PendingChange => ({
+      kind: 'edit', taskId: task.id, time: time, fields: { dueDate: dueDate }
+    }));
+    this.persist(this.document.tasks, this.document.pending.concat(changes));
+    return changes.length;
+  }
+
+  private retainDeleted(now: number): DeletedTask[] {
+    const rows = Array.isArray(this.document.deleted) ? this.document.deleted : [];
+    return rows.filter((entry: DeletedTask) => !!entry && !!entry.task && typeof entry.task.id === 'string' &&
+      Number.isFinite(entry.deletedAt) && entry.deletedAt > now - DELETED_TASK_RETENTION_MS);
+  }
+
+  recentlyDeleted(now: number = Date.now()): DeletedTask[] {
+    const live = new Set<string>(this.visible().map((row: Todo) => row.id));
+    return this.retainDeleted(now).filter((entry: DeletedTask) => !live.has(entry.task.id))
+      .sort((a: DeletedTask, b: DeletedTask) => b.deletedAt - a.deletedAt);
+  }
+
+  removeTasks(tasks: Todo[], at: number = Date.now()): void {
+    if (!tasks.length) { return; }
+    const visible = new Map<string, Todo>();
+    this.visible().forEach((task: Todo) => { visible.set(task.id, task); });
+    const affected = new Set<string>();
+    const newRows: DeletedTask[] = [];
+    const removes: PendingChange[] = [];
+    const time = new Date(at).toISOString();
+    for (const candidate of tasks) {
+      const task = visible.get(candidate.id);
+      if (!task || affected.has(task.id)) { continue; }
+      affected.add(task.id);
+      newRows.push({ task: task, deletedAt: at });
+      removes.push({ kind: 'remove', taskId: task.id, time: time, fields: {} });
+    }
+    if (!removes.length) { return; }
+    const rows = this.retainDeleted(at).filter((row: DeletedTask) => !affected.has(row.task.id)).concat(newRows);
+    this.persist(this.document.tasks, this.document.pending.concat(removes), this.lastSyncAt,
+      this.revision, this.document.lists, rows);
+  }
+
+  restoreDeleted(taskId: string, at: number = Date.now()): boolean {
+    const rows = this.retainDeleted(at);
+    const entry = rows.find((row: DeletedTask) => row.task.id === taskId);
+    if (!entry) { return false; }
+    const visible = this.visible().some((task: Todo) => task.id === taskId);
+    const pending = this.document.pending.slice();
+    if (!visible) {
+      pending.push({ kind: 'restore', taskId: taskId, time: new Date(at).toISOString(), fields: {}, restored: entry.task });
+    }
+    this.persist(this.document.tasks, pending, this.lastSyncAt, this.revision, this.document.lists,
+      rows.filter((row: DeletedTask) => row.task.id !== taskId));
+    return true;
+  }
+
   accept(snapshot: Snapshot, confirmed?: PendingChange): void {
     if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision < this.revision) {
       throw new Error('服务器数据格式有误。');
@@ -137,7 +206,15 @@ export class TaskStore {
     }
     const pending = confirmed ? this.document.pending.filter((item: PendingChange) => item !== confirmed)
       : this.document.pending;
-    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists);
+    // A newer server snapshot may show the item restored from another device.
+    // Keep a locally queued deletion, but retire older trash after a confirmed remote restoration.
+    const live = new Set<string>(snapshot.tasks.map((task: Todo) => task.id));
+    const removing = new Set<string>(pending.filter((change: PendingChange) => change.kind === 'remove')
+      .map((change: PendingChange) => change.taskId));
+    const deleted = this.retainDeleted(Date.now()).filter((entry: DeletedTask) =>
+      !live.has(entry.task.id) || removing.has(entry.task.id));
+    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists,
+      deleted);
   }
 
   visible(): Todo[] {
@@ -181,9 +258,10 @@ export class TaskStore {
   }
 
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
-    revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists): void {
+    revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists,
+    deleted: DeletedTask[] = this.retainDeleted(Date.now())): void {
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
-      lists: lists, revision: revision >= 0 ? revision : undefined };
+      lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

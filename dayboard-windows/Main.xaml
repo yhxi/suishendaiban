@@ -74,6 +74,7 @@
                             </StackPanel>
                             <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
+                            <Button x:Name="BulkRescheduleTasks" Content="批量改期" Style="{DynamicResource RailButton}" ToolTip="选择多条待办，一次调整到期日"/>
                             <TextBlock Text="云端同步" Style="{DynamicResource SectionLabel}" Margin="10,15,0,5"/>
                             <Button x:Name="UploadCloudTasks" Content="上传待办" Style="{DynamicResource RailButton}"
                                     ToolTip="重试上传所有尚未上传的新增和修改"/>
@@ -169,6 +170,7 @@
                             <StackPanel>
                             <DockPanel>
                                 <Button x:Name="Submit" DockPanel.Dock="Right" Content="添加" Style="{DynamicResource PrimaryButton}" MinWidth="65"/>
+                                <Button x:Name="DeleteEditingTask" Content="删除" DockPanel.Dock="Right" Visibility="Collapsed" Margin="0,0,5,0"/>
                                 <Button x:Name="CancelEdit" DockPanel.Dock="Right" Content="取消" Visibility="Collapsed" Margin="0,0,5,0"/>
                                 <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注、清单、重复与优先级"/>
                                 <Button x:Name="ClearDueDate" DockPanel.Dock="Right" Content="×" Visibility="Collapsed"

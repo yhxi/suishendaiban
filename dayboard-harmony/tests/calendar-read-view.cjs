@@ -21,12 +21,13 @@ const {CalendarReadView,calendarLocalCaption}=load('pages/CalendarReadView');
 const view=new CalendarReadView();
 const at=(day,h=0)=> new Date(2026,11,day,h).getTime();
 const today='2026-12-16';
-assert.match(calendarLocalCaption('unread',false,''),/尚未读取/);
-assert.match(calendarLocalCaption('reading',true,'09:30'),/上次读取 09:30/);
-assert.match(calendarLocalCaption('ready',false,''),/没有下一条/);
-assert.equal(calendarLocalCaption('ready',true,'09:30'),'');
-assert.match(calendarLocalCaption('partial',false,'09:31'),/无法确认/);
-assert.match(calendarLocalCaption('failed',true,'09:32'),/上次读取 09:32/);
+assert.match(calendarLocalCaption('unread',false,false),/尚未读取/);
+assert.match(calendarLocalCaption('reading',true,false),/正在读取/);
+assert.match(calendarLocalCaption('ready',false,false),/没有下一条/);
+assert.equal(calendarLocalCaption('ready',true,false),'');
+assert.match(calendarLocalCaption('partial',false,true),/重复日程未读全/);
+assert.match(calendarLocalCaption('partial',true,false),/部分日程未读全/);
+assert.match(calendarLocalCaption('failed',true,false),/读取失败/);
 const rows=[
   {id:'all',title:'全天',startMs:at(17),endMs:at(19),allDay:true,allDayStart:'2026-12-17',allDayEnd:'2026-12-19'},
   {id:'over',title:'跨天',startMs:at(16,23),endMs:at(18,1),allDay:false},

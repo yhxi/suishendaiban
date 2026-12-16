@@ -35,6 +35,7 @@ export class SystemCalendar {
   private config: ShareConfig = { enabled: false };
   private attemptedAt: number = 0;
   private partial = false;
+  private incompleteRepeats = false;
 
   constructor(context: common.UIAbilityContext, accountId: string) {
     this.context = context;
@@ -58,7 +59,8 @@ export class SystemCalendar {
   get label(): string { return this.config.source?.label ?? ''; }
   get canExpand(): boolean { return deviceInfo.sdkApiVersion >= 23; }
   get needsExtendedAuthorization(): boolean { return deviceInfo.sdkApiVersion >= 21; }
-  get partialRead(): boolean { return this.partial; }
+  get partialRead(): boolean { return this.partial || this.incompleteRepeats; }
+  get recurringReadIncomplete(): boolean { return this.incompleteRepeats; }
   get pastDays(): number { return this.config.pastDays ?? 7; }
   get futureDays(): number { return this.config.futureDays ?? 60; }
 
@@ -149,38 +151,82 @@ export class SystemCalendar {
     return found.filter((calendar: calendarManager.Calendar) => !calendar.getAccount().name.startsWith(REMINDERS_PREFIX));
   }
 
+  private validEventId(event: calendarManager.Event): boolean {
+    return Number.isSafeInteger(event.id) && (event.id ?? -1) >= 0;
+  }
+
+  private canAffectWindow(event: calendarManager.Event, start: number, end: number): boolean {
+    const begins = event.instanceStartTime ?? event.startTime;
+    const ends = event.instanceEndTime ?? event.endTime;
+    // Only ignore bad records when the reported edge proves the record is safely outside.
+    if (Number.isSafeInteger(begins) && begins >= end) { return false; }
+    if (Number.isSafeInteger(ends) && ends > 0 && ends < start &&
+      (!Number.isSafeInteger(begins) || begins <= ends)) { return false; }
+    return true;
+  }
+
   private async records(calendar: calendarManager.Calendar, window: CalendarWindow): Promise<calendarManager.Event[]> {
     const start = window.start - 86400000;
     const end = window.end + 86400000;
     const keys: (keyof calendarManager.Event)[] = ['id', 'title', 'startTime', 'endTime', 'isAllDay'];
-    if (this.canExpand) {
-      try {
-        // Keep instance queries scoped to the calendar explicitly selected by the user.
-        const origins = await calendar.getEvents(undefined, ['id']);
-        if (!Array.isArray(origins) || origins.some((event: calendarManager.Event) =>
-          !Number.isSafeInteger(event.id) || (event.id ?? -1) < 0)) {
-          throw new Error('系统日历未返回有效编号。');
+    const normal = await calendar.getEvents(calendarManager.EventFilter.filterByTime(start, end), keys);
+    if (!Array.isArray(normal)) { throw new Error('系统日历未返回有效数据。'); }
+    // API 12–22 has no supported instance-query path for this permission; the settings already describe this limit.
+    if (!this.canExpand) { return normal; }
+
+    try {
+      // Only recurrence metadata is read outside the requested window. Never query instances without selected source IDs.
+      const origins = await calendar.getEvents(undefined, ['id', 'startTime', 'recurrenceRule']);
+      if (!Array.isArray(origins)) { throw new Error('系统日历未返回重复规则。'); }
+      const repeating = new Set<number>();
+      const knownOrigins = new Set<number>();
+      for (const origin of origins) {
+        if (this.validEventId(origin)) { knownOrigins.add(origin.id as number); }
+        const rule = origin.recurrenceRule;
+        if (!rule) { continue; }
+        if ((Number.isSafeInteger(origin.startTime) && origin.startTime >= end) ||
+          (rule.expire !== undefined && Number.isSafeInteger(rule.expire) && rule.expire > 0 && rule.expire < start)) {
+          continue;
         }
-        const ids = origins.map((event: calendarManager.Event) => event.id as number);
-        if (ids.length === 0) { return []; }
-        const instanceKeys = keys.concat('instanceStartTime', 'instanceEndTime');
-        const found = await calendar.queryEventInstances(start, end, ids, instanceKeys);
-        if (!Array.isArray(found) || (found.length > 0 && !found.some((event: calendarManager.Event) =>
-          Number.isSafeInteger(event.id) && Number.isSafeInteger(event.instanceStartTime ?? event.startTime) &&
-          Number.isSafeInteger(event.instanceEndTime ?? event.endTime)))) {
-          throw new Error('系统日历未返回有效的重复日程。');
-        }
-        return found;
-      } catch (_) {
-        // Records are still useful on-device; an incomplete refresh must not replace the shared snapshot.
-        this.partial = true;
+        if (!this.validEventId(origin)) { this.incompleteRepeats = true; continue; }
+        repeating.add(origin.id as number);
       }
+      if (normal.some((row: calendarManager.Event) => this.validEventId(row) &&
+        this.canAffectWindow(row, start, end) && !knownOrigins.has(row.id as number))) {
+        this.incompleteRepeats = true;
+      }
+      if (repeating.size === 0) { return normal; }
+      const instanceKeys = keys.concat('instanceStartTime', 'instanceEndTime');
+      const found = await calendar.queryEventInstances(start, end, Array.from(repeating), instanceKeys);
+      if (!Array.isArray(found)) { throw new Error('系统日历未返回有效的重复日程。'); }
+      const valid: calendarManager.Event[] = [];
+      for (const item of found) {
+        if (!this.canAffectWindow(item, start, end)) { continue; }
+        if (!this.validEventId(item) || !repeating.has(item.id as number)) {
+          this.incompleteRepeats = true;
+          continue;
+        }
+        const from = item.instanceStartTime ?? -1;
+        const to = item.instanceEndTime ?? -1;
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from || to > 4102444800000) {
+          this.incompleteRepeats = true;
+          continue;
+        }
+        valid.push(item);
+      }
+      // If any instance was incomplete, retain valid masters as fallback alongside known instances (dedup below).
+      return normal.filter((item: calendarManager.Event) => this.incompleteRepeats ||
+        !repeating.has(item.id as number)).concat(valid);
+    } catch (_) {
+      // Ordinary events still work; do not replace the shared snapshot if recurrence coverage is unknown.
+      this.incompleteRepeats = true;
+      return normal;
     }
-    return calendar.getEvents(calendarManager.EventFilter.filterByTime(start, end), keys);
   }
 
   async read(window: CalendarCoverage = this.coverage(new Date())): Promise<SharedCalendarEvent[]> {
     this.partial = false;
+    this.incompleteRepeats = false;
     try {
       return await this.readSelected(window);
     } catch (error) {
@@ -211,8 +257,11 @@ export class SystemCalendar {
     if (!Array.isArray(found)) { throw new Error('系统日历未返回有效数据。'); }
     const events = new Map<string, SharedCalendarEvent>();
     for (const raw of found) {
-      if (!Number.isSafeInteger(raw.id) || !Number.isSafeInteger(raw.instanceStartTime ?? raw.startTime) ||
-        !Number.isSafeInteger(raw.instanceEndTime ?? raw.endTime)) {
+      if (!this.canAffectWindow(raw, window.start - 86400000, window.end + 86400000)) { continue; }
+      const from = raw.instanceStartTime ?? raw.startTime;
+      const to = raw.instanceEndTime ?? raw.endTime;
+      if (!this.validEventId(raw) || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) ||
+        from < 0 || to < from || to > 4102444800000) {
         this.partial = true;
         continue;
       }

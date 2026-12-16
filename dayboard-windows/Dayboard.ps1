@@ -37,6 +37,7 @@ $script:updateCode = Read-AppResource 'Updates.ps1'
 . ([scriptblock]::Create($script:updateCode))
 . ([scriptblock]::Create((Read-AppResource 'CalendarEvents.ps1')))
 . ([scriptblock]::Create((Read-AppResource 'LunarCalendar.ps1')))
+. ([scriptblock]::Create((Read-AppResource 'MonitorLayouts.ps1')))
 
 function Read-Markup($fileName) {
     $source = [IO.StringReader]::new((Read-AppResource $fileName))
@@ -108,16 +109,26 @@ function Write-Json([string]$path, $document) {
     }
 }
 
-function Save-Tasks([object[]]$items, $operation, [object[]]$lists = $script:lists) {
+function Get-RecentDeleted([object[]]$records, [DateTimeOffset]$now = [DateTimeOffset]::UtcNow) {
+    foreach ($item in $records) {
+        $stamp=[DateTimeOffset]::MinValue
+        if ($item.task.id -and [DateTimeOffset]::TryParse([string]$item.deletedAt,[ref]$stamp) -and
+            $stamp -gt $now.AddDays(-7) -and $stamp -le $now) { $item }
+    }
+}
+
+function Save-Tasks([object[]]$items, $operation, [object[]]$lists = $script:lists,
+        [object[]]$recentlyDeleted = $script:recentlyDeleted) {
+    $recent=@(Get-RecentDeleted $recentlyDeleted)
     if ($script:syncState) {
         if (-not $operation) { throw '缺少待同步操作。' }
         $pending = @($script:syncState.pending) + $operation
-        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; supportsLists = $script:supportsLists; pending = $pending; revision = $null }
+        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; supportsLists = $script:supportsLists; pending = $pending; revision = $null }
         Set-MainSyncStatus "$($pending.Count) 项待上传"
     } else {
-        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists }
+        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent }
     }
-    $script:tasks = $items; $script:lists = $lists
+    $script:tasks = $items; $script:lists = $lists; $script:recentlyDeleted = $recent
     if ($script:syncState) { Request-MainSync }
 }
 
@@ -413,6 +424,7 @@ function Get-DefaultLayout {
         overview = $true; pinned = $false; onDesktop = $false; opacity = 0.85; theme = 0; trayOnClose = $false
         left = $null; top = $null; width = 330; height = 248
         openCards = @()
+        monitorProfiles = [pscustomobject]@{}
         calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
         search = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 140 }
         note = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 220 }
@@ -529,6 +541,10 @@ function Open-Preferences {
     $signInButton = $window.FindName('SettingsSignIn')
     $bindEmailButton = $window.FindName('SettingsBindEmail')
     $signOutButton = $window.FindName('SettingsSignOut')
+    $window.FindName('SettingsRecentlyDeleted').Add_Click({
+        param($sender,$eventArgs)
+        Open-RecentlyDeleted ([Windows.Window]::GetWindow($sender))
+    })
     if ($script:account) {
         $status.Text = '已登录：' + $script:account.username
         $signInButton.Visibility = 'Collapsed'
@@ -826,6 +842,139 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
     Save-Tasks $changed (New-SyncOperation 'PATCH' ('/v1/tasks/' + $task.id) $changes)
 }
 
+function Get-BulkRescheduleTasks([string[]]$ids, [string]$target) {
+    foreach ($task in $script:tasks) {
+        if ($task.id -in $ids -and -not $task.completedAt -and $task.dueDate -ne $target) { $task }
+    }
+}
+
+function Set-BulkReschedule([string[]]$ids, [datetime]$date) {
+    $target=$date.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture)
+    $orders=@(Get-BulkRescheduleTasks $ids $target)
+    if (-not $orders.Count) { return 0 }
+    $changed=@{}
+    $stamp=[DateTimeOffset]::UtcNow.ToString('o')
+    $ops=@(foreach ($task in $orders) {
+        $item=$task.PSObject.Copy()
+        $item | Add-Member -NotePropertyName dueDate -NotePropertyValue $target -Force
+        $item | Add-Member -NotePropertyName updatedAt -NotePropertyValue $stamp -Force
+        $changed[[string]$task.id]=$item
+        New-SyncOperation 'PATCH' ('/v1/tasks/'+$task.id) @{dueDate=$target}
+    })
+    $items=@(foreach ($task in $script:tasks) { if ($changed.ContainsKey([string]$task.id)) { $changed[[string]$task.id] } else { $task } })
+    Save-Tasks $items $ops
+    $orders.Count
+}
+
+function Move-TaskToRecentlyDeleted([string]$id) {
+    $task=Find-Task $id
+    if (-not $task) { return $false }
+    $recent=@($script:recentlyDeleted | Where-Object { $_.task.id -ne $id })
+    $recent+=@{ task=$task; deletedAt=[DateTimeOffset]::UtcNow.ToString('o') }
+    Save-Tasks @($script:tasks | Where-Object id -ne $id) (New-SyncOperation 'DELETE' ('/v1/tasks/'+$id) @{}) -recentlyDeleted $recent
+    return $true
+}
+
+function Restore-RecentlyDeletedTask([string]$id) {
+    $entry=Get-RecentDeleted $script:recentlyDeleted | Where-Object { $_.task.id -eq $id } | Select-Object -First 1
+    if (-not $entry -or (Find-Task $id)) { return $false }
+    $recent=@($script:recentlyDeleted | Where-Object { $_.task.id -ne $id })
+    Save-Tasks @(@($entry.task) + $script:tasks) (New-SyncOperation 'POST' ('/v1/tasks/'+$id+'/restore') @{}) -recentlyDeleted $recent
+    return $true
+}
+
+function New-TaskBatchDialog([string]$title, [string]$description, [object[]]$rows, [bool]$multiple, $owner) {
+    [xml]$markup=@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="$title" Width="470" Height="440"
+  MinWidth="360" MinHeight="270" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+  FontFamily="Microsoft YaHei UI" Background="#F5F9F5">
+  <DockPanel Margin="16">
+    <TextBlock x:Name="Description" DockPanel.Dock="Top" TextWrapping="Wrap" Margin="0,0,0,10"/>
+    <StackPanel x:Name="Actions" DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,10,0,0"/>
+    <ListBox x:Name="Choices" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
+  </DockPanel>
+</Window>
+"@
+    $window=[Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($markup))
+    $window.Owner=$owner
+    $window.FindName('Description').Text=$description
+    $list=$window.FindName('Choices')
+    if ($multiple) { $list.SelectionMode='Multiple' }
+    foreach ($row in $rows) {
+        $item=[Windows.Controls.ListBoxItem]::new()
+        $item.Tag=$row.id
+        $item.Content=$row.label
+        $item.ToolTip=$row.label
+        [void]$list.Items.Add($item)
+    }
+    $window
+}
+
+function Add-TaskBatchButton($window,[string]$label,[string]$choice) {
+    $button=[Windows.Controls.Button]::new()
+    $button.Content=$label; $button.Tag=$choice
+    $button.Margin=[Windows.Thickness]::new(0,0,8,0)
+    $button.Padding=[Windows.Thickness]::new(10,4,10,4)
+    [void]$window.FindName('Actions').Children.Add($button)
+    $button
+}
+
+function Open-BulkReschedule {
+    $rows=@(foreach ($task in $script:tasks) {
+        if (-not $task.completedAt) { @{id=$task.id;label=([string]$task.title+' · '+$(if ($task.dueDate){$task.dueDate}else{'未设日期'}))} }
+    })
+    $dialog=New-TaskBatchDialog '批量改期' '点击可选择多项。这里只列出未完成待办，不含手机只读日程。' $rows $true $main
+    foreach ($label in @('改到明天','改到下周一')) {
+        $button=Add-TaskBatchButton $dialog $label $label
+        $button.IsEnabled=[bool]$rows.Count
+        $button.Add_Click({
+            param($sender,$eventArgs)
+            $window=[Windows.Window]::GetWindow($sender)
+            $ids=@($window.FindName('Choices').SelectedItems | ForEach-Object Tag)
+            $date=if ($sender.Tag -eq '改到明天') { [datetime]::Today.AddDays(1) } else { Get-NextMonday ([datetime]::Today) }
+            $count=@(Get-BulkRescheduleTasks $ids ($date.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture))).Count
+            if (-not $count) { $window.FindName('Description').Text='请选择需要更改日期的待办。'; return }
+            if ([Windows.MessageBox]::Show($window,"将 $count 项待办改到 $($date.ToString('yyyy-MM-dd'))？",'批量改期','YesNo','Question') -ne 'Yes') { return }
+            try {
+                $changed=Set-BulkReschedule $ids $date
+                if ($script:editingId -in $ids) { Set-Editor $null }
+                Refresh-Views
+                Set-Status "已改期 $changed 项待办。"
+                $window.Close()
+            } catch { $window.FindName('Description').Text='无法保存改期，请重试。' }
+        })
+    }
+    [void]$dialog.ShowDialog()
+}
+
+function Open-RecentlyDeleted($owner) {
+    $rows=@(Get-RecentDeleted $script:recentlyDeleted | Sort-Object deletedAt -Descending | ForEach-Object {
+        if (-not (Find-Task $_.task.id)) { @{id=$_.task.id;label=([string]$_.task.title+' · '+[DateTimeOffset]::Parse($_.deletedAt).LocalDateTime.ToString('M月d日 HH:mm'))} }
+    })
+    $text='只列出当前账号在这台电脑删除的待办，保留 7 天。不显示手机删除历史。'
+    if (-not $rows.Count) { $text+=' 暂无可恢复的待办。' }
+    $dialog=New-TaskBatchDialog '最近删除' $text $rows $false $owner
+    $restore=Add-TaskBatchButton $dialog '恢复选中待办' 'restore'
+    $restore.IsEnabled=[bool]$rows.Count
+    $restore.Add_Click({
+        param($sender,$eventArgs)
+        $window=[Windows.Window]::GetWindow($sender)
+        $list=$window.FindName('Choices')
+        $chosen=$list.SelectedItem
+        if (-not $chosen) { return }
+        try {
+            if (Restore-RecentlyDeletedTask $chosen.Tag) {
+                $list.Items.Remove($chosen)
+                if (-not $list.Items.Count) { $sender.IsEnabled=$false }
+                Refresh-Views
+                Set-Status '已在本机恢复待办。'
+            } else { $window.FindName('Description').Text='该待办已恢复或超过 7 天。' }
+        } catch { $window.FindName('Description').Text='无法保存恢复操作，请重试。' }
+    })
+    [void]$dialog.ShowDialog()
+}
+
 function Set-Status([string]$message) {
     $main.FindName('Status').Text = $message
 }
@@ -845,11 +994,13 @@ function Set-Editor($task) {
     $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
     $submit.Content = '添加'
     $cancel.Visibility = 'Collapsed'
+    $main.FindName('DeleteEditingTask').Visibility='Collapsed'
     if ($task) {
         $script:editingId = $task.id
         $inputBox.Text = $task.title
         $submit.Content = '保存'
         $cancel.Visibility = 'Visible'
+        $main.FindName('DeleteEditingTask').Visibility='Visible'
     }
     [void]$inputBox.Focus()
     $inputBox.SelectAll()
@@ -1946,6 +2097,16 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             $card.Left = $geometry.left
             $card.Top = $geometry.top
         }
+        if (-not $script:smokeMode) {
+            $currentMonitors=Get-CardMonitorTopology
+            if ($currentMonitors) {
+                [void](Update-CardMonitorTopology $currentMonitors)
+                Set-CardMonitorPosition $card $currentMonitors $true
+                if (-not (Find-CardMonitorPosition $currentMonitors $kind)) {
+                    Save-CardMonitorPosition $currentMonitors $kind $card.Left $card.Top
+                }
+            }
+        }
         $surface = $card.FindName('CardSurface')
         $surface.ContextMenu.PlacementTarget = $surface
         foreach ($action in $surface.ContextMenu.Items) {
@@ -1995,7 +2156,13 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         })
         $card.FindName('DragHandle').Add_MouseLeftButtonDown({
             param($sender, $eventArgs)
-            if ($eventArgs.LeftButton -eq 'Pressed') { [Windows.Window]::GetWindow($sender).DragMove() }
+            if ($eventArgs.LeftButton -ne 'Pressed') { return }
+            $window=[Windows.Window]::GetWindow($sender)
+            $window.DragMove()
+            if (-not $script:smokeMode) {
+                Save-OpenCardMonitorPosition $window
+                try { Write-Json $layoutFile $script:layout } catch { Set-Status '无法保存卡片位置。' }
+            }
         })
         $card.FindName('CardResize').Add_DragDelta({
             param($sender, $eventArgs)
@@ -2011,12 +2178,14 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             if ($window.Tag -ne 'todo') { $geometry = $script:layout.($window.Tag) }
             $geometry.width = $window.Width
             $geometry.height = $window.Height
+            if (-not $script:smokeMode) { Save-OpenCardMonitorPosition $window }
             try { Write-Json $layoutFile $script:layout }
             catch { Set-Status '无法保存卡片尺寸。' }
         })
         $card.Add_Closing({
             param($sender, $eventArgs)
             if ($eventArgs.Cancel) { return }
+            if (-not $script:smokeMode) { Save-OpenCardMonitorPosition $sender }
             $handle = [Windows.Interop.WindowInteropHelper]::new($sender).Handle
             if ($handle -ne [IntPtr]::Zero) { [void][CardStacking]::TryUnhost($handle) }
             $geometry = $script:layout
@@ -2165,6 +2334,16 @@ try {
         }
     })
     $dayTimer.Start()
+    $script:cardMonitorTopology=$null
+    $cardMonitorTimer=[Windows.Threading.DispatcherTimer]::new([Windows.Threading.DispatcherPriority]::Background)
+    $cardMonitorTimer.Interval=[TimeSpan]::FromSeconds(2)
+    $cardMonitorTimer.Add_Tick({
+        if ($script:closingMain -or -not $script:cards.Count) { return }
+        if (Update-CardMonitorTopology (Get-CardMonitorTopology)) {
+            try { Write-Json $layoutFile $script:layout } catch { Set-Status '无法保存多屏卡片位置。' }
+        }
+    })
+    if (-not $script:smokeMode) { $cardMonitorTimer.Start() }
     $script:desktopRecover = @{}
     $script:desktopCardHandles = @{}
     $desktopCardTimer = [Windows.Threading.DispatcherTimer]::new()
@@ -2252,6 +2431,18 @@ try {
     })
     $submit.Add_Click({ Submit-Task })
     $cancel.Add_Click({ Set-Editor $null })
+    $main.FindName('BulkRescheduleTasks').Add_Click({ Open-BulkReschedule })
+    $main.FindName('DeleteEditingTask').Add_Click({
+        if (-not $script:editingId) { return }
+        if ([Windows.MessageBox]::Show($main,'删除这项待办？7 天内可在设置中恢复。','删除待办','YesNo','Question') -ne 'Yes') { return }
+        try {
+            if (Move-TaskToRecentlyDeleted $script:editingId) {
+                Set-Editor $null
+                Refresh-Views
+                Set-Status '已在本机删除，可在「设置 → 最近删除」恢复。'
+            }
+        } catch { Set-Status '无法保存删除操作，请重试。' }
+    })
     $inputBox.Add_KeyDown({
         param($sender, $eventArgs)
         if ($eventArgs.Key -eq 'Return') {
@@ -2308,6 +2499,7 @@ try {
     $main.Add_Closed({
         $script:closingMain = $true
         $dayTimer.Stop()
+        $cardMonitorTimer.Stop()
         $script:searchRefreshTimer.Stop()
         $desktopCardTimer.Stop()
         $syncTimer.Stop()

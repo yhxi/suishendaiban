@@ -1,13 +1,18 @@
 ﻿function Find-WindowsRelease($releases, [version]$current) {
     $best = $null
     foreach ($release in @($releases)) {
-        if ($release.draft -or $release.prerelease -or $release.tag_name -cnotmatch '^windows-v(\d{1,5}\.\d{1,5}\.\d{1,5})$') { continue }
+        if ($null -eq $release -or $release.draft -ne $false -or $release.prerelease -ne $false -or
+            $release.tag_name -cnotmatch '^(?:windows-)?v((?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4}))$') { continue }
         $number = [version]$Matches[1]
-        if ($number -le $current -or ($best -and $number -le $best.version)) { continue }
+        if ($number -le $current -or ($best -and ($number -lt $best.version -or
+            ($number -eq $best.version -and $release.tag_name -clike 'windows-*')))) { continue }
         $name = "suishendaiban-windows-v$number-x64.exe"
-        $url = "https://github.com/yhxi/suishendaiban/releases/download/windows-v$number/$name"
+        $url = "https://github.com/yhxi/suishendaiban/releases/download/$($release.tag_name)/$name"
         $asset = @($release.assets | Where-Object { $_.name -ceq $name -and $_.browser_download_url -ceq $url })
-        if ($asset.Count -ne 1) { continue }
+        if ($asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or
+            $asset[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+            ($asset[0].size -isnot [int] -and $asset[0].size -isnot [long]) -or
+            $asset[0].size -le 0 -or $asset[0].size -gt 26214400) { continue }
         $best = [pscustomobject]@{version=$number; name=$name; url=$url; digest=$asset[0].digest; size=[long]$asset[0].size}
     }
     $best

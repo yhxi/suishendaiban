@@ -14,6 +14,10 @@ let permissionRequests = [];
 let excludedReads = 0;
 let failures = false;
 let instanceFailure = false;
+let hasRepeating = true;
+let noise = false;
+let unknownMetadata = false;
+let readInstances = 0;
 let invalidInstance = false;
 let denied = false;
 const now = new Date();
@@ -25,9 +29,18 @@ const selected = {
     if(denied) throw Object.assign(Error('permission denied'), {code:201});
     if(failures) throw Error('permission revoked');
     lastKeys=keys;
-    return [{id:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,description:'PRIVATE_NOTES',location:'PRIVATE_LOCATION',attendees:[{}]}];
+    if (!filter && keys.includes('recurrenceRule')) {
+      if (unknownMetadata) return [];
+      return [{id:3,startTime:todayMs-86400000*120,recurrenceRule:hasRepeating?{recurrenceFrequency:2}:undefined},
+        {id:4,startTime:todayMs-86400000*120,recurrenceRule:{recurrenceFrequency:2,expire:todayMs-86400000*30}},
+        {id:5,startTime:todayMs+86400000*366,recurrenceRule:{recurrenceFrequency:2}}];
+    }
+    const result=[{id:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,description:'PRIVATE_NOTES',location:'PRIVATE_LOCATION',attendees:[{}]}];
+    if (noise) result.push({startTime:todayMs+86400000*366});
+    return result;
   },
   queryEventInstances: async (start,end,ids,keys) => {
+    readInstances++;
     if(instanceFailure) throw Object.assign(Error('provider error'), {code:23900004});
     lastIds=ids;
     lastKeys=keys;
@@ -117,7 +130,7 @@ const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
   const fallback=await share.read();
   assert.equal(fallback.length,1);
   assert.equal(share.partialRead,true);
-  assert.deepEqual(lastKeys,['id','title','startTime','endTime','isAllDay']);
+  assert.equal(share.recurringReadIncomplete,true);
   instanceFailure=false;
   invalidInstance=true;
   assert.equal((await share.read()).length,1);
@@ -128,6 +141,17 @@ const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
   denied=false;
   assert.equal((await share.read()).length,2);
   assert.equal(share.partialRead,false);
+  hasRepeating=false;
+  instanceFailure=true;
+  noise=true;
+  const before=readInstances;
+  assert.equal((await share.read()).length,1);
+  assert.equal(readInstances,before);
+  assert.equal(share.partialRead,false);
+  unknownMetadata=true;
+  assert.equal((await share.read()).length,1);
+  assert.equal(share.recurringReadIncomplete,true);
+  unknownMetadata=false; noise=false; instanceFailure=false;
   share.startSharing();
   assert.equal(new SystemCalendar(context,'a').shared,true);
   share.setDisplay(false);
