@@ -1067,7 +1067,8 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     }
 }
 
-function Refresh-Views {
+function Refresh-Views([switch]$MainOnly) {
+    if ($script:searchRefreshTimer) { $script:searchRefreshTimer.Stop() }
     if ($script:filter -eq 'CustomList' -and $script:activeList -and -not ($script:lists | Where-Object id -eq $script:activeList)) {
         $script:filter = 'AllFilter'
         if (-not $script:editingId) { $main.FindName('TaskList').SelectedIndex = 0 }
@@ -1160,6 +1161,8 @@ function Refresh-Views {
     $script:paintedView=$viewKey
     $script:paintedScroll=$currentScroll
 
+    # Searching or switching a main-window view does not change desktop card data.
+    if ($MainOnly) { return }
     if ($script:mini) {
         $script:mini.FindName('MiniSummary').Text = "$($pending.Count) 项待完成"
         $script:mini.FindName('MiniSyncStatus').Text = if ($script:syncState) { $main.FindName('MainSyncStatus').Text }
@@ -1299,7 +1302,7 @@ function Select-CalendarDate([DateTime]$date) {
     if (-not $script:editingId -and (-not $dateInput.SelectedDate -or $dateInput.SelectedDate -eq $previous)) {
         $dateInput.SelectedDate = $script:calendarDate
     }
-    Refresh-Views
+    Refresh-Views -MainOnly
 }
 
 function Invoke-CalendarCell($cell) {
@@ -1326,14 +1329,35 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         [datetime]::Today
     } else { $month }
     if (-not $mainView) { $grid.Tag = $selected }
+    $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
+    $last = $first.AddDays(41)
     $dueCounts = @{}
-    $selectedTasks = [Collections.Generic.List[object]]::new()
+    $selectedTasks = [Collections.Generic.List[string]]::new()
     foreach ($task in $script:tasks) {
         $due = Read-TaskDueDate $task
-        if ($due) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
-        if (-not $mainView -and $due -eq $selected) { $selectedTasks.Add($task) }
+        if ($due -and $due -ge $first -and $due -le $last) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
+        if (-not $mainView -and $due -eq $selected) {
+            $status = if ($task.completedAt) { '已完成' } else { '待完成' }
+            $selectedTasks.Add("$status  $($task.title)")
+        }
     }
-    $card.FindName('MonthLabel').Text = $month.ToString('yyyy 年 M 月')
+    $today = [datetime]::Today
+    $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+    $eventDays = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents $today '' $first $last
+    $selectedPhone = if (-not $mainView) {
+        @($eventDays[$selected.ToString('yyyy-MM-dd',$dateCulture)] | Where-Object { $_ })
+    } else { @() }
+    $counts = for ($i=0; $i -lt 42; $i++) {
+        $day = $first.AddDays($i)
+        "$([int]$dueCounts[$day])/$($eventDays[$day.ToString('yyyy-MM-dd',$dateCulture)].Count)"
+    }
+    $labelControl = $card.FindName('MonthLabel')
+    $renderKey = ConvertTo-Json -Compress -Depth 4 -InputObject @(
+        $month.ToString('yyyy-MM'), $selected.ToString('yyyy-MM-dd'), $today.ToString('yyyy-MM-dd'),
+        ($counts -join ','), $selectedTasks.ToArray(), @($selectedPhone)
+    )
+    if ($grid.Children.Count -eq 42 -and $labelControl.Tag -ceq $renderKey) { return }
+    $labelControl.Text = $month.ToString('yyyy 年 M 月')
     $details = $card.FindName('CalendarDetails')
     $details.Text = '休  放假    班  调休上班'
     $details.ToolTip = $script:holidayCalendar.years[$month.Year]
@@ -1343,9 +1367,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         if ($selectedHoliday) { $details.Text += "`n$($selectedHoliday.name) · $($selectedHoliday.detail)" }
     }
     $grid.Children.Clear()
-    $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
-    $eventDays = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents ([DateTime]::Today) '' $first ($first.AddDays(41))
-    $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+
     if (-not $mainView) {
         $summary = $card.FindName('MiniCalendarSelection')
         $lunarDate = Get-LunarCalendarLabel $selected
@@ -1354,14 +1376,11 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         if ($lunarDate.term) { $summary.Text += " · $($lunarDate.term)" }
         $selectedHoliday = $script:holidayCalendar.days[$selected]
         if ($selectedHoliday) { $summary.Text += " · $($selectedHoliday.name)$($selectedHoliday.detail)" }
-        $taskRows = @($selectedTasks | ForEach-Object {
-            $status = if ($_.completedAt) { '已完成' } else { '待完成' }
-            "$status  $($_.title)"
-        })
+        $taskRows = $selectedTasks.ToArray()
         $taskList = $card.FindName('MiniCalendarTaskRows')
         $taskList.Text = $taskRows -join [Environment]::NewLine
         $taskList.Visibility = if ($taskRows.Count) { 'Visible' } else { 'Collapsed' }
-        $phoneRows = @($eventDays[$selected.ToString('yyyy-MM-dd',$dateCulture)] | Where-Object { $_ })
+        $phoneRows = @($selectedPhone | Where-Object { $_ })
         $card.FindName('MiniCalendarPhonePanel').Visibility = if ($phoneRows.Count) { 'Visible' } else { 'Collapsed' }
         $card.FindName('MiniCalendarPhoneRows').Text = $phoneRows -join [Environment]::NewLine
         $summary.Visibility = if ($taskRows.Count -or $phoneRows.Count) { 'Visible' } else { 'Collapsed' }
@@ -1486,6 +1505,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         }
         [void]$grid.Children.Add($cell)
     }
+    $labelControl.Tag = $renderKey
 }
 
 function Send-CardTask($card) {
@@ -2090,9 +2110,13 @@ try {
     $notesInput = $main.FindName('TaskNotes')
     $priorityInput = $main.FindName('TaskPriority')
     $searchBox = $main.FindName('TaskSearch')
+    $script:searchRefreshTimer = [Windows.Threading.DispatcherTimer]::new([Windows.Threading.DispatcherPriority]::Background)
+    $script:searchRefreshTimer.Interval = [TimeSpan]::FromMilliseconds(140)
+    $script:searchRefreshTimer.Add_Tick({ Refresh-Views -MainOnly })
     $searchBox.Add_TextChanged({
-
-        Refresh-Views
+        if ($script:smokeMode -or -not $searchBox.Text.Trim()) { Refresh-Views -MainOnly; return }
+        $script:searchRefreshTimer.Stop()
+        $script:searchRefreshTimer.Start()
     })
     $main.FindName('ListNav').Add_SelectionChanged({
         param($sender,$e)
@@ -2100,7 +2124,7 @@ try {
         $script:activeList = [string]$sender.SelectedItem.id
         $script:filter = if ($script:activeList -eq '-') { 'AllFilter' } else { 'CustomList' }
         if (-not $script:editingId) { $main.FindName('TaskList').SelectedValue = if ($script:filter -eq 'CustomList') { $script:activeList } else { '' } }
-        Refresh-Views
+        Refresh-Views -MainOnly
     })
     $main.FindName('ShowTaskDetails').Add_Click({
         $panel = $main.FindName('TaskDetails')
@@ -2117,16 +2141,16 @@ try {
     $main.FindName('MainPrevMonth').Add_Click({ Select-CalendarDate ($script:calendarMonth.AddMonths(-1)) })
     $main.FindName('MainNextMonth').Add_Click({ Select-CalendarDate ($script:calendarMonth.AddMonths(1)) })
     $main.FindName('MainCurrentMonth').Add_Click({ Select-CalendarDate ([DateTime]::Today) })
-    $main.FindName('BrowseCards').Add_Click({ $script:browseCards = $true; Refresh-Views })
-    $main.FindName('BrowseList').Add_Click({ $script:browseCards = $false; Refresh-Views })
-    $main.FindName('BrowseToday').Add_Click({ $script:browseKey = ''; Refresh-Views })
+    $main.FindName('BrowseCards').Add_Click({ $script:browseCards = $true; Refresh-Views -MainOnly })
+    $main.FindName('BrowseList').Add_Click({ $script:browseCards = $false; Refresh-Views -MainOnly })
+    $main.FindName('BrowseToday').Add_Click({ $script:browseKey = ''; Refresh-Views -MainOnly })
     $main.FindName('BrowsePrevious').Add_Click({
         $index = [Array]::IndexOf($script:browseKeys, $script:browseKey)
-        if ($index -gt 0) { $script:browseKey = $script:browseKeys[$index - 1]; Refresh-Views }
+        if ($index -gt 0) { $script:browseKey = $script:browseKeys[$index - 1]; Refresh-Views -MainOnly }
     })
     $main.FindName('BrowseNext').Add_Click({
         $index = [Array]::IndexOf($script:browseKeys, $script:browseKey)
-        if ($index -lt $script:browseKeys.Count - 1) { $script:browseKey = $script:browseKeys[$index + 1]; Refresh-Views }
+        if ($index -lt $script:browseKeys.Count - 1) { $script:browseKey = $script:browseKeys[$index + 1]; Refresh-Views -MainOnly }
     })
     $script:displayedDay = [DateTime]::Today
     $main.FindName('DateStamp').Text = $script:displayedDay.ToString('yyyy年M月d日 · dddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
@@ -2254,7 +2278,7 @@ try {
                 $main.FindName('TaskList').SelectedIndex = 0
             }
             $script:filter = $sender.Name
-            Refresh-Views
+            Refresh-Views -MainOnly
         })
     }
     $main.Add_Closing({
@@ -2283,6 +2307,7 @@ try {
     $main.Add_Closed({
         $script:closingMain = $true
         $dayTimer.Stop()
+        $script:searchRefreshTimer.Stop()
         $desktopCardTimer.Stop()
         $syncTimer.Stop()
         $script:quickSyncTimer.Stop()
