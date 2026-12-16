@@ -13,6 +13,8 @@
                 <MenuItem Header="隐藏此卡片" Tag="hide"/>
                 <Separator/>
                 <MenuItem x:Name="CardPinMenu" Header="桌面卡片置顶" Tag="pin" IsCheckable="True"/>
+                <MenuItem Header="置于桌面（置底）" Tag="bottom" IsCheckable="True"/>
+                <MenuItem Header="普通窗口" Tag="normal" IsCheckable="True"/>
             </ContextMenu>
         </Border.ContextMenu>
         <Grid>
@@ -91,6 +93,14 @@
                     </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
+                <DockPanel x:Name="NoteContent" Visibility="Collapsed" Margin="0,2,0,13" LastChildFill="True">
+                    <TextBlock DockPanel.Dock="Top" Text="仅保存在本机" Foreground="#586F65" FontSize="11" Margin="0,0,0,5"/>
+                    <TextBlock DockPanel.Dock="Bottom" x:Name="NoteStatus" Foreground="#A4293E" FontSize="11" TextWrapping="Wrap"/>
+                    <TextBox x:Name="NoteText" AcceptsReturn="True" TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                             Background="Transparent" BorderBrush="#62859B8E" BorderThickness="1"
+                             Padding="7,5" AutomationProperties.Name="本机随记"/>
+                </DockPanel>
                 <Grid x:Name="SearchContent" Visibility="Collapsed">
                     <DockPanel VerticalAlignment="Top" Margin="0,6,0,10">
                         <Button x:Name="SearchButton" DockPanel.Dock="Right" Content="搜索" Style="{DynamicResource PrimaryButton}" Padding="9,4"/>

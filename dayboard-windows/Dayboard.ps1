@@ -3,6 +3,9 @@
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
 Add-Type -AssemblyName PresentationFramework
+if (-not ('CardStacking' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'CardStacking.cs')
+}
 
 $dataDirectory = Join-Path $env:LOCALAPPDATA 'SuishenTodo'
 if ($SmokeDirectory) {
@@ -407,12 +410,42 @@ function Open-EmailBinding {
 
 function Get-DefaultLayout {
     [pscustomobject]@{
-        overview = $true; pinned = $false; opacity = 0.85; theme = 0; trayOnClose = $false
+        overview = $true; pinned = $false; onDesktop = $false; opacity = 0.85; theme = 0; trayOnClose = $false
         left = $null; top = $null; width = 330; height = 248
         openCards = @()
         calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
         search = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 140 }
+        note = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 220 }
     }
+}
+
+function Set-CardLayer($card) {
+    $bottom = [bool]$script:layout.onDesktop
+    $top = -not $bottom -and [bool]$script:layout.pinned
+    if ($card.Topmost -ne $top) { $card.Topmost = $top }
+    foreach ($item in $card.FindName('CardSurface').ContextMenu.Items) {
+        if ($item -isnot [Windows.Controls.MenuItem]) { continue }
+        switch ($item.Tag) {
+            'pin' { $item.IsChecked = $top }
+            'bottom' { $item.IsChecked = $bottom }
+            'normal' { $item.IsChecked = -not $bottom -and -not $top }
+        }
+    }
+    if ($bottom) {
+        $handle = [Windows.Interop.WindowInteropHelper]::new($card).Handle
+        if ($handle -ne [IntPtr]::Zero) { [void][CardStacking]::Lower($handle) }
+    }
+}
+
+function Save-CardLayer([string]$mode) {
+    $draft = $script:layout.psobject.Copy()
+    $draft.pinned = $mode -eq 'pin'
+    $draft.onDesktop = $mode -eq 'bottom'
+    try {
+        Write-Json $layoutFile $draft
+        $script:layout = $draft
+    } catch { Set-Status '无法保存卡片显示位置。' }
+    foreach ($card in $script:cards.Values) { Set-CardLayer $card }
 }
 
 function Set-Appearance {
@@ -434,9 +467,7 @@ function Set-Appearance {
     $cardTint = [Windows.Media.ColorConverter]::ConvertFromString($cardPalette[[int]$script:layout.theme])
     $surfaceColor = [Windows.Media.Color]::FromArgb([byte](255 * $script:layout.opacity), $cardTint.R, $cardTint.G, $cardTint.B)
     foreach ($card in $script:cards.Values) {
-        $card.Topmost = $script:layout.pinned
-        $pinMenu = $card.FindName('CardSurface').ContextMenu.Items | Where-Object { $_ -is [Windows.Controls.MenuItem] -and $_.Tag -eq 'pin' } | Select-Object -First 1
-        if ($pinMenu) { $pinMenu.IsChecked = $card.Topmost }
+        Set-CardLayer $card
         $card.FindName('CardSurface').Background = [Windows.Media.SolidColorBrush]::new($surfaceColor)
         $card.FindName('CardTitle').Foreground = $color
         $card.FindName('QuickAdd').Foreground = $color
@@ -447,7 +478,7 @@ function Set-Appearance {
 
 function Show-LayoutEditor($window, $layout) {
     $window.FindName('ShowOverview').IsChecked = $layout.overview
-    $window.FindName('PinMini').IsChecked = $layout.pinned
+    $window.FindName('CardLayer').SelectedIndex = if ($layout.onDesktop) { 1 } elseif ($layout.pinned) { 2 } else { 0 }
     $window.FindName('AutoStart').IsChecked = [IO.File]::Exists($startupLink)
     $window.FindName('CloseBehavior').SelectedIndex = [int][bool]$layout.trayOnClose
     $window.FindName('Theme').SelectedIndex = $layout.theme
@@ -535,7 +566,8 @@ function Open-Preferences {
         $dialog = [Windows.Window]::GetWindow($sender)
         $draft = $script:layout.psobject.Copy()
         $draft.overview = [bool]$dialog.FindName('ShowOverview').IsChecked
-        $draft.pinned = [bool]$dialog.FindName('PinMini').IsChecked
+        $draft.pinned = $dialog.FindName('CardLayer').SelectedIndex -eq 2
+        $draft.onDesktop = $dialog.FindName('CardLayer').SelectedIndex -eq 1
         $draft.trayOnClose = $dialog.FindName('CloseBehavior').SelectedIndex -eq 1
         $draft.theme = $dialog.FindName('Theme').SelectedIndex
         $draft.opacity = $dialog.FindName('OpacityLevel').Value
@@ -1470,6 +1502,57 @@ function Send-CardSearch($card) {
     }
 }
 
+function Read-DesktopNote([string]$path) {
+    if (-not [IO.File]::Exists($path)) { return '' }
+    $note = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    if ($note.version -ne 1 -or $note.text -isnot [string]) { throw 'Invalid local note' }
+    return $note.text
+}
+
+function Save-DesktopNote($state) {
+    if ($state.editor.IsReadOnly -or $state.saved -ceq $state.editor.Text) { return $true }
+    try {
+        Write-Json $state.path @{version=1; text=$state.editor.Text}
+        $state.saved = $state.editor.Text
+        $state.status.Text = ''
+        return $true
+    } catch {
+        $state.status.Text = '保存失败，内容仍在卡片中。'
+        return $false
+    }
+}
+
+function Initialize-NoteCard($card, [string]$path) {
+    $editor = $card.FindName('NoteText')
+    $status = $card.FindName('NoteStatus')
+    try { $editor.Text = Read-DesktopNote $path }
+    catch {
+        $editor.IsReadOnly = $true
+        $status.Text = '无法读取本机随记，原文件未修改。'
+    }
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [TimeSpan]::FromMilliseconds(450)
+    $state = [pscustomobject]@{ editor=$editor; status=$status; timer=$timer; path=$path; saved=$editor.Text }
+    $editor.Tag = $state
+    $timer.Tag = $state
+    $timer.Add_Tick({
+        param($sender, $eventArgs)
+        $sender.Stop()
+        [void](Save-DesktopNote $sender.Tag)
+    })
+    $editor.Add_TextChanged({
+        param($sender, $eventArgs)
+        $sender.Tag.timer.Stop()
+        if (-not $sender.IsReadOnly) { $sender.Tag.timer.Start() }
+    })
+    $card.Add_Closing({
+        param($sender, $eventArgs)
+        $note = $sender.FindName('NoteText').Tag
+        $note.timer.Stop()
+        if (-not (Save-DesktopNote $note)) { $eventArgs.Cancel = $true }
+    })
+}
+
 function Open-Card([string]$kind, [bool]$activate = $true) {
     if (-not $script:cards.ContainsKey($kind)) {
         $card = Open-Window 'Mini.xaml'
@@ -1509,6 +1592,12 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                 }
                 $card.DataContext = [DateTime]::Today.AddDays(1 - [DateTime]::Today.Day)
                 Show-Calendar $card
+            } elseif ($kind -eq 'note') {
+                $slot = 3
+                $card.Title = $card.FindName('CardTitle').Text = '随记'
+                $card.MinHeight = 145
+                $card.FindName('NoteContent').Visibility = 'Visible'
+                Initialize-NoteCard $card (Join-Path $dataDirectory 'desktop-note.json')
             } else {
                 $slot = 2
                 $card.Title = $card.FindName('CardTitle').Text = '网页搜索'
@@ -1557,6 +1646,11 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             $searchTop = $area.Top + 44 + [double]$script:layout.height
             $card.Top = [Math]::Max($area.Top, [Math]::Min($searchTop, $area.Bottom - $card.Height - 24))
         }
+        if ($slot -eq 3) {
+            $card.Left = [Math]::Max($area.Left, $card.Left - 364)
+            $noteTop = $area.Top + 44 + [double]$script:layout.calendar.height
+            $card.Top = [Math]::Max($area.Top, [Math]::Min($noteTop, $area.Bottom - $card.Height - 24))
+        }
         $system = [Windows.SystemParameters]
         if ($null -ne $geometry.left -and $geometry.left -ge $system::VirtualScreenLeft -and
             $geometry.left -lt ($system::VirtualScreenLeft + $system::VirtualScreenWidth - 100) -and
@@ -1581,17 +1675,26 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
                             $window.FindName('CardResize').Visibility = if ($sender.IsChecked) { 'Visible' } else { 'Collapsed' }
                         }
                         'hide' { $window.Close() }
-                        'pin' {
-                            $previous = $script:layout.pinned
-                            $script:layout.pinned = [bool]$sender.IsChecked
-                            try { Write-Json $layoutFile $script:layout }
-                            catch { $script:layout.pinned = $previous; Set-Status '无法保存卡片置顶设置。' }
-                            Set-Appearance
-                        }
+                        'pin' { Save-CardLayer $(if ($sender.IsChecked) { 'pin' } else { 'normal' }) }
+                        'bottom' { Save-CardLayer $(if ($sender.IsChecked) { 'bottom' } else { 'normal' }) }
+                        'normal' { Save-CardLayer 'normal' }
                     }
                 })
             }
         }
+        $card.Add_SourceInitialized({
+            param($sender, $eventArgs)
+            $source = [Windows.Interop.HwndSource]::FromHwnd([Windows.Interop.WindowInteropHelper]::new($sender).Handle)
+            if ($source -is [Windows.Interop.HwndSource]) {
+                $source.AddHook([Windows.Interop.HwndSourceHook]{
+                    param($hwnd, $msg, $wParam, $lParam, [ref]$handled)
+                    if ($msg -eq 0x0046 -and $script:layout.onDesktop) {
+                        [CardStacking]::KeepBelowOrdinaryWindows($lParam)
+                    }
+                    return [IntPtr]::Zero
+                })
+            }
+        })
         $card.FindName('DragHandle').Add_MouseLeftButtonDown({
             param($sender, $eventArgs)
             if ($eventArgs.LeftButton -eq 'Pressed') { [Windows.Window]::GetWindow($sender).DragMove() }
@@ -1615,6 +1718,7 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         })
         $card.Add_Closing({
             param($sender, $eventArgs)
+            if ($eventArgs.Cancel) { return }
             $geometry = $script:layout
             if ($sender.Tag -ne 'todo') { $geometry = $script:layout.($sender.Tag) }
             $geometry.left = $sender.Left
@@ -1639,9 +1743,10 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
     }
     Set-Appearance
     $window = $script:cards[$kind]
-    $window.ShowActivated = $activate
+    $window.ShowActivated = $activate -and -not $script:layout.onDesktop
     $window.Show()
-    if ($activate) { [void]$window.Activate() }
+    if ($script:layout.onDesktop) { Set-CardLayer $window }
+    elseif ($activate) { [void]$window.Activate() }
 }
 
 $acquired = $false
@@ -1852,6 +1957,15 @@ try {
     }
     $main.Add_Closing({
         param($sender, $eventArgs)
+        if (-not ($script:layout.trayOnClose -and -not $script:exitRequested) -and $script:cards.ContainsKey('note')) {
+            $note = $script:cards['note'].FindName('NoteText').Tag
+            if (-not (Save-DesktopNote $note)) {
+                $eventArgs.Cancel = $true
+                $script:exitRequested = $false
+                Set-Status '随记未保存，窗口没有关闭。'
+                return
+            }
+        }
         if ($script:layout.trayOnClose -and -not $script:exitRequested) {
             $eventArgs.Cancel = $true
             if (-not $script:trayHidePending) {
@@ -1888,7 +2002,7 @@ try {
                 if ($cachedAccount) { Set-Account $cachedAccount }
             }
             foreach ($kind in @($script:layout.openCards)) {
-                if ($kind -in @('todo', 'calendar', 'search')) { Open-Card $kind $false }
+                if ($kind -in @('todo', 'calendar', 'search', 'note')) { Open-Card $kind $false }
             }
             Sync-MainTasks
         }
@@ -1978,7 +2092,7 @@ try {
         [void]$main.Dispatcher.InvokeAsync([Action]{
             $dialog = $main.OwnedWindows | Where-Object Title -eq '布局设置' | Select-Object -First 1
             $dialog.FindName('ShowOverview').IsChecked = $false
-            $dialog.FindName('PinMini').IsChecked = $false
+            $dialog.FindName('CardLayer').SelectedIndex = 0
             $dialog.FindName('AutoStart').IsChecked = $true
             $dialog.FindName('CloseBehavior').SelectedIndex = 1
             $dialog.FindName('Theme').SelectedIndex = 1
@@ -1988,7 +2102,7 @@ try {
         })
         $main.FindName('Preferences').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($savedLayout.overview -or $savedLayout.pinned -or $savedLayout.theme -ne 1 -or
+        if ($savedLayout.overview -or $savedLayout.pinned -or $savedLayout.onDesktop -or $savedLayout.theme -ne 1 -or
             $main.FindName('OverviewColumn').Width.Value -ne 0 -or $script:mini.Topmost -or
             $script:mini.FindName('CardSurface').Background.Color.A -ne [byte](255 * 0.7)) {
             throw '布局保存或应用失败。'

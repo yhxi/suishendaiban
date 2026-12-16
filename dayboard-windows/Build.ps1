@@ -74,7 +74,7 @@ using System.Reflection;
     foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'CalendarEvents.ps1', 'LunarCalendar.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'Holidays.json')) {
         $arguments += '/resource:' + (Join-Path $PSScriptRoot $name) + ',' + $name
     }
-    & $compiler @arguments (Join-Path $PSScriptRoot 'Launcher.cs') (Join-Path $PSScriptRoot 'InstanceHandoff.cs') $assemblyInfo
+    & $compiler @arguments (Join-Path $PSScriptRoot 'Launcher.cs') (Join-Path $PSScriptRoot 'InstanceHandoff.cs') (Join-Path $PSScriptRoot 'CardStacking.cs') $assemblyInfo
     if ($LASTEXITCODE) { throw "Build failed with exit code $LASTEXITCODE." }
     if ($release -and $ShowUiSmoke) {
         $smokePath = Join-Path $staging 'smoke'

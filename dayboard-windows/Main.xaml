@@ -23,6 +23,7 @@
                                     <MenuItem Header="待办卡" Tag="todo" IsCheckable="True"/>
                                     <MenuItem Header="月历卡" Tag="calendar" IsCheckable="True"/>
                                     <MenuItem Header="搜索卡" Tag="search" IsCheckable="True"/>
+                                    <MenuItem Header="随记卡片" Tag="note" IsCheckable="True"/>
                                 </ContextMenu>
                             </Button.ContextMenu>
                             <StackPanel Orientation="Horizontal">

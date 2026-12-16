@@ -7,7 +7,12 @@
         <TextBlock Text="设置" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,14"/>
         <TextBlock Text="布局" FontWeight="SemiBold" Margin="0,0,0,8"/>
         <CheckBox x:Name="ShowOverview" Content="显示主窗口概览" Margin="0,0,0,12"/>
-        <CheckBox x:Name="PinMini" Content="桌面卡片置顶" Margin="0,0,0,12"/>
+        <TextBlock Text="桌面卡片显示位置" Margin="0,0,0,5"/>
+        <ComboBox x:Name="CardLayer" Margin="0,0,0,12" AutomationProperties.Name="桌面卡片显示位置">
+            <ComboBoxItem Content="普通窗口"/>
+            <ComboBoxItem Content="置于桌面（置底）"/>
+            <ComboBoxItem Content="桌面卡片置顶"/>
+        </ComboBox>
         <CheckBox x:Name="AutoStart" Content="登录 Windows 时自动启动" Margin="0,0,0,16"/>
         <TextBlock Text="关闭主窗口时" Margin="0,0,0,5"/>
         <ComboBox x:Name="CloseBehavior" Margin="0,0,0,14" AutomationProperties.Name="关闭主窗口时">
