@@ -1321,10 +1321,13 @@ function Show-Calendar($card, [bool]$mainView = $false) {
             $status = if ($_.completedAt) { '已完成' } else { '待完成' }
             "$status  $($_.title)"
         })
-        $card.FindName('MiniCalendarTaskRows').Text = if ($taskRows.Count) { $taskRows -join [Environment]::NewLine } else { '当天没有到期待办' }
+        $taskList = $card.FindName('MiniCalendarTaskRows')
+        $taskList.Text = $taskRows -join [Environment]::NewLine
+        $taskList.Visibility = if ($taskRows.Count) { 'Visible' } else { 'Collapsed' }
         $phoneRows = @($eventDays[$selected.ToString('yyyy-MM-dd',$dateCulture)] | Where-Object { $_ })
         $card.FindName('MiniCalendarPhonePanel').Visibility = if ($phoneRows.Count) { 'Visible' } else { 'Collapsed' }
         $card.FindName('MiniCalendarPhoneRows').Text = $phoneRows -join [Environment]::NewLine
+        $summary.Visibility = if ($taskRows.Count -or $phoneRows.Count) { 'Visible' } else { 'Collapsed' }
     }
     for ($offset = 0; $offset -lt 42; $offset++) {
         $date = $first.AddDays($offset)
@@ -1562,6 +1565,9 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
         $surface.ContextMenu.PlacementTarget = $surface
         foreach ($action in $surface.ContextMenu.Items) {
             if ($action -is [Windows.Controls.MenuItem]) {
+                if ($action.Tag -eq 'resize') {
+                    $action.IsChecked = $card.FindName('CardResize').Visibility -eq 'Visible'
+                }
                 $action.Add_Click({
                     param($sender, $eventArgs)
                     $window = [Windows.Window]::GetWindow($sender.Parent.PlacementTarget)
@@ -1591,6 +1597,17 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             $window = [Windows.Window]::GetWindow($sender)
             $window.Width = [Math]::Max($window.MinWidth, $window.Width + $eventArgs.HorizontalChange)
             $window.Height = [Math]::Max($window.MinHeight, $window.Height + $eventArgs.VerticalChange)
+        })
+        $card.FindName('CardResize').Add_DragCompleted({
+            param($sender, $eventArgs)
+            $window = [Windows.Window]::GetWindow($sender)
+            if ($eventArgs.Canceled -or -not $window) { return }
+            $geometry = $script:layout
+            if ($window.Tag -ne 'todo') { $geometry = $script:layout.($window.Tag) }
+            $geometry.width = $window.Width
+            $geometry.height = $window.Height
+            try { Write-Json $layoutFile $script:layout }
+            catch { Set-Status '无法保存卡片尺寸。' }
         })
         $card.Add_Closing({
             param($sender, $eventArgs)
@@ -1921,12 +1938,13 @@ try {
         if (-not $script:mini) { throw '桌面卡片菜单未打开待办卡。' }
         $cardMenu = $script:mini.FindName('CardSurface').ContextMenu
         $resizeAction = $cardMenu.Items[1]
-        if ($script:mini.FindName('CardResize').Visibility -ne 'Collapsed') { throw '默认显示了卡片缩放手柄。' }
-        $resizeAction.IsChecked = $true
-        $resizeAction.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
-        if ($script:mini.FindName('CardResize').Visibility -ne 'Visible') { throw '卡片右键菜单未打开缩放。' }
+        if ($script:mini.FindName('CardResize').Visibility -ne 'Visible' -or -not $resizeAction.IsChecked) { throw '默认缺少卡片缩放手柄。' }
         $resizeAction.IsChecked = $false
         $resizeAction.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:mini.FindName('CardResize').Visibility -ne 'Collapsed') { throw '卡片右键菜单未隐藏缩放。' }
+        $resizeAction.IsChecked = $true
+        $resizeAction.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        if ($script:mini.FindName('CardResize').Visibility -ne 'Visible') { throw '卡片右键菜单未恢复缩放。' }
         $checkbox = $script:mini.FindName('MiniRows').Children[0].Child.Children[0]
         $checkbox.IsChecked = $true
         $checkbox.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.CheckBox]::ClickEvent))

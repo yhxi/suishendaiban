@@ -69,8 +69,8 @@
                         <StackPanel x:Name="MiniRows"/>
                     </ScrollViewer>
                 </Grid>
-                <ScrollViewer x:Name="CalendarContent" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer x:Name="CalendarContent" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden"
+                              HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly" Padding="0,0,0,10">
                     <StackPanel>
                     <DockPanel Margin="0,0,0,6">
                         <Button x:Name="PrevMonth" DockPanel.Dock="Left" Content="‹" Width="28" AutomationProperties.Name="上个月"/>
@@ -82,9 +82,9 @@
                     <UniformGrid Columns="7" Rows="6" Height="222" x:Name="CalendarDays" Margin="0,2,0,4"/>
                     <TextBlock x:Name="CalendarDetails" Foreground="#465F53"
                                FontSize="10" Margin="0,3,2,0" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="MiniCalendarSelection" Foreground="#21372E" FontSize="11"
+                    <TextBlock x:Name="MiniCalendarSelection" Visibility="Collapsed" Foreground="#21372E" FontSize="11"
                                FontWeight="SemiBold" Margin="0,8,2,3" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="MiniCalendarTaskRows" Foreground="#244839" FontSize="11" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="MiniCalendarTaskRows" Visibility="Collapsed" Foreground="#244839" FontSize="11" TextWrapping="Wrap"/>
                     <StackPanel x:Name="MiniCalendarPhonePanel" Margin="0,6,2,0" Visibility="Collapsed">
                         <TextBlock Text="手机日程 · 只读" Foreground="#25658A" FontSize="11" FontWeight="SemiBold"/>
                         <TextBlock x:Name="MiniCalendarPhoneRows" Foreground="#294C66" FontSize="11" TextWrapping="Wrap"/>
@@ -116,12 +116,13 @@
                 </Grid>
                 </Grid>
             </DockPanel>
-            <Thumb x:Name="CardResize" Width="19" Height="19" HorizontalAlignment="Right" VerticalAlignment="Bottom" Visibility="Collapsed"
-                   Margin="0,0,-8,-5" Cursor="SizeNWSE" ToolTip="调整卡片尺寸">
+            <Thumb x:Name="CardResize" Width="22" Height="22" HorizontalAlignment="Right" VerticalAlignment="Bottom" Visibility="Visible"
+                   Margin="0,0,-8,-5" Cursor="SizeNWSE" ToolTip="向外拖大卡片，向内拖小卡片"
+                   AutomationProperties.Name="拖动调整卡片大小">
                 <Thumb.Template>
                     <ControlTemplate TargetType="Thumb">
                         <Border Background="Transparent">
-                            <Path Data="M 9,16 L 16,9 M 13,16 L 16,13" Stroke="#5A786A" StrokeThickness="1.5"/>
+                            <Path Data="M 7,18 L 18,7 M 12,18 L 18,12 M 17,18 L 18,17" Stroke="#465F53" StrokeThickness="1.5"/>
                         </Border>
                     </ControlTemplate>
                 </Thumb.Template>
