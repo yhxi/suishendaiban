@@ -124,7 +124,7 @@ function Save-Tasks([object[]]$items, $operation, [object[]]$lists = $script:lis
         if (-not $operation) { throw '缺少待同步操作。' }
         $pending = @($script:syncState.pending) + $operation
         Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; supportsLists = $script:supportsLists; pending = $pending; revision = $null }
-        Set-MainSyncStatus "$($pending.Count) 项待上传"
+        Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传"
     } else {
         Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent }
     }
@@ -243,6 +243,7 @@ function Get-Account([string]$username, [string]$password, [bool]$register, [str
 }
 
 function Set-Account($account) {
+    Clear-TaskUndo
     $newDataFile = Join-Path $dataDirectory 'tasks.json'
     if ($account) {
         $accountId = [guid]::Parse($account.id).ToString()
@@ -979,6 +980,124 @@ function Set-Status([string]$message) {
     $main.FindName('Status').Text = $message
 }
 
+function Clear-TaskUndo {
+    $script:taskUndo = $null
+    if ($script:taskUndoTimer) { $script:taskUndoTimer.Stop() }
+    Update-TaskUndoButtons
+}
+
+function Update-TaskUndoButtons {
+    foreach ($window in @($main, $script:mini)) {
+        if (-not $window) { continue }
+        $button = $window.FindName('UndoTaskChange')
+        if ($button) { $button.Visibility = if ($script:taskUndo) { 'Visible' } else { 'Collapsed' } }
+    }
+}
+
+function Set-TaskUndo($task, [string]$kind, $expected) {
+    $script:taskUndo = @{ id = $task.id; kind = $kind; before = $task; expected = $expected }
+    $script:taskUndoTimer.Stop()
+    $script:taskUndoTimer.Start()
+    Update-TaskUndoButtons
+}
+
+function Invoke-TaskUndo {
+    $undo = $script:taskUndo
+    if (-not $undo) { return }
+    $current = Find-Task $undo.id
+    try {
+        $message = '已撤销上次操作'
+        switch ($undo.kind) {
+            'delete' {
+                if (-not (Restore-RecentlyDeletedTask $undo.id)) { $message = '这项删除已无法撤销' }
+            }
+            'date' {
+                if ($current -and $current.dueDate -eq $undo.expected) {
+                    $repeat = if ($undo.before.dueDate) { [string]$current.repeat } else { 'none' }
+                    Update-Task $current $current.title $current.completedAt $undo.before.dueDate -repeat $repeat
+                } else { $message = '待办日期已变更，无法撤销' }
+            }
+            'completion' {
+                if ($current -and [bool]$current.completedAt -eq $undo.expected) {
+                    Update-Task $current $current.title $undo.before.completedAt
+                } else { $message = '待办状态已变更，无法撤销' }
+            }
+        }
+        Clear-TaskUndo
+        Refresh-Views
+        Set-Status $message
+    } catch { Set-Status '无法保存撤销操作，请重试。' }
+}
+
+function Open-QuickTaskEntry($owner) {
+    $previousFocus = [Windows.Input.Keyboard]::FocusedElement
+    $dialog = [Windows.Window]::new()
+    $dialog.Owner = $owner
+    $dialog.Title = '快速新增待办'
+    $dialog.WindowStartupLocation = 'CenterOwner'
+    $dialog.ShowInTaskbar = $false
+    $dialog.ResizeMode = 'NoResize'
+    $dialog.Width = 395
+    $dialog.SizeToContent = 'Height'
+    $panel = [Windows.Controls.StackPanel]::new()
+    $panel.Margin = [Windows.Thickness]::new(16)
+    $label = [Windows.Controls.TextBlock]::new()
+    $label.Text = '标题'
+    $field = [Windows.Controls.TextBox]::new()
+    $field.MinHeight = 32
+    $field.Margin = [Windows.Thickness]::new(0,4,0,8)
+    $save = [Windows.Controls.Button]::new()
+    $save.Content = '添加'
+    $save.IsDefault = $true
+    $cancelQuick = [Windows.Controls.Button]::new()
+    $cancelQuick.Content = '取消'
+    $cancelQuick.IsCancel = $true
+    $buttons = [Windows.Controls.StackPanel]::new()
+    $buttons.Orientation = 'Horizontal'
+    $feedback = [Windows.Controls.TextBlock]::new()
+    $feedback.TextWrapping = 'Wrap'
+    [void]$buttons.Children.Add($save)
+    [void]$buttons.Children.Add($cancelQuick)
+    [void]$panel.Children.Add($label)
+    [void]$panel.Children.Add($field)
+    [void]$panel.Children.Add($feedback)
+    [void]$panel.Children.Add($buttons)
+    $dialog.Content = $panel
+    $dialog.Tag = @{ field = $field; feedback = $feedback }
+    $dialog.Add_Loaded({ param($sender, $eventArgs) [void]$sender.Tag.field.Focus() })
+    $save.Add_Click({
+        param($sender, $eventArgs)
+        $dialog = [Windows.Window]::GetWindow($sender)
+        $owner = $dialog.Owner
+        $field = $dialog.Tag.field
+        $feedback = $dialog.Tag.feedback
+        $title = $field.Text.Trim()
+        if (-not $title) { $feedback.Text = '请输入待办标题。'; [void]$field.Focus(); return }
+        try {
+            $due = if ($owner -eq $main -and $script:filter -eq 'CalendarFilter') { $script:calendarDate.ToString('yyyy-MM-dd') }
+                elseif ($owner -eq $main -and $script:filter -eq 'TodayFilter') { [datetime]::Today.ToString('yyyy-MM-dd') }
+            $list = if ($owner -eq $main -and $script:filter -eq 'CustomList') { $script:activeList }
+            Add-Task $title $due -listId $list
+            $dialog.DialogResult = $true
+        } catch { $feedback.Text = '无法保存待办，请重试。'; [void]$field.Focus() }
+    })
+    if ($dialog.ShowDialog()) {
+        Set-Status '已保存到本机'
+        Refresh-Views
+    }
+    if ($previousFocus) { [void][Windows.Input.Keyboard]::Focus($previousFocus) }
+}
+
+function Add-QuickTaskShortcut($window) {
+    $window.Add_PreviewKeyDown({
+        param($sender, $eventArgs)
+        if ($eventArgs.Key -eq 'N' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            $eventArgs.Handled = $true
+            if (-not $eventArgs.IsRepeat) { Open-QuickTaskEntry $sender }
+        }
+    })
+}
+
 function Set-Editor($task) {
     $script:editingId = $null
     $inputBox.Text = ''
@@ -1026,6 +1145,7 @@ function Submit-Task {
         if ($script:editingId) {
             $task = Find-Task $script:editingId
             Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat
+            if ($task.dueDate -ne $dueDate) { Set-TaskUndo $task 'date' $dueDate }
         } else {
             Add-Task $title $dueDate $notes $priority $listId $repeat
             if ($script:filter -eq 'DoneFilter' -or
@@ -1125,7 +1245,10 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                             default { Get-NextMonday ([datetime]::Today) }
                         }
                         try {
-                            Update-Task $item $item.title $item.completedAt ($target.ToString('yyyy-MM-dd'))
+                            $due = $target.ToString('yyyy-MM-dd')
+                            if ($item.dueDate -eq $due) { return }
+                            Update-Task $item $item.title $item.completedAt $due
+                            Set-TaskUndo $item 'date' $due
                             Refresh-Views
                             Set-Status ('到期日已改为 ' + $target.ToString('yyyy-MM-dd'))
                         } catch { Set-Status ('改期失败。' + $_.Exception.Message) }
@@ -1189,6 +1312,7 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             if ($sender.IsChecked) { $completedAt = [DateTimeOffset]::UtcNow.ToString('o') }
             try {
                 Update-Task $task $task.title $completedAt
+                Set-TaskUndo $task 'completion' ([bool]$completedAt)
                 Set-Status $(if ($script:syncState) { '已保存，等待同步' } else { '已保存到本机' })
             } catch {
                 Set-Status ('保存失败。' + $_.Exception.Message)
@@ -2035,6 +2159,9 @@ function Open-Card([string]$kind, [bool]$activate = $true) {
             }
         } else {
             $script:mini = $card
+            Add-QuickTaskShortcut $card
+            $card.FindName('UndoTaskChange').Add_Click({ Invoke-TaskUndo })
+            Update-TaskUndoButtons
             $card.FindName('QuickAdd').Add_Click({
                 param($sender, $eventArgs)
                 $window = [Windows.Window]::GetWindow($sender)
@@ -2401,6 +2528,14 @@ try {
     $main.FindName('UploadCloudTasks').Add_Click({ Invoke-ManualSync 'Upload' })
     $main.FindName('DownloadCloudTasks').Add_Click({ Invoke-ManualSync 'Download' })
     $main.FindName('RetryFailedTasks').Add_Click({ Invoke-ManualSync 'Retry' })
+    $main.FindName('SyncRetry').Add_Click({ Invoke-ManualSync 'Download' })
+    $main.FindName('SyncReconnect').Add_Click({ Open-Account -Reauthenticate })
+    Add-QuickTaskShortcut $main
+    $inputBox.ToolTip = '快速新增待办（Ctrl+N）'
+    $script:taskUndoTimer = [Windows.Threading.DispatcherTimer]::new()
+    $script:taskUndoTimer.Interval = [TimeSpan]::FromSeconds(8)
+    $script:taskUndoTimer.Add_Tick({ Clear-TaskUndo })
+    $main.FindName('UndoTaskChange').Add_Click({ Invoke-TaskUndo })
     $accountButton = $main.FindName('Account')
     $accountButton.Add_Click({ Open-Account })
     $accountButton.Add_ContextMenuOpening({
@@ -2436,7 +2571,9 @@ try {
         if (-not $script:editingId) { return }
         if ([Windows.MessageBox]::Show($main,'删除这项待办？7 天内可在设置中恢复。','删除待办','YesNo','Question') -ne 'Yes') { return }
         try {
+            $task = Find-Task $script:editingId
             if (Move-TaskToRecentlyDeleted $script:editingId) {
+                Set-TaskUndo $task 'delete' $null
                 Set-Editor $null
                 Refresh-Views
                 Set-Status '已在本机删除，可在「设置 → 最近删除」恢复。'
@@ -2611,7 +2748,7 @@ try {
         $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         if ((Read-Tasks).dueDate) { throw '无法清除已经保存的到期日期。' }
         [void]$main.Dispatcher.InvokeAsync([Action]{
-            $dialog = $main.OwnedWindows | Where-Object Title -eq '布局设置' | Select-Object -First 1
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '设置' | Select-Object -First 1
             $dialog.FindName('ShowOverview').IsChecked = $false
             $dialog.FindName('CardLayer').SelectedIndex = 0
             $dialog.FindName('AutoStart').IsChecked = $true
@@ -2841,18 +2978,30 @@ try {
         $move = $activeRow.Child.Children | Where-Object { $_ -is [Windows.Controls.Button] -and $_.Content -eq '改期' } | Select-Object -First 1
         $move.ContextMenu.Items[1].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
         if ((Find-Task $follow.id).dueDate -ne [datetime]::Today.AddDays(1).ToString('yyyy-MM-dd')) { throw '一键改期失败。' }
+        $main.FindName('UndoTaskChange').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ((Find-Task $follow.id).dueDate -ne $follow.dueDate -or $script:taskUndo) { throw '撤销改期失败。' }
+        $beforeCompletion = Find-Task $follow.id
+        Update-Task $beforeCompletion $beforeCompletion.title ([datetime]::UtcNow.ToString('o'))
+        Set-TaskUndo $beforeCompletion 'completion' $true
+        Invoke-TaskUndo
+        if ((Find-Task $follow.id).completedAt) { throw '撤销勾选失败。' }
+        if (-not (Move-TaskToRecentlyDeleted $follow.id)) { throw '撤销测试未能删除待办。' }
+        Set-TaskUndo $follow 'delete' $null
+        Invoke-TaskUndo
+        if (-not (Find-Task $follow.id)) { throw '撤销删除失败。' }
 
         if ((Get-NextMonday ([datetime]'2026-12-14')).ToString('yyyy-MM-dd') -ne '2026-12-21') { throw '下周一计算错误。' }
 
         Open-TaskProfile $syncProfilePath
         $testSession = New-CloudSession 'test-user' 'test-password-123' $false
         $testKey = $testSession.token
+        $script:account = [pscustomobject]@{ id = $testSession.accountId; username = $testSession.username }
         Start-MainSync $testSession
         $snapshot = Invoke-CloudTasks $testKey 'GET' '/v1/tasks'
         $migrated = $snapshot.tasks | Where-Object id -eq $legacy.id
         if ($migrated.dueDate -ne $legacy.dueDate -or $migrated.completedAt -ne $legacy.completedAt -or
             $main.FindName('MainSyncStatus').Text -ne '已保存到云端，等待鸿蒙') {
-            throw '主清单合并未保留原任务或同步状态。'
+            throw ("主清单合并未保留原任务或同步状态。actual due={0}, completed={1}, status={2}, pending={3}" -f $migrated.dueDate,$migrated.completedAt,$main.FindName('MainSyncStatus').Text,$script:syncState.pending.Count)
         }
         Start-MainSync $testSession
         if ((Invoke-CloudTasks $testKey 'GET' '/v1/tasks').tasks.Count -ne 1) { throw '重复启动同步创建了重复任务。' }
@@ -2890,6 +3039,25 @@ try {
         if (-not (Find-Task $offlineId).completedAt -or $main.FindName('MainSyncStatus').Text -ne '两端数据已同步') {
             throw 'Windows 未自动拉取鸿蒙完成状态或未显示两端已同步。'
         }
+        $script:quickEntrySmokeTicks = 0
+        $quickEntrySmoke = [Windows.Threading.DispatcherTimer]::new()
+        $quickEntrySmoke.Interval = [TimeSpan]::FromMilliseconds(120)
+        $quickEntrySmoke.Add_Tick({
+            param($sender, $eventArgs)
+            $script:quickEntrySmokeTicks++
+            $quickWindow = $main.OwnedWindows | Where-Object Title -eq '快速新增待办' | Select-Object -First 1
+            if ($quickWindow -and $script:quickEntrySmokeTicks -eq 1) {
+                $quickWindow.Tag.field.Text = '快捷新增验收'
+                $quickWindow.Content.Children[3].Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            }
+            if ($script:quickEntrySmokeTicks -gt 10) {
+                $sender.Stop()
+                if ($quickWindow) { $quickWindow.Close() }
+            }
+        })
+        $quickEntrySmoke.Start()
+        try { Open-QuickTaskEntry $main } finally { $quickEntrySmoke.Stop() }
+        if ($script:tasks[0].title -ne '快捷新增验收') { throw '快捷新增未保存。' }
         $script:trayExitItem.PerformClick()
         if (-not $script:closingMain -or $script:cards.Count -ne 0) { throw '显式退出未关闭主窗口和桌面卡片。' }
         $finalLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json

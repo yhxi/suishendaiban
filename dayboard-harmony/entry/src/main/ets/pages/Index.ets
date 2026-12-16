@@ -139,6 +139,9 @@ struct Index {
   @State private deletedTasks: DeletedTask[] = [];
   @State private deletedError: string = '';
   @State private undoTask: Todo | null = null;
+  @State private undoKind: string = '';
+  private undoExpectedDate: string | null = null;
+  private undoExpectedDone: boolean = false;
   private undoTimer: number = -1;
   @State private syncAuthRequired: boolean = false;
   @State private uploadError: string = '';
@@ -556,6 +559,10 @@ struct Index {
         if (fields.repeat !== undefined && (original.repeat ?? 'none') !== fields.repeat) { changes.repeat = fields.repeat; }
         if (Object.keys(changes).length) {
           store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
+          if (changes.dueDate !== undefined) {
+            this.undoExpectedDate = changes.dueDate;
+            this.offerUndo(original, 'date');
+          }
         }
       } else {
         taskId = this.addLocal(store, fields);
@@ -591,8 +598,13 @@ struct Index {
       return;
     }
     try {
-      store.enqueue({ kind: 'complete', taskId: task.id, time: new Date().toISOString(),
-        fields: {}, completed: task.completedAt === null });
+      const current = this.tasks.find((row: Todo) => row.id === task.id);
+      if (!current || !!current.completedAt !== !!task.completedAt) { return; }
+      const completed = !current.completedAt;
+      store.enqueue({ kind: 'complete', taskId: current.id, time: new Date().toISOString(),
+        fields: {}, completed: completed });
+      this.undoExpectedDone = completed;
+      this.offerUndo(current, 'completion');
       this.display(store);
       this.refresh();
     } catch (_) {
@@ -609,6 +621,8 @@ struct Index {
     if (current.dueDate === due) { return; }
     try {
       store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
+      this.undoExpectedDate = due;
+      this.offerUndo(current, 'date');
       this.display(store);
       const reminder = this.reminders?.timeFor(task.id) ?? '';
       if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
@@ -650,27 +664,49 @@ struct Index {
     if (!store || this.busy) { return; }
     try {
       store.removeTasks([task]);
-      this.undoTask = task;
+      this.offerUndo(task, 'delete');
       this.editorOpen = false;
       this.display(store);
-      clearTimeout(this.undoTimer);
-      this.undoTimer = setTimeout(() => { this.undoTask = null; }, 8000);
       this.refresh();
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '无法保存删除操作，请重试。' });
     }
   }
 
-  private undoRemoval(): void {
+  private offerUndo(task: Todo, kind: string): void {
+    this.undoTask = task;
+    this.undoKind = kind;
+    clearTimeout(this.undoTimer);
+    this.undoTimer = setTimeout(() => { this.undoTask = null; }, 8000);
+  }
+
+  private undoLastChange(): void {
     const task = this.undoTask;
     const store = this.store;
-    if (!task || !store) { return; }
+    if (!task || !store || this.busy) { return; }
+    const current = this.tasks.find((row: Todo) => row.id === task.id);
     try {
-      if (!store.restoreDeleted(task.id)) { throw new Error('Deletion unavailable'); }
+      let changed = false;
+      const time = new Date().toISOString();
+      if (this.undoKind === 'delete') {
+        changed = store.restoreDeleted(task.id);
+      } else if (this.undoKind === 'date' && current && current.dueDate === this.undoExpectedDate) {
+        const fields: TaskFields = { dueDate: task.dueDate };
+        if (!task.dueDate && current.repeat && current.repeat !== 'none') { fields.repeat = 'none'; }
+        store.enqueue({ kind: 'edit', taskId: task.id, time: time, fields: fields });
+        changed = true;
+      } else if (this.undoKind === 'completion' && current && !!current.completedAt === this.undoExpectedDone) {
+        store.enqueue({ kind: 'complete', taskId: task.id, time: time, fields: {}, completed: !!task.completedAt });
+        changed = true;
+      }
       this.undoTask = null;
       clearTimeout(this.undoTimer);
-      this.display(store);
-      this.refresh();
+      if (changed) {
+        this.display(store);
+        this.refresh();
+      } else {
+        this.getUIContext().getPromptAction().showToast({ message: '待办已变更，无法撤销。' });
+      }
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '无法保存撤销操作，请重试。' });
     }
@@ -681,9 +717,15 @@ struct Index {
     if (notice === 'signin') { return '登录过期 · 待办保留在本机'; }
     if (notice === 'failed') { return '已存本机 · ' + this.failed.toString() + ' 项同步失败' +
       (this.uploadError ? ' · 云端暂不可用' : ''); }
-    if (notice === 'pending') { return '已存本机 · ' + this.pending.toString() + ' 项待同步' +
+    if (notice === 'pending') { return '已保存到本机 · ' + this.pending.toString() + ' 项待上传' +
       (this.uploadError ? ' · 联网后自动重试' : ''); }
     if (notice === 'offline') { return '显示本机待办 · ' + this.uploadError; }
+    if (notice === 'quiet') {
+      const state = this.syncState;
+      if (!state) { return '显示本机待办 · 等待云端确认'; }
+      return state.windows?.revision === state.revision && state.harmony?.revision === state.revision ?
+        '两端数据已同步' : '已同步到云端 · 等待双端确认';
+    }
     return '正在连接云端…';
   }
 
@@ -716,38 +758,36 @@ struct Index {
 
   @Builder
   private syncBar() {
-    if (this.currentSyncNotice() !== 'quiet') {
-      Column({ space: 5 }) {
-        Row({ space: 6 }) {
-          Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor('#526F60')
-          if (this.syncAuthRequired) {
-            Button('重新登录', { type: ButtonType.Normal }).height(32).fontSize(11)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.screen = AppSection.Account; })
-          } else {
-            if (this.failed > 0) {
-              Button(this.syncExpanded ? '收起' : '详情', { type: ButtonType.Normal }).height(32).fontSize(11)
-                .fontColor('#21614E').backgroundColor('#EAF1E9')
-                .onClick(() => { this.syncExpanded = !this.syncExpanded; })
-            }
-            if (this.failed > 0 || this.uploadError) {
-              Button('重试', { type: ButtonType.Normal }).height(32).fontSize(11)
-                .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
-                .onClick(() => { this.retryTaskSync(); })
-            }
+    Column({ space: 5 }) {
+      Row({ space: 6 }) {
+        Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor('#526F60')
+        if (this.syncAuthRequired) {
+          Button('重新登录', { type: ButtonType.Normal }).height(32).fontSize(11)
+            .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.screen = AppSection.Account; })
+        } else {
+          if (this.failed > 0) {
+            Button(this.syncExpanded ? '收起' : '详情', { type: ButtonType.Normal }).height(32).fontSize(11)
+              .fontColor('#21614E').backgroundColor('#EAF1E9')
+              .onClick(() => { this.syncExpanded = !this.syncExpanded; })
           }
-        }.width('100%')
-        if (this.syncExpanded && this.failed > 0) {
-          ForEach(this.syncFailures.slice(0, 5), (failure: FailedTaskChange) => {
-            Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' + syncFailureAdvice(failure.status))
-              .fontSize(12).fontColor('#773D2D').width('100%').maxLines(4)
-          }, (failure: FailedTaskChange) => failure.taskId + ':' + failure.time + ':' + failure.kind)
-          if (this.failed > 5) {
-            Text('另有 ' + (this.failed - 5).toString() + ' 项失败；重试会处理全部失败项。')
-              .fontSize(11).fontColor('#526F60').width('100%')
+          if (this.failed > 0 || this.uploadError) {
+            Button('重试', { type: ButtonType.Normal }).height(32).fontSize(11)
+              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+              .onClick(() => { this.retryTaskSync(); })
           }
         }
-      }.width('100%').padding({ left: 5, right: 5, top: 2, bottom: 2 })
-    }
+      }.width('100%')
+      if (this.syncExpanded && this.failed > 0) {
+        ForEach(this.syncFailures.slice(0, 5), (failure: FailedTaskChange) => {
+          Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' + syncFailureAdvice(failure.status))
+            .fontSize(12).fontColor('#773D2D').width('100%').maxLines(4)
+        }, (failure: FailedTaskChange) => failure.taskId + ':' + failure.time + ':' + failure.kind)
+        if (this.failed > 5) {
+          Text('另有 ' + (this.failed - 5).toString() + ' 项失败；重试会处理全部失败项。')
+            .fontSize(11).fontColor('#526F60').width('100%')
+        }
+      }
+    }.width('100%').padding({ left: 5, right: 5, top: 2, bottom: 2 })
   }
 
   @Builder
@@ -971,6 +1011,11 @@ struct Index {
         .padding({ top: 12, bottom: 12, right: 13 })
         .onClick(() => { this.openEditor(task); })
         .bindContextMenu(() => { this.taskActions(task); }, ResponseType.LongPress)
+      if (this.page === '清单' && !task.completedAt && task.dueDate && task.dueDate <= this.today) {
+        Button('改到明天', { type: ButtonType.Normal }).height(38).fontSize(11).margin({ right: 8 })
+          .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+          .accessibilityText('将 ' + task.title + ' 改到明天').onClick(() => { this.reschedule(task, 1); })
+      }
     }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
   }
 
@@ -1776,7 +1821,7 @@ struct Index {
       if (!store.restoreDeleted(taskId)) {
         this.deletedError = '这条记录已过期或已恢复。';
       } else {
-        if (this.undoTask?.id === taskId) {
+        if (this.undoKind === 'delete' && this.undoTask?.id === taskId) {
           this.undoTask = null;
           clearTimeout(this.undoTimer);
         }
@@ -2476,10 +2521,10 @@ struct Index {
           }
           if (this.undoTask) {
             Row({ space: 8 }) {
-              Text('已删除待办').fontSize(13).fontColor('#214839').layoutWeight(1)
+              Text(this.undoKind === 'delete' ? '已删除待办' : this.undoKind === 'date' ? '已修改到期日' : '已更改完成状态').fontSize(13).fontColor('#214839').layoutWeight(1)
               Button('撤销', { type: ButtonType.Normal }).height(32).fontSize(13)
                 .fontColor('#21614E').backgroundColor('#FFFFFF').borderRadius(8)
-                .onClick(() => { this.undoRemoval(); })
+                .enabled(!this.busy).onClick(() => { this.undoLastChange(); })
             }.width('100%').padding(6).borderRadius(8).backgroundColor('#EAF1E9')
           }
           Stack({ alignContent: Alignment.BottomEnd }) {

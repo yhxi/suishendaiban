@@ -116,8 +116,12 @@ export struct UpdatePanel {
             Text(this.percent.toString() + '%').fontSize(13).fontColor('#566D60')
           }.width('100%')
         }
+        if (this.update) {
+          Text('下载 → 签名 → 覆盖安装。请使用与当前安装一致的签名，并在系统提示中选择覆盖安装。')
+            .fontSize(13).fontColor('#566D60').width('100%')
+        }
         if (this.downloaded) {
-          Text('点「打开」，选择 HoKit 等签名工具。').fontSize(13)
+          Text('点「打开」，选择 HoKit 等签名工具。也可以保存到文件后在签名工具中导入。').fontSize(13)
             .fontColor('#566D60').width('100%')
           Row({ space: 8 }) {
             Button('打开').layoutWeight(1).backgroundColor('#17604E')

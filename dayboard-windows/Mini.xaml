@@ -27,6 +27,8 @@
                         <TextBlock x:Name="CardTitle" Text="待办" FontWeight="SemiBold" FontSize="16"/>
                     </DockPanel>
                 </Border>
+                <Button x:Name="UndoTaskChange" DockPanel.Dock="Bottom" Content="撤销上次待办操作"
+                        HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,5,0,0"/>
                 <TextBlock x:Name="MiniSyncStatus" DockPanel.Dock="Bottom" FontSize="11" Foreground="#465F53" Margin="0,4,10,0">
                     <TextBlock.Style>
                         <Style TargetType="TextBlock">
@@ -47,7 +49,7 @@
                     </Grid.RowDefinitions>
                     <DockPanel Grid.Row="1" Margin="0,9,0,0">
                         <Button x:Name="QuickAdd" DockPanel.Dock="Right" Content="&#xE710;" Style="{DynamicResource ChromeButton}"
-                                Width="28" Height="29" AutomationProperties.Name="添加待办" ToolTip="添加待办"/>
+                                Width="28" Height="29" AutomationProperties.Name="添加待办" ToolTip="添加待办（Ctrl+N）"/>
                         <Border Background="#73FFFFFF" BorderBrush="#68859B8E" BorderThickness="1" CornerRadius="8" Margin="0,0,5,0">
                             <Grid>
                                 <TextBox x:Name="QuickInput" Background="Transparent" BorderThickness="0" Padding="7,4"

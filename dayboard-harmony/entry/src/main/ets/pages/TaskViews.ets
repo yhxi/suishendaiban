@@ -173,7 +173,14 @@ export class TaskViewCache {
     if (this.listSource !== tasks || this.listKey !== key) {
       this.rows = (day ? tasks.filter((task: Todo) => task.dueDate === day) :
         matchingTasks(query.trim() || !listId ? tasks : tasks.filter((task: Todo) => task.listId === listId),
-          query.trim() ? '全部' : filter, query, today)).sort(displayOrder);
+          query.trim() ? '全部' : filter, query, today)).sort((first: Todo, second: Todo) => {
+            if (!day && !first.completedAt && !second.completedAt) {
+              const firstDue = first.dueDate && first.dueDate <= today ? 0 : 1;
+              const secondDue = second.dueDate && second.dueDate <= today ? 0 : 1;
+              if (firstDue !== secondDue) { return firstDue - secondDue; }
+            }
+            return displayOrder(first, second);
+          });
       this.listSource = tasks;
       this.listKey = key;
     }

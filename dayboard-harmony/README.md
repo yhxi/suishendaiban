@@ -42,4 +42,4 @@
 
 点「设置 → 版本更新」查询 GitHub Releases 中的鸿蒙正式版本。发现新版后可以下载安装包，界面显示下载进度。安装包通过文件大小和 SHA-256 校验后，点「打开」在系统列表中选择支持 HAP 的签名应用，例如 HoKit。若签名工具未显示，可点「保存到文件」，再从工具内导入 HAP。
 
-发布鸿蒙更新时，在 GitHub 创建 `harmony-vX.Y.Z` 正式 Release，并上传名为 `suishendaiban-harmony-vX.Y.Z-unsigned.hap` 的未签名 HAP。版本号应与 HAP 的 versionName 一致，并递增 versionCode。
+双端更新共用 `vX.Y.Z` 正式 Release，每次更新将末位版本号加 1。鸿蒙上传 `suishendaiban-harmony-vX.Y.Z-unsigned.hap`，包内 versionName 与发布版本一致，versionCode 加 1。覆盖安装请使用与当前安装一致的签名。

@@ -121,7 +121,11 @@ function Open-TaskProfile([string]$path) {
     $script:syncOverlayRevision = $null
 }
 
-function Set-MainSyncStatus([string]$status) {
+function Set-MainSyncStatus([string]$status, [string]$action = '') {
+    $reconnect = $main.FindName('SyncReconnect')
+    $retrySync = $main.FindName('SyncRetry')
+    if ($reconnect) { $reconnect.Visibility = if ($action -eq 'signin') { 'Visible' } else { 'Collapsed' } }
+    if ($retrySync) { $retrySync.Visibility = if ($action -eq 'retry') { 'Visible' } else { 'Collapsed' } }
     $failed = @($script:syncState.pending | Where-Object { $_.failedStatus }).Count
     $retry = $main.FindName('RetryFailedTasks')
     if ($retry) {
@@ -299,11 +303,12 @@ function New-SyncWorker([string]$source, $session, [object[]]$batch, [string]$mo
     $engine = [PowerShell]::Create()
     try {
         [void]$engine.AddScript({
-            param($source,$session,$batch,$mode,$proof,$appliedRevision)
+            param($source,$session,$batch,$mode,$proof,$appliedRevision,$useSmokeServer)
             $ErrorActionPreference='Stop'
+            $script:smokeMode = $useSmokeServer
             . ([scriptblock]::Create($source))
             Invoke-SyncBatch $session $batch $mode $proof $appliedRevision
-        }.ToString()).AddArgument($source).AddArgument($session).AddArgument($batch).AddArgument($mode).AddArgument($proof).AddArgument($appliedRevision)
+        }.ToString()).AddArgument($source).AddArgument($session).AddArgument($batch).AddArgument($mode).AddArgument($proof).AddArgument($appliedRevision).AddArgument([bool]$script:smokeMode)
         [pscustomobject]@{ engine=$engine; call=$engine.BeginInvoke(); profile=$profile; generation=$generation; session=$session; batch=$batch; mode=$mode }
     } catch { $engine.Dispose(); throw }
 }
@@ -399,16 +404,16 @@ function Complete-MainSync {
             }
         }
         if ($null -ne $result.errorStatus) {
-            if ($result.errorStatus -eq 401) { Set-MainSyncStatus '登录已过期，请重新登录' }
-            elseif ($remaining.Count) { Set-MainSyncStatus "$($remaining.Count) 项待上传 · 已保存在本机" }
+            if ($result.errorStatus -eq 401) { Set-MainSyncStatus '登录已过期 · 待办保存在本机' 'signin' }
+            elseif ($remaining.Count) { Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项待上传" 'retry' }
             elseif ($result.snapshot) { Set-MainSyncStatus '已收到云端待办 · 双端确认待更新' }
-            else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' }
+            else { Set-MainSyncStatus '连接未确认 · 显示本机缓存' 'retry' }
             return
         }
         if ($remaining.Count) {
             if ($requested -eq 'Retry') { Request-MainSync 'Retry' }
             elseif (@(Get-RunnableSyncOperations $remaining 1).Count) { Request-MainSync $(if($requested){$requested}else{$worker.mode}) }
-            Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项待同步"
+            Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项待上传"
             return
         }
         if ($requested) { Request-MainSync $requested }
