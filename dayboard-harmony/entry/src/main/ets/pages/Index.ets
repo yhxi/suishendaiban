@@ -15,6 +15,7 @@ import { LocalJournal } from './LocalJournal';
 import { eventCountdown, upcomingTime } from './UpcomingEvent';
 import { CalendarLocalPhase, CalendarReadView, calendarLocalCaption } from './CalendarReadView';
 import { FocusTimer } from './FocusTimer';
+import { FocusStorage } from './FocusStorage';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
@@ -39,6 +40,12 @@ struct Index {
   private journalSaveTimer: number = -1;
   private focus: FocusTimer = new FocusTimer();
   private focusClock: number = -1;
+  private focusStorage: FocusStorage | null = null;
+  @State private focusMode: string = 'focus';
+  @State private configuredFocusMinutes: number = 25;
+  @State private focusMinutesInput: string = '25';
+  @State private restMinutesInput: string = '5';
+  @State private focusError: string = '';
   @State private focusTaskId: string = '';
   @State private focusStatus: string = 'idle';
   @State private focusSeconds: number = 25 * 60;
@@ -201,6 +208,7 @@ struct Index {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const store = new TaskStore(context.filesDir, session.accountId);
     this.store = store;
+    this.loadFocus(context.filesDir, session.accountId);
     this.flushJournal();
     this.journal = new LocalJournal(context.filesDir, session.accountId);
     this.journalOpen = false;
@@ -336,7 +344,14 @@ struct Index {
     this.journalAvailable = false;
     this.journalText = '';
     this.journalStatus = '';
-    this.resetFocus();
+    this.focusStorage = null;
+    this.focus = new FocusTimer();
+    this.focusTaskId = '';
+    this.focusError = '';
+    this.configuredFocusMinutes = 25;
+    this.focusMinutesInput = '25';
+    this.restMinutesInput = '5';
+    this.tickFocus();
     this.cloud = null;
     this.calendarShare = null;
     this.resetLocalCalendarRead();
@@ -1779,6 +1794,30 @@ struct Index {
     }
   }
 
+  private loadFocus(directory: string, accountId: string): void {
+    this.stopFocusTicker();
+    this.focus = new FocusTimer();
+    this.focusTaskId = '';
+    this.focusStorage = new FocusStorage(directory, accountId);
+    this.focusError = '';
+    try {
+      const saved = this.focusStorage.load();
+      if (saved && this.focus.restore(saved.timer)) { this.focusTaskId = saved.taskId; }
+    } catch (_) { this.focusError = '未能读取本机计时记录。'; }
+    this.configuredFocusMinutes = this.focus.focusMinutes();
+    this.focusMinutesInput = this.configuredFocusMinutes.toString();
+    this.restMinutesInput = this.focus.restMinutes().toString();
+    this.tickFocus();
+    this.ensureFocusTicker();
+  }
+
+  private saveFocus(): void {
+    try {
+      this.focusStorage?.save(this.focusTaskId, this.focus.snapshot());
+      this.focusError = '';
+    } catch (_) { this.focusError = '计时仍可使用，但未保存到本机。'; }
+  }
+
   private tickFocus(): void {
     const now = Date.now();
     const completed = this.focus.takeCompletion(now);
@@ -1786,24 +1825,54 @@ struct Index {
     const seconds = Math.ceil(this.focus.remainingMs(now) / 1000);
     if (this.focusStatus !== status) { this.focusStatus = status; }
     if (this.focusSeconds !== seconds) { this.focusSeconds = seconds; }
+    if (this.focusMode !== this.focus.mode()) { this.focusMode = this.focus.mode(); }
     if (status !== 'running') { this.stopFocusTicker(); }
-    if (completed) { this.getUIContext().getPromptAction().showToast({ message: '25 分钟专注结束。' }); }
+    if (completed) {
+      this.saveFocus();
+      this.getUIContext().getPromptAction().showToast({
+        message: this.focusMode === 'rest' ? '专注结束，休息可手动开始。' : '休息结束，专注可手动开始。'
+      });
+    }
   }
 
   private resetFocus(): void {
-    this.focus.reset();
+    this.focus.releaseTask();
     this.focusTaskId = '';
     this.tickFocus();
+    this.saveFocus();
   }
 
   private toggleFocus(taskId: string): void {
-    if (this.focusTaskId !== taskId && (this.focusStatus === 'running' || this.focusStatus === 'paused')) { return; }
-    if (this.focusTaskId !== taskId || this.focusStatus === 'finished') { this.resetFocus(); }
+    const wasRunning = this.focus.status() === 'running';
+    this.tickFocus();
+    if (wasRunning && this.focus.status() === 'idle') { return; }
+    if (this.focusTaskId !== taskId && this.focusStatus !== 'idle') { return; }
+    if (this.focusTaskId !== taskId) { this.focus.releaseTask(); }
     this.focusTaskId = taskId;
     if (this.focusStatus === 'running') { this.focus.pause(); }
     else { this.focus.start(); }
     this.tickFocus();
+    this.saveFocus();
     this.ensureFocusTicker();
+  }
+
+  private saveFocusDurations(): void {
+    if (!/^[0-9]{1,3}$/.test(this.focusMinutesInput) || !/^[0-9]{1,3}$/.test(this.restMinutesInput) ||
+      !this.focus.configure(Number(this.focusMinutesInput), Number(this.restMinutesInput))) {
+      this.focusError = '专注和休息请填写 1–180 分钟，暂停或计时中不可改。';
+      return;
+    }
+    this.configuredFocusMinutes = this.focus.focusMinutes();
+    this.focusMinutesInput = this.configuredFocusMinutes.toString();
+    this.restMinutesInput = this.focus.restMinutes().toString();
+    this.tickFocus();
+    this.saveFocus();
+  }
+
+  private returnToFocusTask(): void {
+    const task = this.tasks.find((item: Todo) => item.id === this.focusTaskId);
+    if (task) { this.quickOpen = false; this.openEditor(task); }
+    else { this.getUIContext().getPromptAction().showToast({ message: '原待办已不在清单中，可结束这次计时。' }); }
   }
 
   private focusTime(): string {
@@ -1815,27 +1884,34 @@ struct Index {
   private focusPanel(task: Todo) {
     Column({ space: 5 }) {
       Row({ space: 8 }) {
-        Text(this.focusTaskId === task.id && this.focusStatus !== 'idle' ?
-          (this.focusStatus === 'finished' ? '专注已结束' : '专注 · ' + this.focusTime()) : '专注 25 分钟')
+        Text(this.focusTaskId === task.id ?
+          ((this.focusMode === 'rest' ? '休息 · ' : '专注 · ') + this.focusTime()) :
+          ('专注 ' + this.configuredFocusMinutes.toString() + ' 分钟'))
           .fontSize(14).fontColor('#17392D').layoutWeight(1)
-        if (!this.focusTaskId || this.focusTaskId === task.id || this.focusStatus === 'finished') {
+        if (!this.focusTaskId || this.focusTaskId === task.id || this.focusStatus === 'idle') {
           Button(this.focusTaskId !== task.id || this.focusStatus === 'idle' ? '开始' :
-            this.focusStatus === 'running' ? '暂停' : this.focusStatus === 'paused' ? '继续' : '再来一次',
+            this.focusStatus === 'running' ? '暂停' : '继续',
             { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor('#21614E')
             .onClick(() => { this.toggleFocus(task.id); })
-          if (this.focusTaskId === task.id && this.focusStatus !== 'idle') {
-            Button('重置', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E')
-              .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
-          }
-        } else {
-          Button('结束旧计时', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E')
-            .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+        }
+        if (this.focusTaskId) {
+          Button(this.focusTaskId === task.id ? '重置' : '结束旧计时', { type: ButtonType.Normal })
+            .height(32).fontSize(12).fontColor('#21614E').backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
         }
       }.width('100%')
-      Text(this.focusTaskId && this.focusTaskId !== task.id &&
-        (this.focusStatus === 'running' || this.focusStatus === 'paused') ?
-        '另一个待办正在计时或已暂停。' : '计时不更改待办状态；返回应用时会更新。')
-        .fontSize(11).fontColor('#526F60').width('100%')
+      if (this.focusStatus === 'idle') {
+        Row({ space: 6 }) {
+          Text('专注').fontSize(11).fontColor('#526F60')
+          TextInput({ text: this.focusMinutesInput }).type(InputType.Number).maxLength(3).height(32).layoutWeight(1)
+            .accessibilityText('专注分钟数').onChange((value: string) => { this.focusMinutesInput = value; })
+          Text('休息').fontSize(11).fontColor('#526F60')
+          TextInput({ text: this.restMinutesInput }).type(InputType.Number).maxLength(3).height(32).layoutWeight(1)
+            .accessibilityText('休息分钟数').onChange((value: string) => { this.restMinutesInput = value; })
+          Button('保存分钟', { type: ButtonType.Normal }).height(32).fontSize(11).fontColor('#21614E')
+            .backgroundColor('#FFFFFF').onClick(() => { this.saveFocusDurations(); })
+        }.width('100%')
+      }
+      if (this.focusError) { Text(this.focusError).fontSize(11).fontColor('#9A3C2A').width('100%') }
     }.width('100%').padding(10).borderRadius(10).backgroundColor('#EAF1E9')
   }
 
@@ -2136,6 +2212,15 @@ struct Index {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
           this.syncBar()
+          if (this.focusTaskId && (this.focusStatus === 'running' || this.focusStatus === 'paused' || this.focusMode === 'rest')) {
+            Row({ space: 6 }) {
+              Button((this.focusMode === 'rest' ? '休息 ' : '专注 ') + this.focusTime() + ' · 返回待办',
+                { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+                .enabled(!this.busy).onClick(() => { this.returnToFocusTask(); })
+              Button('结束', { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#526F60')
+                .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+            }.width('100%')
+          }
           if (this.reminderMessage) {
             Row({ space: 6 }) {
               Text(this.reminderMessage).fontSize(12).fontColor('#9A3C2A').layoutWeight(1)
