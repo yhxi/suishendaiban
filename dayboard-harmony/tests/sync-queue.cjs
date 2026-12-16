@@ -70,11 +70,15 @@ const snap = (revision, tasks) => ({ revision, tasks, windows: null, harmony: nu
   await SyncEngine.run(api, store, () => true, seen);
   assert.deepEqual(attempts, ['a', 'b']);
   assert.equal(store.failedCount, 1);
+  assert.deepEqual(store.failedDetails().map(({taskId,title,kind,status})=>[taskId,title,kind,status]),
+    [['a','A','add',409]]);
   assert.equal(store.pendingCount, 2);
   assert.equal(store.revision, 2);
   assert.equal(store.visible().find(t => t.id === 'a').title, 'Amend');
   store = new TaskStore('/mock', account);
   assert.equal(store.failedCount, 1);
+  assert.deepEqual(store.failedDetails().map(({taskId,title,kind,status})=>[taskId,title,kind,status]),
+    [['a','A','add',409]]);
   assert.equal(store.next(), undefined);
   assert.equal(store.revision, 2);
   store.retryFailed();
@@ -82,6 +86,7 @@ const snap = (revision, tasks) => ({ revision, tasks, windows: null, harmony: nu
   await SyncEngine.run(api, store, () => true, seen);
   assert.deepEqual(attempts, ['a', 'b', 'a', 'a edit']);
   assert.equal(store.pendingCount, 0);
+  assert.deepEqual(store.failedDetails(), []);
   assert.equal(tasks.find(t => t.id === 'a').title, 'Amend');
   store.enqueue(change('z', 'Z'));
   for (const error of [new CloudHttpError(429, true), new CloudHttpError(503, true),

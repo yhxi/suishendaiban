@@ -13,6 +13,14 @@ export interface PendingChange {
   rejectionStatus?: number;
 }
 
+export interface FailedTaskChange {
+  taskId: string;
+  title: string;
+  kind: string;
+  status: number;
+  time: string;
+}
+
 interface TaskDocument {
   version: number;
   tasks: Todo[];
@@ -63,6 +71,18 @@ export class TaskStore {
 
   get failedCount(): number {
     return this.document.pending.filter((change: PendingChange) => change.rejectionStatus !== undefined).length;
+  }
+
+  failedDetails(): FailedTaskChange[] {
+    return this.document.pending.filter((change: PendingChange) => change.rejectionStatus !== undefined)
+      .map((change: PendingChange): FailedTaskChange => {
+        const task = this.document.tasks.find((row: Todo) => row.id === change.taskId);
+        const initial = this.document.pending.find((row: PendingChange) => row.taskId === change.taskId && !!row.fields.title);
+        return {
+          taskId: change.taskId, title: change.fields.title ?? change.restored?.title ?? task?.title ??
+            initial?.fields.title ?? '本机待办', kind: change.kind, status: change.rejectionStatus ?? 400, time: change.time
+        };
+      });
   }
 
   get revision(): number {

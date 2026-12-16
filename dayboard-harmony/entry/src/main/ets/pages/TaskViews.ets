@@ -142,10 +142,10 @@ export function sameVisibleTasks(left: Todo[], right: Todo[]): boolean {
   });
 }
 
-export function pendingDayCounts(tasks: Todo[]): Map<string, number> {
+export function pendingDayCounts(tasks: Todo[], includeCompleted: boolean = false): Map<string, number> {
   const counts = new Map<string, number>();
   for (const task of tasks) {
-    if (task.dueDate && !task.completedAt) {
+    if (task.dueDate && (includeCompleted || !task.completedAt)) {
       counts.set(task.dueDate, (counts.get(task.dueDate) ?? 0) + 1);
     }
   }
@@ -166,6 +166,7 @@ export class TaskViewCache {
   private days: TaskDay[] = [];
   private countSource: Todo[] | null = null;
   private counts: Map<string, number> = new Map<string, number>();
+  private allCounts: Map<string, number> = new Map<string, number>();
 
   list(tasks: Todo[], day: string, filter: string, query: string, today: string, listId: string): Todo[] {
     const key = JSON.stringify([day, filter, query, today, listId]);
@@ -189,12 +190,13 @@ export class TaskViewCache {
     return this.days;
   }
 
-  count(tasks: Todo[], day: string): number {
+  count(tasks: Todo[], day: string, includeCompleted: boolean = false): number {
     if (this.countSource !== tasks) {
       this.counts = pendingDayCounts(tasks);
+      this.allCounts = pendingDayCounts(tasks, true);
       this.countSource = tasks;
     }
-    return this.counts.get(day) ?? 0;
+    return (includeCompleted ? this.allCounts : this.counts).get(day) ?? 0;
   }
 }
 
