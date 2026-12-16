@@ -1,13 +1,36 @@
+from contextlib import closing
 import io
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
 
-from todo_service import create_application
+from todo_service import Workspace, create_application
 
 
 class CalendarTest(unittest.TestCase):
+    def test_existing_snapshot_and_rollback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "existing.sqlite3"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""CREATE TABLE system_calendar (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    events TEXT NOT NULL, updatedAt TEXT NOT NULL)""")
+                db.execute("INSERT INTO system_calendar VALUES (1, '[]', '2026-12-15T01:00:00Z')")
+            first = Workspace(path).calendar("GET")
+            self.assertIsNotNone(first["snapshotId"])
+            self.assertIsNone(first["windowsReceivedAt"])
+            receipt = Workspace(path).calendar_ack(first["snapshotId"])
+            self.assertEqual(Workspace(path).calendar_status(), receipt)
+            # The previous binary changes only its original table; a restarted new binary
+            # must never retain an acknowledgement for that different snapshot.
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE system_calendar SET events='[{}]'")
+            new = Workspace(path).calendar("GET")
+            self.assertNotEqual(first["snapshotId"], new["snapshotId"])
+            self.assertIsNone(new["windowsReceivedAt"])
+
     def test_endpoints(self):
         with tempfile.TemporaryDirectory() as folder:
             app = create_application(Path(folder) / "legacy.sqlite3")
@@ -29,8 +52,16 @@ class CalendarTest(unittest.TestCase):
             one, two = account("calendar-test"), account("calendar-other")
             path = "/v1/calendar-events"
             before = request("/v1/tasks", token=one, device="windows")
-            empty = {"events": [], "updatedAt": None}
+            empty = {"events": [], "updatedAt": None, "snapshotId": None, "windowsReceivedAt": None}
             self.assertTrue(request("/healthz")["systemCalendar"])
+            self.assertTrue(request("/healthz")["systemCalendarReceipts"])
+            zero = request(path, "PUT", {"events": []}, one)
+            self.assertEqual(zero["events"], [])
+            self.assertIsNotNone(zero["snapshotId"])
+            zero_ack = request(path + "/ack", "POST", {"snapshotId":zero["snapshotId"]}, one, "windows")
+            self.assertIsNotNone(zero_ack["windowsReceivedAt"])
+            request(path, "DELETE", token=one)
+
             request(path, expected=401)
             self.assertEqual(request(path, token=one), empty)
             event = {"id": "opaque-1", "title": " meeting ", "startMs": 1797292800000,
@@ -70,6 +101,25 @@ class CalendarTest(unittest.TestCase):
             request(path, "DELETE", token=one, device="windows", expected=403)
             self.assertEqual(request(path, "DELETE", token=one), empty)
             self.assertEqual(request(path, "DELETE", token=one), empty)
+            self.assertEqual(request(path + "/status", token=one), {k: v for k, v in empty.items() if k != "events"})
+            received = request(path, "PUT", body, one)
+            sid = received["snapshotId"]
+            req = {"snapshotId": sid}
+            self.assertIsNone(received["windowsReceivedAt"])
+            request(path + "/ack", "POST", req, one, "harmony", 403)
+            request(path + "/ack", "POST", req, two, "windows", 409)
+            request(path + "/ack", "POST", {"snapshotId": "bad"}, one, "windows", 400)
+            ack = request(path + "/ack", "POST", req, one, "windows")
+            self.assertTrue(ack["windowsReceivedAt"])
+            self.assertEqual(ack, request(path + "/status", token=one))
+            self.assertEqual(ack, request(path + "/ack", "POST", req, one, "windows"))
+            self.assertEqual(ack["windowsReceivedAt"], request(path, "PUT", body, one)["windowsReceivedAt"])
+            new = request(path, "PUT", {"events": [dict(event, title="updated")]}, one)
+            self.assertNotEqual(sid, new["snapshotId"])
+            self.assertIsNone(new["windowsReceivedAt"])
+            request(path + "/ack", "POST", req, one, "windows", 409)
+            request(path, "DELETE", token=one)
+            request(path + "/ack", "POST", {"snapshotId": new["snapshotId"]}, one, "windows", 409)
 
 
 if __name__ == "__main__":

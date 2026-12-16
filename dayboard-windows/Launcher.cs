@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Management.Automation;
@@ -44,7 +44,7 @@ internal static class Launcher
     {
         var assembly = Assembly.GetExecutingAssembly();
         var resources = new Dictionary<string, string>();
-        foreach (var name in new[] { "CloudTasks.ps1", "Updates.ps1", "CalendarEvents.ps1", "Theme.xaml", "Main.xaml", "Mini.xaml", "Account.xaml", "BindEmail.xaml", "Settings.xaml", "Holidays.json" })
+        foreach (var name in new[] { "CloudTasks.ps1", "Updates.ps1", "CalendarEvents.ps1", "LunarCalendar.ps1", "Theme.xaml", "Main.xaml", "Mini.xaml", "Account.xaml", "BindEmail.xaml", "Settings.xaml", "Holidays.json" })
         {
             resources.Add(name, ReadResource(assembly, name));
         }

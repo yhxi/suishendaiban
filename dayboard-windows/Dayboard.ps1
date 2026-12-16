@@ -1,4 +1,4 @@
-param([string]$SmokeDirectory)
+﻿param([string]$SmokeDirectory)
 
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
@@ -33,6 +33,7 @@ function Read-AppResource($fileName) {
 $script:updateCode = Read-AppResource 'Updates.ps1'
 . ([scriptblock]::Create($script:updateCode))
 . ([scriptblock]::Create((Read-AppResource 'CalendarEvents.ps1')))
+. ([scriptblock]::Create((Read-AppResource 'LunarCalendar.ps1')))
 
 function Read-Markup($fileName) {
     $source = [IO.StringReader]::new((Read-AppResource $fileName))
@@ -1289,6 +1290,10 @@ function Show-Calendar($card, [bool]$mainView = $false) {
     $grid = $card.FindName('CalendarDays')
     $grid.Children.Clear()
     $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
+    if ($mainView) {
+        $eventDays = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents ([DateTime]::Today) '' $first ($first.AddDays(41))
+        $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+    }
     for ($offset = 0; $offset -lt 42; $offset++) {
         $date = $first.AddDays($offset)
         $label = [Windows.Controls.TextBlock]::new()
@@ -1328,22 +1333,47 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         }
         if ($mainView) {
             $count = [int]$dueCounts[$date]
+            $dateKey = $date.ToString('yyyy-MM-dd', $dateCulture)
+            $eventCount = $eventDays[$dateKey].Count
             $cell.ToolTip = if ($holiday) { "$($cell.ToolTip) · $count 项到期" }
             else { "$($date.ToString('M月d日')) · $count 项到期" }
-            if ($count) {
-                $indicator = [Windows.Controls.TextBlock]::new()
-                $indicator.Text = '•'
-                $indicator.HorizontalAlignment = 'Center'
-                $indicator.Foreground = New-Brush '#17604E'
-                $indicator.FontSize = 9
-                $indicator.LineHeight = 9
-                $indicator.LineStackingStrategy = 'BlockLineHeight'
+            if ($eventCount) { $cell.ToolTip += " · $eventCount 条手机系统日程" }
+            $lunar = Get-LunarCalendarLabel $date
+            if ($lunar) {
+                $cell.ToolTip += " · 农历$($lunar.full)"
+                if ($lunar.term) { $cell.ToolTip += " · $($lunar.term)" }
+            }
+            if ($count -or $eventCount -or $lunar) {
+                $dots = [Windows.Controls.StackPanel]::new()
+                $dots.Orientation = 'Horizontal'
+                $dots.HorizontalAlignment = 'Center'
+                $colors = @()
+                if ($count) { $colors += '#17604E' }
+                if ($eventCount) { $colors += '#25658A' }
+                foreach ($color in $colors) {
+                    $dot = [Windows.Shapes.Ellipse]::new()
+                    $dot.Width = 5
+                    $dot.Height = 5
+                    $dot.Margin = [Windows.Thickness]::new(2, 2, 2, 0)
+                    $dot.Fill = New-Brush $color
+                    [void]$dots.Children.Add($dot)
+                }
                 $dateStack = [Windows.Controls.StackPanel]::new()
                 $dateStack.VerticalAlignment = 'Center'
                 $dateContent = $cell.Child
                 $cell.Child = $null
                 [void]$dateStack.Children.Add($dateContent)
-                [void]$dateStack.Children.Add($indicator)
+                if ($lunar) {
+                    $lunarText = [Windows.Controls.TextBlock]::new()
+                    $lunarText.Text = if ($lunar.term) { $lunar.term } else { $lunar.day }
+                    $lunarText.FontSize = 10
+                    $lunarText.HorizontalAlignment = 'Center'
+                    $lunarText.TextTrimming = 'CharacterEllipsis'
+                    $lunarText.Foreground = New-Brush $(if ($lunar.term) { '#17604E' } else { '#526F60' })
+                    if ($date.Month -ne $month.Month) { $lunarText.Opacity = 0.55 }
+                    [void]$dateStack.Children.Add($lunarText)
+                }
+                if ($count -or $eventCount) { [void]$dateStack.Children.Add($dots) }
                 $cell.Child = $dateStack
             }
         }

@@ -45,15 +45,26 @@ function Reset-PhoneCalendar {
 function Update-PhoneCalendarView {
     if ($script:filter -ne 'CalendarFilter') { return }
     $rows=$main.FindName('PhoneCalendarRows')
-    if (-not $rows) { return }
+    $panel=$main.FindName('PhoneCalendarPanel')
+    if (-not $rows -or -not $panel) { return }
     $entries=@(Get-PhoneCalendarDay $script:phoneCalendarEvents $script:calendarDate)
-    $value = if ($entries.Count) { ($entries -join [Environment]::NewLine) } else {
-        if ($script:phoneCalendarStatus) { $script:phoneCalendarStatus }
-        elseif ($script:account) { '当日没有已同步的手机日程。' }
-        else { '登录同一账号后查看。' }
-    }
+    $panel.Visibility = if ($entries.Count) { 'Visible' } else { 'Collapsed' }
+    $value = $entries -join [Environment]::NewLine
     if ($entries.Count -and $script:phoneCalendarStatus) { $value += [Environment]::NewLine + $script:phoneCalendarStatus }
     if ($rows.Text -cne $value) { $rows.Text=$value }
+}
+
+function Receive-PhoneCalendarSnapshot([string]$token) {
+    $payload=Invoke-CloudTasks $token 'GET' '/v1/calendar-events'
+    if ($null -eq $payload.PSObject.Properties['events'] -or $payload.events -isnot [array]) { throw 'Invalid calendar snapshot' }
+    $events=@($payload.events | ForEach-Object { Convert-PhoneCalendarEvent $_ } | Sort-Object start)
+    $snapshotId=[string]$payload.snapshotId
+    if ($snapshotId -cmatch '\A[a-f0-9]{32}\z' -and -not $payload.windowsReceivedAt -and
+        $events.Count -eq @($payload.events).Count) {
+        try { [void](Invoke-CloudTasks $token 'POST' '/v1/calendar-events/ack' @{snapshotId=$snapshotId}) }
+        catch { } # Keep the read-only calendar usable; retry acknowledgement on the next pull.
+    }
+    [pscustomobject]@{ events=$events }
 }
 
 function Update-PhoneCalendarSync {
@@ -74,6 +85,7 @@ function Update-PhoneCalendarSync {
                 if ($changed) {
                     $script:phoneCalendarRevision++
                     if ($script:filter -eq 'BrowseFilter') { Refresh-Views }
+                    if ($script:filter -eq 'CalendarFilter') { Show-Calendar $main $true }
                 }
             }
         } catch {
@@ -96,10 +108,7 @@ function Update-PhoneCalendarSync {
             $ErrorActionPreference='Stop'
             . ([scriptblock]::Create($cloudCode))
             . ([scriptblock]::Create($calendarCode))
-            $payload=Invoke-CloudTasks $token 'GET' '/v1/calendar-events'
-            if ($null -eq $payload.PSObject.Properties['events']) { throw 'Invalid calendar snapshot' }
-            $events=@($payload.events | ForEach-Object { Convert-PhoneCalendarEvent $_ } | Sort-Object start)
-            [pscustomobject]@{ events=$events }
+            Receive-PhoneCalendarSnapshot $token
         }.ToString()).AddArgument((Read-AppResource 'CloudTasks.ps1')).AddArgument((Read-AppResource 'CalendarEvents.ps1')).AddArgument($session.token)
         $script:phoneCalendarWorker=@{engine=$engine;call=$engine.BeginInvoke();generation=$script:phoneCalendarGeneration}
     } catch {
@@ -128,10 +137,9 @@ function Initialize-PhoneCalendar($window) {
     $script:phoneCalendarTimer.Start()
 }
 
-function Get-PhoneCalendarBrowseDays([object[]]$events, [datetime]$today, [string]$query) {
+function Get-PhoneCalendarBrowseDays([object[]]$events, [datetime]$today, [string]$query,
+    [datetime]$first = $today.Date.AddDays(-365), [datetime]$last = $today.Date.AddDays(365)) {
     $days=@{}
-    $first=$today.Date.AddDays(-365)
-    $last=$today.Date.AddDays(365)
     $culture=[Globalization.CultureInfo]::InvariantCulture
     foreach ($event in $events) {
         if ($query -and $event.title.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }

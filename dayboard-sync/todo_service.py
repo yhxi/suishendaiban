@@ -193,6 +193,10 @@ class Workspace:
                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                     events TEXT NOT NULL, updatedAt TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS calendar_receipt (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    snapshotId TEXT NOT NULL, windowsReceivedAt TEXT, eventFingerprint TEXT
+                );
                 CREATE TABLE IF NOT EXISTS clients (
                     platform TEXT PRIMARY KEY, revision INTEGER NOT NULL, checkedAt TEXT NOT NULL
                 );
@@ -203,6 +207,29 @@ class Workspace:
             if "priority" not in columns:
                 db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
             # Keep the old tasks schema intact: an older service can still read and write it.
+
+        self.setup_calendar_receipt()
+
+    def setup_calendar_receipt(self):
+        with self.transaction(write=True) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(calendar_receipt)")}
+            if "eventFingerprint" not in columns:
+                db.execute("ALTER TABLE calendar_receipt ADD COLUMN eventFingerprint TEXT")
+            row = db.execute("SELECT events, updatedAt FROM system_calendar WHERE singleton=1").fetchone()
+            if row:
+                self.ensure_calendar_receipt(db, row)
+            else:
+                db.execute("DELETE FROM calendar_receipt WHERE singleton=1")
+
+    @staticmethod
+    def ensure_calendar_receipt(db, row):
+        fingerprint = hashlib.sha256((row["updatedAt"] + "\n" + row["events"]).encode("utf-8")).hexdigest()
+        db.execute("""INSERT INTO calendar_receipt (singleton,snapshotId,windowsReceivedAt,eventFingerprint)
+                      VALUES (1, ?, NULL, ?)
+                      ON CONFLICT(singleton) DO UPDATE SET snapshotId=excluded.snapshotId,
+                      windowsReceivedAt=NULL,eventFingerprint=excluded.eventFingerprint
+                      WHERE calendar_receipt.eventFingerprint IS NOT excluded.eventFingerprint""",
+                   (uuid.uuid4().hex, fingerprint))
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -235,6 +262,34 @@ class Workspace:
             snapshot["lists"] = [dict(row) for row in db.execute("SELECT id, name FROM lists ORDER BY name, id")]
         return snapshot
 
+    @staticmethod
+    def calendar_delivery(db, row):
+        if not row:
+            return {"snapshotId": None, "updatedAt": None, "windowsReceivedAt": None}
+        receipt = db.execute("SELECT snapshotId, windowsReceivedAt FROM calendar_receipt WHERE singleton=1").fetchone()
+        return {
+            "snapshotId": receipt["snapshotId"] if receipt else None,
+            "updatedAt": row["updatedAt"],
+            "windowsReceivedAt": receipt["windowsReceivedAt"] if receipt else None,
+        }
+
+    def calendar_status(self):
+        with self.transaction() as db:
+            row = db.execute("SELECT updatedAt FROM system_calendar WHERE singleton=1").fetchone()
+            return self.calendar_delivery(db, row)
+
+    def calendar_ack(self, snapshot_id):
+        if not isinstance(snapshot_id, str) or not re.fullmatch(r"[a-f0-9]{32}", snapshot_id):
+            raise ApiError("400 Bad Request", "Invalid calendar snapshot ID.")
+        with self.transaction(write=True) as db:
+            row = db.execute("SELECT updatedAt FROM system_calendar WHERE singleton=1").fetchone()
+            current = self.calendar_delivery(db, row)
+            if current["snapshotId"] != snapshot_id:
+                raise ApiError("409 Conflict", "Calendar snapshot is no longer current.")
+            db.execute("""UPDATE calendar_receipt SET windowsReceivedAt=?
+                          WHERE singleton=1 AND windowsReceivedAt IS NULL""", (now(),))
+            return self.calendar_delivery(db, row)
+
     def calendar(self, method, body=None):
         events = calendar_events(body) if method in ("PUT", "PATCH") else None
         window = calendar_window(body) if method == "PATCH" else None
@@ -257,8 +312,11 @@ class Workspace:
                               WHERE system_calendar.events != excluded.events""", (document, now()))
             elif method == "DELETE":
                 db.execute("DELETE FROM system_calendar WHERE singleton=1")
+                db.execute("DELETE FROM calendar_receipt WHERE singleton=1")
             row = db.execute("SELECT events, updatedAt FROM system_calendar WHERE singleton=1").fetchone()
-            return {"events": json.loads(row["events"]), "updatedAt": row["updatedAt"]} if row else {"events": [], "updatedAt": None}
+            if row and method in ("PUT", "PATCH"):
+                self.ensure_calendar_receipt(db, row)
+            return {"events": json.loads(row["events"]) if row else [], **self.calendar_delivery(db, row)}
 
     def get(self):
         with self.transaction() as db:
@@ -566,7 +624,7 @@ def create_application(path=None, token_hash=None):
             method = environ["REQUEST_METHOD"]
             if path == "/healthz" and method == "GET":
                 result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True,
-                          "systemCalendar": True, "systemCalendarMerge": True}
+                          "systemCalendar": True, "systemCalendarMerge": True, "systemCalendarReceipts": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -602,6 +660,12 @@ def create_application(path=None, token_hash=None):
                         raise ApiError("403 Forbidden", "Calendar is read-only on this device.")
                     body = read_body(environ, limit=1024 * 1024) if method in ("PUT", "PATCH") else None
                     result = workspace.calendar(method, body)
+                elif path == "/v1/calendar-events/status" and method == "GET":
+                    result = workspace.calendar_status()
+                elif path == "/v1/calendar-events/ack" and method == "POST":
+                    if environ.get("HTTP_X_DEVICE_KIND") != "windows":
+                        raise ApiError("403 Forbidden", "Only Windows can acknowledge a calendar snapshot.")
+                    result = workspace.calendar_ack(read_body(environ).get("snapshotId"))
                 elif path == "/v1/sync/ack" and method == "POST":
                     result = workspace.acknowledge(environ.get("HTTP_X_DEVICE_KIND"), read_body(environ).get("revision"))
                 else:

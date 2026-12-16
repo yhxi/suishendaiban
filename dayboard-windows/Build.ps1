@@ -34,7 +34,7 @@ try {
         $compiledPath = Join-Path $staging $OutputName
     }
     if (-not $ShowUiSmoke) {
-        foreach ($scriptName in @('Dayboard.ps1','CloudTasks.ps1','Updates.ps1','CalendarEvents.ps1')) {
+        foreach ($scriptName in @('Dayboard.ps1','CloudTasks.ps1','Updates.ps1','CalendarEvents.ps1','LunarCalendar.ps1')) {
             $tokens = $null; $parseErrors = $null
             [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $scriptName),[ref]$tokens,[ref]$parseErrors)
             if ($parseErrors.Count) { throw ('Invalid ' + $scriptName + ': ' + $parseErrors[0].Message) }
@@ -71,7 +71,7 @@ using System.Reflection;
         ('/reference:' + (Join-Path $framework 'WPF\WindowsBase.dll'))
         ('/reference:' + (Join-Path $framework 'System.Xaml.dll'))
     )
-    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'CalendarEvents.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'Holidays.json')) {
+    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'CalendarEvents.ps1', 'LunarCalendar.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'Holidays.json')) {
         $arguments += '/resource:' + (Join-Path $PSScriptRoot $name) + ',' + $name
     }
     & $compiler @arguments (Join-Path $PSScriptRoot 'Launcher.cs') (Join-Path $PSScriptRoot 'InstanceHandoff.cs') $assemblyInfo
