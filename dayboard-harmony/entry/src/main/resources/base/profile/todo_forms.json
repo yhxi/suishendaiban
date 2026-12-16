@@ -1,6 +1,27 @@
 {
   "forms": [
     {
+      "name": "today_todo_2",
+      "displayName": "$string:today_todo_2_name",
+      "description": "$string:today_todo_description",
+      "src": "./ets/widget/pages/Today.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDefault": false,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "00:00",
+      "updateDuration": 0,
+      "defaultDimension": "2*2",
+      "supportDimensions": [
+        "2*2"
+      ],
+      "isDynamic": true
+    },
+    {
       "name": "today_todo",
       "displayName": "$string:today_todo_name",
       "description": "$string:today_todo_description",
@@ -18,6 +39,27 @@
       "defaultDimension": "2*4",
       "supportDimensions": [
         "2*4"
+      ],
+      "isDynamic": true
+    },
+    {
+      "name": "today_todo_4",
+      "displayName": "$string:today_todo_4_name",
+      "description": "$string:today_todo_description",
+      "src": "./ets/widget/pages/Today.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDefault": false,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "00:00",
+      "updateDuration": 0,
+      "defaultDimension": "4*4",
+      "supportDimensions": [
+        "4*4"
       ],
       "isDynamic": true
     }

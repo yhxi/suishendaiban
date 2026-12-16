@@ -1,14 +1,20 @@
 {
   "string": [
-    { "name": "read_calendar_reason", "value": "按你的选择读取系统日程以只读同步到 Windows，或管理本应用创建的待办提醒。" },
-    { "name": "read_whole_calendar_reason", "value": "在随身待办中查看你选中的华为系统日历日程。共享到 Windows 另行设置。" },
+    {
+      "name": "read_calendar_reason",
+      "value": "按你的选择读取系统日程以只读同步到 Windows，或管理本应用创建的待办提醒。"
+    },
+    {
+      "name": "read_whole_calendar_reason",
+      "value": "在随身待办中查看你选中的华为系统日历日程。共享到 Windows 另行设置。"
+    },
     {
       "name": "entry_desc",
       "value": "查看和同步随身待办"
     },
     {
       "name": "today_todo_name",
-      "value": "今日待办"
+      "value": "今日待办（3行）"
     },
     {
       "name": "today_todo_description",
@@ -17,6 +23,14 @@
     {
       "name": "reminder_calendar_reason",
       "value": "将你选择的待办提醒添加到本机日历"
+    },
+    {
+      "name": "today_todo_2_name",
+      "value": "今日待办（2行）"
+    },
+    {
+      "name": "today_todo_4_name",
+      "value": "今日待办（4行）"
     }
   ]
 }

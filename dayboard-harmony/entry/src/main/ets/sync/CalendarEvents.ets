@@ -10,9 +10,14 @@ export interface SharedCalendarEvent {
   allDayEnd?: string;
 }
 
-export interface CalendarSnapshot {
-  events: SharedCalendarEvent[];
+export interface CalendarDelivery {
   updatedAt: string | null;
+  snapshotId?: string | null;
+  windowsReceivedAt?: string | null;
+}
+
+export interface CalendarSnapshot extends CalendarDelivery {
+  events: SharedCalendarEvent[];
 }
 
 export interface EventCandidate {

@@ -1,6 +1,6 @@
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
-import { CalendarCoverage, CalendarSnapshot, SharedCalendarEvent } from './CalendarEvents';
+import { CalendarCoverage, CalendarDelivery, CalendarSnapshot, SharedCalendarEvent } from './CalendarEvents';
 import { rcp } from '@kit.RemoteCommunicationKit';
 
 export type RepeatRule = 'none' | 'daily' | 'weekly' | 'monthly';
@@ -234,6 +234,10 @@ export class Cloud {
 
   async removeList(id: string): Promise<Snapshot> {
     return JSON.parse(await this.request('DELETE', '/v1/lists/' + encodeURIComponent(id))) as Snapshot;
+  }
+
+  async calendarDelivery(): Promise<CalendarDelivery> {
+    return JSON.parse(await this.request('GET', '/v1/calendar-events/status')) as CalendarDelivery;
   }
 
   async calendarEvents(): Promise<CalendarSnapshot> {

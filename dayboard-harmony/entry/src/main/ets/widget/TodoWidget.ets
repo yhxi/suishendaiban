@@ -5,6 +5,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 class Snapshot {
   day: string = '';
   lines: string = '';
+  total: number = 0;
 }
 
 export class TodoWidget {
@@ -29,18 +30,34 @@ export class TodoWidget {
     try { fs.mkdirSync(dir); } catch (_) {}
     return dir;
   }
-  static binding(context: common.Context): formBindingData.FormBindingData {
+  static rowsForForm(name: string): number {
+    return name === 'today_todo_2' ? 2 : name === 'today_todo_4' ? 4 : 3;
+  }
+  static rowsForId(context: common.Context, id: string): number {
+    if (!/^\d+$/.test(id)) { return 3; }
+    try {
+      const rows = fs.readTextSync(TodoWidget.dir(context) + '/f-' + id).trim();
+      return rows === '2' ? 2 : rows === '4' ? 4 : 3;
+    } catch (_) { return 3; }
+  }
+  static binding(context: common.Context, rows: number = 3): formBindingData.FormBindingData {
     let snapshot = new Snapshot();
     try {
       snapshot = JSON.parse(fs.readTextSync(TodoWidget.dir(context) + '/snapshot.json')) as Snapshot;
     } catch (_) {}
     const lines = snapshot.day === new Date().toDateString() && typeof snapshot.lines === 'string' ? snapshot.lines : '';
-    return formBindingData.createFormBindingData({ lines: lines });
+    const available = lines ? lines.split('\n') : [];
+    const total = lines && Number.isInteger(snapshot.total) ? Math.max(available.length, snapshot.total) : available.length;
+    return formBindingData.createFormBindingData({
+      lines: available.slice(0, rows).join('\n'),
+      extra: Math.max(0, total - rows)
+    });
   }
-  static register(context: common.Context, id: string): void {
+  static register(context: common.Context, id: string, rows: number = 3): void {
     if (!/^\d+$/.test(id)) { return; }
-    const file = fs.openSync(TodoWidget.ensure(context) + '/f-' + id, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-    fs.closeSync(file);
+    const file = fs.openSync(TodoWidget.ensure(context) + '/f-' + id,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try { fs.writeSync(file.fd, rows.toString()); } finally { fs.closeSync(file); }
   }
   static remove(context: common.Context, id: string): void {
     if (!/^\d+$/.test(id)) { return; }
@@ -49,7 +66,8 @@ export class TodoWidget {
   static update(context: common.Context, titles: string[]): void {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
-    snapshot.lines = titles.slice(0, 3).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
+    snapshot.total = titles.length;
+    snapshot.lines = titles.slice(0, 4).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
     const data = JSON.stringify(snapshot);
     if (TodoWidget.last === data) { return; }
     try {
@@ -59,9 +77,10 @@ export class TodoWidget {
       try { fs.writeSync(file.fd, data); } finally { fs.closeSync(file); }
       fs.renameSync(target, dir + '/snapshot.json');
       TodoWidget.last = data;
-      const binding = TodoWidget.binding(context);
       fs.listFileSync(dir).filter((name: string) => /^f-\d+$/.test(name)).forEach((name: string) => {
-        formProvider.updateForm(name.slice(2), binding).catch(() => {});
+        const id = name.slice(2);
+        const rows = TodoWidget.rowsForId(context, id);
+        formProvider.updateForm(id, TodoWidget.binding(context, rows)).catch(() => {});
       });
     } catch (_) {}
   }

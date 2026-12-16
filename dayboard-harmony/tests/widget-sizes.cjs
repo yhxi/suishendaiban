@@ -1,0 +1,66 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require(path.resolve(process.argv[2]));
+const storage = new Map();
+const updates = new Map();
+const modules = {
+  '@kit.AbilityKit': {},
+  '@kit.FormKit': {
+    FormExtensionAbility: class { context = {filesDir:'/mock'}; },
+    formProvider: { updateForm: async (id,value) => updates.set(id,value) },
+    formBindingData: { createFormBindingData: value => value }
+  },
+  '@kit.CoreFileKit': { fileIo: {
+    mkdirSync() {}, readTextSync(p) { if (!storage.has(p)) throw Error('not found'); return storage.get(p); },
+    openSync(p) { storage.set(p,''); return {fd:p}; }, writeSync(p,v) { storage.set(p,v); }, closeSync() {},
+    renameSync(a,b) { storage.set(b,storage.get(a)); storage.delete(a); },
+    unlinkSync(p) { storage.delete(p); },
+    listFileSync: p => [...storage.keys()].filter(k=>k.startsWith(p+'/')).map(k=>k.slice(p.length+1)),
+    OpenMode: {CREATE:1,WRITE_ONLY:2,TRUNC:4}
+  } }
+};
+const base = path.join(__dirname,'../entry/src/main');
+function load(name) {
+  const opts = {compilerOptions:{target:ts.ScriptTarget.ES2020,module:ts.ModuleKind.CommonJS}};
+  const js = ts.transpileModule(fs.readFileSync(path.join(base,'ets/widget',name+'.ets'),'utf8'),opts).outputText;
+  const exp = {};
+  new Function('require','exports',js)(k=>modules[k],exp);
+  return modules['./'+name]=exp;
+}
+const { TodoWidget } = load('TodoWidget');
+const Ability = load('TodoFormAbility').default;
+const ability = new Ability();
+const add = (id,name) => ability.onAddForm({parameters:{
+  'ohos.extra.param.key.form_identity':id,
+  'ohos.extra.param.key.form_name':name
+}});
+const forms = JSON.parse(fs.readFileSync(path.join(base,'resources/base/profile/todo_forms.json'),'utf8')).forms;
+assert.deepEqual(forms.map(x=>[x.name,x.defaultDimension]),[
+  ['today_todo_2','2*2'],['today_todo','2*4'],['today_todo_4','4*4']
+]);
+assert.equal(forms.filter(x=>x.isDefault).length,1);
+storage.set('/mock/todo-widget/f-77',''); // Marker created by previous release.
+TodoWidget.update(ability.context,['First','Second','Third','Fourth','Fifth']);
+const count = payload => payload.lines ? payload.lines.split('\n').length : 0;
+assert.equal(count(updates.get('77')),3);
+for (const [id,name,rows] of [['78','today_todo_2',2],['79','today_todo',3],['80','today_todo_4',4]]) {
+  const payload = add(id,name);
+  assert.equal(count(payload),rows);
+  assert.equal(payload.extra,5-rows);
+  ability.onUpdateForm(id);
+  assert.deepEqual(updates.get(id),payload);
+}
+TodoWidget.update(ability.context,['One','Two','Three','Four']);
+assert.equal(count(updates.get('78')),2);
+assert.equal(updates.get('79').extra,1);
+assert.equal(updates.get('80').extra,0);
+ability.onRemoveForm('78');
+updates.delete('78');
+TodoWidget.update(ability.context,[]);
+assert(!updates.has('78'));
+assert.equal(count(updates.get('80')),0);
+assert.equal(updates.get('80').extra,0);
+storage.set('/mock/todo-widget/snapshot.json',JSON.stringify({day:'old',lines:'stale',total:4}));
+assert.equal(count(add('81','today_todo_4')),0);
+console.log('Widget sizes, legacy migration, overflow and per-instance update passed');
