@@ -12,22 +12,27 @@ let lastKeys, lastIds;
 let permissionRequests = [];
 let excludedReads = 0;
 let failures = false;
+let instanceFailure = false;
+let invalidInstance = false;
+let denied = false;
 const now = new Date();
 const y=now.getFullYear(),m=now.getMonth(),d=now.getDate();
 const todayMs = new Date(y,m,d,10).getTime();
 const selected = {
   getAccount: () => ({name:'PRIVATE_EMAIL_NOT_FOR_UPLOAD',type:0,displayName:'日历'}),
   getEvents: async (filter, keys) => {
+    if(denied) throw Object.assign(Error('permission denied'), {code:201});
     if(failures) throw Error('permission revoked');
     lastKeys=keys;
     return [{id:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,description:'PRIVATE_NOTES',location:'PRIVATE_LOCATION',attendees:[{}]}];
   },
   queryEventInstances: async (start,end,ids,keys) => {
+    if(instanceFailure) throw Object.assign(Error('provider error'), {code:23900004});
     lastIds=ids;
     lastKeys=keys;
     return [
       {id:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,instanceStartTime:todayMs,instanceEndTime:todayMs+3600000},
-      {id:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,instanceStartTime:todayMs+86400000,instanceEndTime:todayMs+90000000}
+      {id:invalidInstance?undefined:3,title:'Review',startTime:todayMs,endTime:todayMs+3600000,instanceStartTime:todayMs+86400000,instanceEndTime:todayMs+90000000}
     ];
   }
 };
@@ -93,6 +98,22 @@ const context={filesDir:'/mock'};
   assert.equal(instances.length,2);
   assert.deepEqual(lastIds,[3]);
   assert.notEqual(instances[0].id,instances[1].id);
+  assert.equal(share.partialRead,false);
+  instanceFailure=true;
+  const fallback=await share.read();
+  assert.equal(fallback.length,1);
+  assert.equal(share.partialRead,true);
+  assert.deepEqual(lastKeys,['id','title','startTime','endTime','isAllDay']);
+  instanceFailure=false;
+  invalidInstance=true;
+  assert.equal((await share.read()).length,1);
+  assert.equal(share.partialRead,true);
+  invalidInstance=false;
+  denied=true;
+  await assert.rejects(()=>share.read(),/系统日历读取权限未授权/);
+  denied=false;
+  assert.equal((await share.read()).length,2);
+  assert.equal(share.partialRead,false);
   share.startSharing();
   assert.equal(new SystemCalendar(context,'a').shared,true);
   share.setDisplay(false);

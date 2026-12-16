@@ -1,10 +1,10 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { calendarManager } from '@kit.CalendarKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { calendarWindow, EventCandidate, SharedCalendarEvent, toSharedEvent } from './CalendarEvents';
+import { calendarWindow, CalendarWindow, EventCandidate, SharedCalendarEvent, toSharedEvent } from './CalendarEvents';
 
 const READ: Permissions = 'ohos.permission.READ_CALENDAR';
 const REMINDERS_PREFIX = 'xyz.yhxi.suishendaiban.reminders.';
@@ -30,6 +30,7 @@ export class SystemCalendar {
   private file: string;
   private config: ShareConfig = { enabled: false };
   private attemptedAt: number = 0;
+  private partial = false;
 
   constructor(context: common.UIAbilityContext, accountId: string) {
     this.context = context;
@@ -52,6 +53,7 @@ export class SystemCalendar {
   get pendingClear(): boolean { return this.config.pendingClear === true; }
   get label(): string { return this.config.source?.label ?? ''; }
   get canExpand(): boolean { return deviceInfo.sdkApiVersion >= 23; }
+  get partialRead(): boolean { return this.partial; }
 
   dueForRefresh(): boolean { return this.enabled && Date.now() - this.attemptedAt >= 15 * 60000; }
 
@@ -111,7 +113,51 @@ export class SystemCalendar {
     return found.filter((calendar: calendarManager.Calendar) => !calendar.getAccount().name.startsWith(REMINDERS_PREFIX));
   }
 
+  private async records(calendar: calendarManager.Calendar, window: CalendarWindow): Promise<calendarManager.Event[]> {
+    const start = window.start - 86400000;
+    const end = window.end + 86400000;
+    const keys: (keyof calendarManager.Event)[] = ['id', 'title', 'startTime', 'endTime', 'isAllDay'];
+    if (this.canExpand) {
+      try {
+        // Keep instance queries scoped to the calendar explicitly selected by the user.
+        const origins = await calendar.getEvents(undefined, ['id']);
+        if (!Array.isArray(origins) || origins.some((event: calendarManager.Event) =>
+          !Number.isSafeInteger(event.id) || (event.id ?? -1) < 0)) {
+          throw new Error('系统日历未返回有效编号。');
+        }
+        const ids = origins.map((event: calendarManager.Event) => event.id as number);
+        if (ids.length === 0) { return []; }
+        const instanceKeys = keys.concat('instanceStartTime', 'instanceEndTime');
+        const found = await calendar.queryEventInstances(start, end, ids, instanceKeys);
+        if (!Array.isArray(found) || (found.length > 0 && !found.some((event: calendarManager.Event) =>
+          Number.isSafeInteger(event.id) && Number.isSafeInteger(event.instanceStartTime ?? event.startTime) &&
+          Number.isSafeInteger(event.instanceEndTime ?? event.endTime)))) {
+          throw new Error('系统日历未返回有效的重复日程。');
+        }
+        return found;
+      } catch (_) {
+        // Records are still useful on-device; an incomplete refresh must not replace the shared snapshot.
+        this.partial = true;
+      }
+    }
+    return calendar.getEvents(calendarManager.EventFilter.filterByTime(start, end), keys);
+  }
+
   async read(): Promise<SharedCalendarEvent[]> {
+    this.partial = false;
+    try {
+      return await this.readSelected();
+    } catch (error) {
+      const code = (error as BusinessError).code;
+      if (code === 201) { throw new Error('系统日历读取权限未授权。请在系统设置中允许随身待办读取日历。'); }
+      if (Number.isInteger(code)) {
+        throw new Error('系统日历读取失败（' + code.toString() + '）。请尝试重新选择日历或刷新。');
+      }
+      throw new Error((error as Error).message);
+    }
+  }
+
+  private async readSelected(): Promise<SharedCalendarEvent[]> {
     const source = this.config.source;
     const salt = this.config.salt;
     if (!this.enabled || !source || !salt) { throw new Error('请先选择系统日历。'); }
@@ -123,28 +169,14 @@ export class SystemCalendar {
     });
     if (!calendar) { throw new Error('找不到选中的日历；未改动上次云端记录。'); }
     const window = calendarWindow(new Date());
-    const keys: (keyof calendarManager.Event)[] = ['id', 'title', 'startTime', 'endTime', 'isAllDay'];
-    let found: calendarManager.Event[];
-    if (this.canExpand) {
-      // Scope expansion to event IDs taken from the selected calendar, never an unscoped instance query.
-      const origins = await calendar.getEvents(undefined, ['id']);
-      if (!Array.isArray(origins) || origins.some((event: calendarManager.Event) => !Number.isSafeInteger(event.id))) {
-        throw new Error('系统日历未返回有效编号。');
-      }
-      const ids = origins.map((event: calendarManager.Event) => event.id as number);
-      keys.push('instanceStartTime', 'instanceEndTime');
-      found = ids.length ? await calendar.queryEventInstances(window.start - 86400000, window.end + 86400000,
-        ids, keys) : [];
-    } else {
-      found = await calendar.getEvents(calendarManager.EventFilter.filterByTime(window.start - 86400000,
-        window.end + 86400000), keys);
-    }
+    const found = await this.records(calendar, window);
     if (!Array.isArray(found)) { throw new Error('系统日历未返回有效数据。'); }
     const events = new Map<string, SharedCalendarEvent>();
     for (const raw of found) {
       if (!Number.isSafeInteger(raw.id) || !Number.isSafeInteger(raw.instanceStartTime ?? raw.startTime) ||
         !Number.isSafeInteger(raw.instanceEndTime ?? raw.endTime)) {
-        throw new Error('系统日历日程格式异常。');
+        this.partial = true;
+        continue;
       }
       const candidate: EventCandidate = { id: raw.id, title: raw.title ?? '', startTime: raw.startTime,
         endTime: raw.endTime, isAllDay: raw.isAllDay,

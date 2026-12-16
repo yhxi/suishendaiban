@@ -1263,6 +1263,11 @@ struct Index {
       const events = await share.read();
       if (this.calendarShare !== share) { return; }
       this.calendarEvents = events;
+      if (share.partialRead) {
+        this.calendarNotice = '已读取 ' + events.length.toString() + ' 条可用日程，部分日程暂无法读取。' +
+          (share.shared ? ' 已保留上次共享给 Windows 的日程。' : '');
+        return;
+      }
       if (!share.shared || !cloud || this.syncAuthRequired) {
         this.calendarNotice = '手机已读取 ' + events.length.toString() + ' 条日程。';
         return;
@@ -1286,7 +1291,8 @@ struct Index {
       }
     } catch (error) {
       const reason = (error as Error).message;
-      this.calendarNotice = reason.startsWith('可共享日程超过') || reason.startsWith('找不到选中的日历') ?
+      this.calendarNotice = reason.startsWith('可共享日程超过') || reason.startsWith('找不到选中的日历') ||
+        reason.startsWith('系统日历读取') ?
         reason : '无法读取系统日历；未改动上次云端记录。';
     } finally {
       this.calendarBusy = false;
