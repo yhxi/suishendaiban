@@ -1,4 +1,9 @@
-﻿param([string]$OutputName, [switch]$ShowUiSmoke)
+﻿param([string]$OutputName, [switch]$ShowUiSmoke, [string]$ReleaseVersion)
+
+if ($PSBoundParameters.ContainsKey('ReleaseVersion') -and
+    ($OutputName -or $ReleaseVersion -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')) {
+    throw 'Specify a stable MAJOR.MINOR.PATCH ReleaseVersion without OutputName.'
+}
 
 $ErrorActionPreference = 'Stop'
 
@@ -26,6 +31,15 @@ try {
         }
     }
     $version = [Version]::new($previous.Major, $previous.Minor, $previous.Build + 1)
+    if ($ReleaseVersion) {
+        $version = [Version]$ReleaseVersion
+        if ($version -le $previous) {
+            throw "ReleaseVersion $version must be newer than $previous."
+        }
+        if ($version.Major -gt 65534 -or $version.Minor -gt 65534 -or $version.Build -gt 65534) {
+            throw 'ReleaseVersion exceeds .NET assembly version limits.'
+        }
+    }
     if ($release) { $OutputName = "随身待办-v$version.exe" }
     $outputPath = Join-Path $destination $OutputName
     $compiledPath = $outputPath

@@ -42,6 +42,30 @@ function compareVersions(first: string, second: string): number {
   return 0;
 }
 
+export function selectUpdate(releases: Release[], current: string): UpdatePackage | null {
+  let newest: UpdatePackage | null = null;
+  for (const release of releases) {
+    if (!release || release.draft !== false || release.prerelease !== false ||
+      !/^(?:harmony-)?v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(release.tag_name) ||
+      !Array.isArray(release.assets)) {
+      continue;
+    }
+    const version = release.tag_name.substring(release.tag_name.startsWith('harmony-') ? 'harmony-v'.length : 1);
+    const fileName = 'suishendaiban-harmony-v' + version + '-unsigned.hap';
+    const url = DOWNLOAD_ROOT + release.tag_name + '/' + fileName;
+    const asset = release.assets.find((item: ReleaseAsset) => item && item.name === fileName &&
+      item.state === 'uploaded' && item.browser_download_url === url && Number.isInteger(item.size) &&
+      item.size > 0 && item.size <= MAX_PACKAGE_SIZE && /^sha256:[a-f0-9]{64}$/.test(item.digest ?? ''));
+    if (!asset || !asset.digest) { continue; }
+    if (!newest || compareVersions(version, newest.version) > 0 ||
+      (version === newest.version && release.tag_name.startsWith('v'))) {
+      newest = { version: version, fileName: fileName, size: asset.size, sha256: asset.digest.substring(7), url: url };
+    }
+  }
+  if (!newest) { throw new Error('GitHub 上的新版本缺少可验证的安装包，请稍后重试。'); }
+  return compareVersions(newest.version, current) > 0 ? newest : null;
+}
+
 export function installedVersion(): string {
   return bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION).versionName;
 }
@@ -68,33 +92,7 @@ export async function findUpdate(current: string): Promise<UpdatePackage | null>
     if (!Array.isArray(releases)) {
       throw new Error('GitHub 返回了无效的版本信息。');
     }
-    let newest: Release | null = null;
-    let version = '0.0.0';
-    for (const release of releases) {
-      if (release.draft || release.prerelease || !/^harmony-v\d+\.\d+\.\d+$/.test(release.tag_name)) {
-        continue;
-      }
-      const candidate = release.tag_name.substring('harmony-v'.length);
-      if (!newest || compareVersions(candidate, version) > 0) {
-        newest = release;
-        version = candidate;
-      }
-    }
-    if (!newest) {
-      throw new Error('GitHub 尚未发布鸿蒙安装包。');
-    }
-    if (compareVersions(version, current) <= 0) {
-      return null;
-    }
-    const fileName = 'suishendaiban-harmony-v' + version + '-unsigned.hap';
-    const url = DOWNLOAD_ROOT + newest.tag_name + '/' + fileName;
-    const asset = newest.assets.find((item: ReleaseAsset) => item.name === fileName &&
-      item.state === 'uploaded' && item.browser_download_url === url && Number.isInteger(item.size) &&
-      item.size > 0 && item.size <= MAX_PACKAGE_SIZE && /^sha256:[a-f0-9]{64}$/.test(item.digest ?? ''));
-    if (!asset || !asset.digest) {
-      throw new Error('GitHub 上的新版本缺少可验证的安装包，请稍后重试。');
-    }
-    return { version: version, fileName: fileName, size: asset.size, sha256: asset.digest.substring(7), url: url };
+    return selectUpdate(releases, current);
   } finally {
     session.close();
   }
