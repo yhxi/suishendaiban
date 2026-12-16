@@ -3,6 +3,9 @@
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
 Add-Type -AssemblyName PresentationFramework
+if (-not ('QuickEntryHotkey' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'QuickEntryHotkey.cs')
+}
 if (-not ('CardStacking' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'CardStacking.cs')
 }
@@ -38,6 +41,7 @@ $script:updateCode = Read-AppResource 'Updates.ps1'
 . ([scriptblock]::Create((Read-AppResource 'CalendarEvents.ps1')))
 . ([scriptblock]::Create((Read-AppResource 'LunarCalendar.ps1')))
 . ([scriptblock]::Create((Read-AppResource 'MonitorLayouts.ps1')))
+. ([scriptblock]::Create((Read-AppResource 'TaskBackup.ps1')))
 
 function Read-Markup($fileName) {
     $source = [IO.StringReader]::new((Read-AppResource $fileName))
@@ -537,6 +541,9 @@ function Open-Preferences {
         $window.FindName('VersionLabel').Text = 'v' + $DayboardVersion
     }
     Show-LayoutEditor $window $script:layout
+    $window.FindName('GlobalQuickHotkey').SelectedIndex = [int]$script:layout.quickHotkey
+    $window.FindName('ExportTasksBackup').Add_Click({ param($sender,$e) Export-TaskBackup ([Windows.Window]::GetWindow($sender)) })
+    $window.FindName('ImportTasksBackup').Add_Click({ param($sender,$e) Import-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     Initialize-UpdateControls $window $DayboardVersion
     $status = $window.FindName('SettingsAccountStatus')
     $signInButton = $window.FindName('SettingsSignIn')
@@ -581,6 +588,7 @@ function Open-Preferences {
         param($sender, $eventArgs)
         $dialog = [Windows.Window]::GetWindow($sender)
         Show-LayoutEditor $dialog (Get-DefaultLayout)
+        $dialog.FindName('GlobalQuickHotkey').SelectedIndex = 1
         $dialog.FindName('AutoStart').IsChecked = $false
     })
     $window.FindName('Save').Add_Click({
@@ -593,6 +601,12 @@ function Open-Preferences {
         $draft.trayOnClose = $dialog.FindName('CloseBehavior').SelectedIndex -eq 1
         $draft.theme = $dialog.FindName('Theme').SelectedIndex
         $draft.opacity = $dialog.FindName('OpacityLevel').Value
+        $draft.quickHotkey = $dialog.FindName('GlobalQuickHotkey').SelectedIndex
+        $previousHotkey = [int]$script:registeredQuickHotkey
+        if (-not (Set-GlobalQuickHotkey $draft.quickHotkey)) {
+            [void][Windows.MessageBox]::Show($dialog, '这个快捷键已被占用，请选择另一个。', '随身待办')
+            return
+        }
         try {
             Write-Json $layoutFile $draft
             $script:layout = $draft
@@ -600,6 +614,7 @@ function Open-Preferences {
             Set-AutoStart ([bool]$dialog.FindName('AutoStart').IsChecked)
             $dialog.Close()
         } catch {
+            [void](Set-GlobalQuickHotkey $previousHotkey)
             [void][Windows.MessageBox]::Show($dialog, '无法保存布局设置。', '随身待办')
         }
     })
@@ -976,6 +991,74 @@ function Open-RecentlyDeleted($owner) {
     [void]$dialog.ShowDialog()
 }
 
+function Get-FailedTaskOperation($op) {
+    if ($op.method -eq 'POST' -and $op.path -eq '/v1/tasks') { return [string]$op.body.id }
+    if ($op.method -eq 'PATCH' -and $op.path -match '^/v1/tasks/([^/]+)$') {
+        $names = if ($op.body -is [Collections.IDictionary]) { @($op.body.Keys) } else { @($op.body.PSObject.Properties.Name) }
+        if ($names.Count -ne 1 -or $names[0] -ne 'completed') { return $Matches[1] }
+    }
+}
+
+function Open-SyncFailures {
+    $rows = @(
+        foreach ($op in $script:syncState.pending) {
+            if (-not $op.failedStatus) { continue }
+            $keys = Get-SyncOperationKeys $op
+            $editableId = Get-FailedTaskOperation $op
+            $taskId = $keys.targets | Where-Object { $_.StartsWith('task:') } | Select-Object -First 1
+            $task = if ($taskId) { Find-Task $taskId.Substring(5) }
+            $title = if ($task) { $task.title } elseif ($op.body.title) { $op.body.title }
+                elseif ($op.body.name) { $op.body.name } else { '本机同步操作' }
+            $action = if ($op.path -eq '/v1/tasks/merge') { '恢复或迁移待办' }
+                elseif ($op.path.EndsWith('/restore')) { '恢复待办' }
+                elseif ($op.method -eq 'DELETE') { '删除' }
+                elseif ($op.method -eq 'POST') { '新增' }
+                elseif ($editableId) { '修改' } else { '修改完成状态' }
+            @{ id=$op; label=("$action · $title（$($op.failedStatus)）") }
+        }
+    )
+    $dialog = New-TaskBatchDialog '同步失败' '选择某项后，可修改这次同步操作或单独重试。' $rows $false $main
+    $edit = Add-TaskBatchButton $dialog '修改待办' 'edit'
+    $retry = Add-TaskBatchButton $dialog '重试此项' 'retry'
+    $all = Add-TaskBatchButton $dialog '全部重试' 'all'
+    $edit.IsEnabled = $false
+    $retry.IsEnabled = $false
+    $dialog.Tag = @{ edit=$edit; retry=$retry; operation=$null }
+    $dialog.FindName('Choices').Add_SelectionChanged({
+        param($sender,$eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        $selected = $sender.SelectedItem
+        $window.Tag.retry.IsEnabled = [bool]$selected
+        $window.Tag.edit.IsEnabled = [bool]($selected -and (Find-Task (Get-FailedTaskOperation $selected.Tag)))
+    })
+    $edit.Add_Click({
+        param($sender,$eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        $window.Tag.operation = $window.FindName('Choices').SelectedItem.Tag
+        $window.DialogResult = $true
+    })
+    $retry.Add_Click({
+        param($sender,$eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        try { Repair-SyncOperation $window.FindName('Choices').SelectedItem.Tag; $window.Close() }
+        catch { $window.FindName('Description').Text = $_.Exception.Message }
+    })
+    $all.Add_Click({
+        param($sender,$eventArgs)
+        [Windows.Window]::GetWindow($sender).Close()
+        Invoke-ManualSync 'Retry'
+    })
+    if ($dialog.ShowDialog()) {
+        $op = $dialog.Tag.operation
+        $task = Find-Task (Get-FailedTaskOperation $op)
+        if ($task) {
+            Set-Editor $task
+            $script:editingFailedOperation = $op
+            Set-Status '修改后保存即可重试此项同步。'
+        }
+    }
+}
+
 function Set-Status([string]$message) {
     $main.FindName('Status').Text = $message
 }
@@ -1029,12 +1112,50 @@ function Invoke-TaskUndo {
     } catch { Set-Status '无法保存撤销操作，请重试。' }
 }
 
+function Set-GlobalQuickHotkey([int]$choice) {
+    if ($choice -notin 0..3) { return $false }
+    if ($script:smokeMode -or -not $script:quickHotkeyHandle) { return $true }
+    $previous = [int]$script:registeredQuickHotkey
+    if ($choice -eq $previous) { return $true }
+    [QuickEntryHotkey]::Unregister($script:quickHotkeyHandle)
+    if ([QuickEntryHotkey]::Register($script:quickHotkeyHandle, $choice)) {
+        $script:registeredQuickHotkey = $choice
+        return $true
+    }
+    $script:registeredQuickHotkey = if ([QuickEntryHotkey]::Register($script:quickHotkeyHandle, $previous)) { $previous } else { 0 }
+    return $false
+}
+
+function Add-QuickTaskBatch([string[]]$titles, $due, $listId) {
+    if (-not $titles.Count -or $titles.Count -gt 100 -or $script:tasks.Count + $titles.Count -gt 3000) {
+        throw '每批最多 100 条，全部待办最多 3000 条。'
+    }
+    $items = @(
+        foreach ($title in $titles) {
+            if (-not $title.Trim() -or $title.Length -gt 160) { throw '每条标题须为 1–160 个字符。' }
+            $task = New-Task $title.Trim() $due
+            $task | Add-Member -NotePropertyName listId -NotePropertyValue $listId
+            $task | Add-Member -NotePropertyName repeat -NotePropertyValue 'none'
+            $task
+        }
+    )
+    $ops = @(
+        foreach ($task in $items) {
+            $body = @{ id=$task.id; title=$task.title; dueDate=$task.dueDate; notes=''; priority=0 }
+            if ($listId) { $body.listId = $listId }
+            New-SyncOperation 'POST' '/v1/tasks' $body
+        }
+    )
+    Save-Tasks ($items + $script:tasks) $ops
+}
+
 function Open-QuickTaskEntry($owner) {
     $previousFocus = [Windows.Input.Keyboard]::FocusedElement
     $dialog = [Windows.Window]::new()
-    $dialog.Owner = $owner
+    if ($script:quickEntryOpen) { return }
+    if ($owner) { $dialog.Owner = $owner }
     $dialog.Title = '快速新增待办'
-    $dialog.WindowStartupLocation = 'CenterOwner'
+    $dialog.WindowStartupLocation = if ($owner) { 'CenterOwner' } else { 'CenterScreen' }
     $dialog.ShowInTaskbar = $false
     $dialog.ResizeMode = 'NoResize'
     $dialog.Width = 395
@@ -1042,9 +1163,12 @@ function Open-QuickTaskEntry($owner) {
     $panel = [Windows.Controls.StackPanel]::new()
     $panel.Margin = [Windows.Thickness]::new(16)
     $label = [Windows.Controls.TextBlock]::new()
-    $label.Text = '标题'
+    $label.Text = '输入标题，或粘贴多行待办'
     $field = [Windows.Controls.TextBox]::new()
     $field.MinHeight = 32
+    $field.TextWrapping = 'Wrap'
+    $field.MaxHeight = 150
+    $field.VerticalScrollBarVisibility = 'Auto'
     $field.Margin = [Windows.Thickness]::new(0,4,0,8)
     $save = [Windows.Controls.Button]::new()
     $save.Content = '添加'
@@ -1063,7 +1187,44 @@ function Open-QuickTaskEntry($owner) {
     [void]$panel.Children.Add($feedback)
     [void]$panel.Children.Add($buttons)
     $dialog.Content = $panel
-    $dialog.Tag = @{ field = $field; feedback = $feedback }
+    $listPicker = [Windows.Controls.ComboBox]::new()
+    [void]$listPicker.Items.Add([pscustomobject]@{ id=$null; name='未分类' })
+    foreach ($list in @($script:lists)) { [void]$listPicker.Items.Add($list) }
+    $listPicker.DisplayMemberPath = 'name'
+    $listPicker.SelectedValuePath = 'id'
+    $listPicker.SelectedIndex = 0
+    if ($owner -eq $main -and $script:filter -eq 'CustomList') { $listPicker.SelectedValue = $script:activeList }
+    $listPicker.Margin = [Windows.Thickness]::new(0,3,0,8)
+    $listPicker.Visibility = 'Collapsed'
+    $panel.Children.Insert(3, $listPicker)
+    $preview = [Windows.Controls.ListBox]::new()
+    $preview.MaxHeight = 130
+    $preview.Visibility = 'Collapsed'
+    $panel.Children.Insert(4, $preview)
+    $dialog.Tag = @{ field = $field; feedback = $feedback; save = $save; list = $listPicker; preview = $preview; titles = @() }
+    $dialog.Add_PreviewKeyDown({
+        param($sender,$eventArgs)
+        if ($eventArgs.Key -eq 'Escape') { $eventArgs.Handled = $true; $sender.Close() }
+    })
+    [Windows.DataObject]::AddPastingHandler($field, [Windows.DataObjectPastingEventHandler]{
+        param($sender, $eventArgs)
+        if (-not $eventArgs.DataObject.GetDataPresent([Windows.DataFormats]::UnicodeText)) { return }
+        $pasted = [string]$eventArgs.DataObject.GetData([Windows.DataFormats]::UnicodeText)
+        if ($pasted -notmatch '[\r\n]') { return }
+        $eventArgs.CancelCommand()
+        $sender.Text = $pasted
+    })
+    $field.Add_TextChanged({
+        param($sender, $eventArgs)
+        $view = [Windows.Window]::GetWindow($sender).Tag
+        $view.titles = @($sender.Text -split '\r?\n|\r' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $multiple = $view.titles.Count -gt 1
+        $view.list.Visibility = $view.preview.Visibility = if ($multiple) { 'Visible' } else { 'Collapsed' }
+        $view.preview.ItemsSource = $view.titles
+        $view.save.Content = if ($multiple) { '保存 ' + $view.titles.Count + ' 条' } else { '添加' }
+        $view.feedback.Text = if ($multiple) { '核对预览并选择清单后再保存。' } else { '' }
+        $view.save.IsDefault = -not $multiple
+    })
     $dialog.Add_Loaded({ param($sender, $eventArgs) [void]$sender.Tag.field.Focus() })
     $save.Add_Click({
         param($sender, $eventArgs)
@@ -1071,21 +1232,29 @@ function Open-QuickTaskEntry($owner) {
         $owner = $dialog.Owner
         $field = $dialog.Tag.field
         $feedback = $dialog.Tag.feedback
-        $title = $field.Text.Trim()
-        if (-not $title) { $feedback.Text = '请输入待办标题。'; [void]$field.Focus(); return }
+        $titles = @($dialog.Tag.titles)
+        if (-not $titles.Count) { $feedback.Text = '请输入待办标题。'; [void]$field.Focus(); return }
         try {
             $due = if ($owner -eq $main -and $script:filter -eq 'CalendarFilter') { $script:calendarDate.ToString('yyyy-MM-dd') }
                 elseif ($owner -eq $main -and $script:filter -eq 'TodayFilter') { [datetime]::Today.ToString('yyyy-MM-dd') }
-            $list = if ($owner -eq $main -and $script:filter -eq 'CustomList') { $script:activeList }
-            Add-Task $title $due -listId $list
+            if (-not $owner -or $titles.Count -gt 1) { $due = $null }
+            Add-QuickTaskBatch $titles $due $dialog.Tag.list.SelectedValue
             $dialog.DialogResult = $true
-        } catch { $feedback.Text = '无法保存待办，请重试。'; [void]$field.Focus() }
+        } catch { $feedback.Text = '未保存。' + $_.Exception.Message; [void]$field.Focus() }
     })
-    if ($dialog.ShowDialog()) {
-        Set-Status '已保存到本机'
-        Refresh-Views
+    $script:quickEntryOpen = $true
+    $previousWindow = $script:quickPreviousWindow
+    try {
+        if ($dialog.ShowDialog()) {
+            Set-Status '已保存到本机'
+            Refresh-Views
+        }
+    } finally {
+        $script:quickEntryOpen = $false
+        $script:quickPreviousWindow = [IntPtr]::Zero
+        if ($owner -and $previousFocus) { [void][Windows.Input.Keyboard]::Focus($previousFocus) }
+        elseif ($previousWindow -and $previousWindow -ne [IntPtr]::Zero) { [void][QuickEntryHotkey]::SetForegroundWindow($previousWindow) }
     }
-    if ($previousFocus) { [void][Windows.Input.Keyboard]::Focus($previousFocus) }
 }
 
 function Add-QuickTaskShortcut($window) {
@@ -1099,6 +1268,7 @@ function Add-QuickTaskShortcut($window) {
 }
 
 function Set-Editor($task) {
+    $script:editingFailedOperation = $null
     $script:editingId = $null
     $inputBox.Text = ''
     $notesInput.Text = [string]$task.notes
@@ -1144,8 +1314,17 @@ function Submit-Task {
         if ($repeat -ne 'none' -and -not $dueDate) { throw '重复待办需要到期日期。' }
         if ($script:editingId) {
             $task = Find-Task $script:editingId
-            Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat
-            if ($task.dueDate -ne $dueDate) { Set-TaskUndo $task 'date' $dueDate }
+            if ($script:editingFailedOperation) {
+                if ($title.Length -gt 160 -or $notes.Length -gt 1000) { throw '标题最多 160 字，备注最多 1000 字。' }
+                $fields = @{ title=$title; dueDate=$dueDate; notes=$notes; priority=$priority; listId=$listId; repeat=$repeat }
+                $replacement = $task.PSObject.Copy()
+                foreach ($name in $fields.Keys) { $replacement | Add-Member -NotePropertyName $name -NotePropertyValue $fields[$name] -Force }
+                $replacement.updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
+                Repair-SyncOperation $script:editingFailedOperation $fields $replacement
+            } else {
+                Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat
+                if ($task.dueDate -ne $dueDate) { Set-TaskUndo $task 'date' $dueDate }
+            }
         } else {
             Add-Task $title $dueDate $notes $priority $listId $repeat
             if ($script:filter -eq 'DoneFilter' -or
@@ -2373,6 +2552,7 @@ try {
     $script:browseKey = ''
     $script:browseKeys = @()
     $script:layout = Get-DefaultLayout
+    $script:layout | Add-Member -NotePropertyName quickHotkey -NotePropertyValue 1
     if ([IO.File]::Exists($layoutFile)) {
         $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($property in $script:layout.PSObject.Properties) {
@@ -2385,21 +2565,34 @@ try {
         }
     }
     $main = Open-Window 'Main.xaml'
-    if ('InstanceHandoff' -as [type]) {
-        $main.Add_SourceInitialized({
+    $main.Add_SourceInitialized({
             $source = [Windows.PresentationSource]::FromVisual($main)
+            $script:quickHotkeyHandle = $source.Handle
+            if (-not $script:smokeMode -and -not (Set-GlobalQuickHotkey ([int]$script:layout.quickHotkey))) {
+                Set-Status '全局速记快捷键已被占用。可在设置中更换。'
+            }
             $source.AddHook([Windows.Interop.HwndSourceHook]{
                 param($handle, $message, $wParam, $lParam, [ref]$handled)
-                if ($message -eq [InstanceHandoff]::RestoreMessage) {
+                if ($message -eq [QuickEntryHotkey]::Message -and $wParam.ToInt32() -eq [QuickEntryHotkey]::Id) {
+                    $handled.Value = $true
+                    if (-not $script:quickEntryOpen -and -not $script:quickEntryScheduled -and -not $script:closingMain -and
+                        -not @($main.OwnedWindows | Where-Object IsVisible).Count) {
+                        $script:quickPreviousWindow = [QuickEntryHotkey]::GetForegroundWindow()
+                        $script:quickEntryScheduled = $true
+                        [void]$main.Dispatcher.InvokeAsync([Action]{
+                            $script:quickEntryScheduled = $false
+                            Open-QuickTaskEntry $null
+                        })
+                    }
+                } elseif (('InstanceHandoff' -as [type]) -and $message -eq [InstanceHandoff]::RestoreMessage) {
                     Restore-MainWindow
                     $handled.Value = $true
-                } elseif ($message -eq 0x0010 -and $wParam.ToInt64() -eq [InstanceHandoff]::UpgradeCloseMarker) {
+                } elseif (('InstanceHandoff' -as [type]) -and $message -eq 0x0010 -and $wParam.ToInt64() -eq [InstanceHandoff]::UpgradeCloseMarker) {
                     $script:exitRequested = $true
                 }
                 [IntPtr]::Zero
             })
-        })
-    }
+    })
     $inputBox = $main.FindName('TitleInput')
     $submit = $main.FindName('Submit')
     $cancel = $main.FindName('CancelEdit')
@@ -2527,7 +2720,7 @@ try {
     $main.FindName('Preferences').Add_Click({ Open-Preferences })
     $main.FindName('UploadCloudTasks').Add_Click({ Invoke-ManualSync 'Upload' })
     $main.FindName('DownloadCloudTasks').Add_Click({ Invoke-ManualSync 'Download' })
-    $main.FindName('RetryFailedTasks').Add_Click({ Invoke-ManualSync 'Retry' })
+    $main.FindName('RetryFailedTasks').Add_Click({ Open-SyncFailures })
     $main.FindName('SyncRetry').Add_Click({ Invoke-ManualSync 'Download' })
     $main.FindName('SyncReconnect').Add_Click({ Open-Account -Reauthenticate })
     Add-QuickTaskShortcut $main
@@ -2634,6 +2827,7 @@ try {
         }
     })
     $main.Add_Closed({
+        [void](Set-GlobalQuickHotkey 0)
         $script:closingMain = $true
         $dayTimer.Stop()
         $cardMonitorTimer.Stop()
@@ -3048,7 +3242,7 @@ try {
             $quickWindow = $main.OwnedWindows | Where-Object Title -eq '快速新增待办' | Select-Object -First 1
             if ($quickWindow -and $script:quickEntrySmokeTicks -eq 1) {
                 $quickWindow.Tag.field.Text = '快捷新增验收'
-                $quickWindow.Content.Children[3].Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                $quickWindow.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
             }
             if ($script:quickEntrySmokeTicks -gt 10) {
                 $sender.Stop()
@@ -3058,6 +3252,63 @@ try {
         $quickEntrySmoke.Start()
         try { Open-QuickTaskEntry $main } finally { $quickEntrySmoke.Stop() }
         if ($script:tasks[0].title -ne '快捷新增验收') { throw '快捷新增未保存。' }
+        $script:quickEntrySmokeTicks = 0
+        $batchQuickSmoke = [Windows.Threading.DispatcherTimer]::new()
+        $batchQuickSmoke.Interval = [TimeSpan]::FromMilliseconds(120)
+        $batchQuickSmoke.Add_Tick({
+            param($sender, $eventArgs)
+            $script:quickEntrySmokeTicks++
+            $window = $main.OwnedWindows | Where-Object Title -eq '快速新增待办' | Select-Object -First 1
+            if ($window -and $script:quickEntrySmokeTicks -eq 1) {
+                $data = [Windows.DataObject]::new([Windows.DataFormats]::UnicodeText, "第一条多行待办`r`n`r`n第二条多行待办")
+                $paste = [Windows.DataObjectPastingEventArgs]::new($data, $false, [Windows.DataFormats]::UnicodeText)
+                $paste.RoutedEvent = [Windows.DataObject]::PastingEvent
+                $window.Tag.field.RaiseEvent($paste)
+                if ($window.Tag.preview.Items.Count -eq 2 -and -not $window.Tag.save.IsDefault) {
+                    $window.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                } else { $window.Close() }
+            }
+            if ($script:quickEntrySmokeTicks -gt 10) {
+                $sender.Stop()
+                if ($window) { $window.Close() }
+            }
+        })
+        $batchQuickSmoke.Start()
+        try { Open-QuickTaskEntry $main } finally { $batchQuickSmoke.Stop() }
+        if (($script:tasks[0..1].title -join '|') -ne '第一条多行待办|第二条多行待办') { throw '多行预览或原子保存失败。' }
+        $backup = Get-TaskBackup | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        if ((Get-TaskBackupPlan $backup).duplicates -ne $script:tasks.Count) { throw '正式包备份未完整保留当前待办。' }
+
+        if (-not ('SuishenSmoke.Message' -as [type])) {
+            Add-Type -Namespace SuishenSmoke -Name Message -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);'
+        }
+        Hide-MainWindowInTray
+        $frame = [Windows.Threading.DispatcherFrame]::new()
+        $globalQuickSmoke = [Windows.Threading.DispatcherTimer]::new()
+        $globalQuickSmoke.Tag = $frame
+        $globalQuickSmoke.Interval = [TimeSpan]::FromMilliseconds(120)
+        $script:globalQuickSmokeTicks = 0
+        $globalQuickSmoke.Add_Tick({
+            param($sender, $eventArgs)
+            $script:globalQuickSmokeTicks++
+            $window = [Windows.PresentationSource]::CurrentSources |
+                ForEach-Object { $_.RootVisual } | Where-Object { $_ -is [Windows.Window] -and $_.Title -eq '快速新增待办' } |
+                Select-Object -First 1
+            if ($window -and $script:globalQuickSmokeTicks -eq 1) {
+                $window.Tag.field.Text = '托盘全局速记验收'
+                $window.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            }
+            if (-not $script:quickEntryOpen -or $script:globalQuickSmokeTicks -gt 10) {
+                $sender.Stop()
+                $sender.Tag.Continue = $false
+                if ($window -and $window.IsVisible) { $window.Close() }
+            }
+        })
+        if (-not [SuishenSmoke.Message]::PostMessage($script:quickHotkeyHandle, [QuickEntryHotkey]::Message,
+            [IntPtr][QuickEntryHotkey]::Id, [IntPtr]::Zero)) { throw '原生快捷键消息未发送。' }
+        $globalQuickSmoke.Start()
+        try { [Windows.Threading.Dispatcher]::PushFrame($frame) } finally { $globalQuickSmoke.Stop() }
+        if ($script:tasks[0].title -ne '托盘全局速记验收' -or $main.IsVisible) { throw '托盘全局速记保存失败，或意外打开了主窗口。' }
         $script:trayExitItem.PerformClick()
         if (-not $script:closingMain -or $script:cards.Count -ne 0) { throw '显式退出未关闭主窗口和桌面卡片。' }
         $finalLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json

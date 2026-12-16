@@ -9,6 +9,8 @@ export class SyncEngine {
       case 'complete': return cloud.toggle(change.taskId, !!change.completed);
       case 'remove': return cloud.remove(change.taskId);
       case 'restore': return cloud.restore(change.taskId);
+      case 'list-add': return cloud.saveList(change.taskId, change.fields.title ?? '', true);
+      case 'import': return cloud.merge(change.imported ?? []);
     }
     throw new Error('Unknown pending operation');
   }

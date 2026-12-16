@@ -1,0 +1,77 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const ts = require(path.resolve(process.argv[2]));
+const files = new Map();
+const modules = {
+  '@kit.ArkTS': { util: { TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } } } },
+  '@kit.CryptoArchitectureKit': { cryptoFramework: { createMd() {
+    const hash = createHash('sha256');
+    return { updateSync: ({data}) => hash.update(data), digestSync: () => ({data: hash.digest()}) };
+  } } },
+  '@kit.CoreFileKit': { fileIo: {
+    accessSync: p => files.has(p), readTextSync: p => files.get(p), openSync: p => ({fd: p}),
+    writeSync: (p, bytes) => { files.set(p, Buffer.from(bytes).toString()); return bytes.byteLength; },
+    fsyncSync: () => {}, closeSync: () => {}, renameSync: (a, b) => { files.set(b, files.get(a)); files.delete(a); },
+    OpenMode: {CREATE:1,WRITE_ONLY:2,TRUNC:4}
+  } }
+};
+const load = name => {
+  const file = path.join(__dirname, '../entry/src/main/ets/sync', name + '.ets');
+  const out = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: {target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS}
+  }).outputText;
+  const exports = {};
+  new Function('exports', 'require', out)(exports, id => modules[id]);
+  return modules['./' + name] = exports;
+};
+load('BulkReschedule');
+const { makeBackup, planBackup } = load('TaskBackup');
+const { TaskStore } = load('TaskStore');
+const list = { id: '22222222-2222-4222-8222-222222222222', name: 'Work' };
+const timestamp = '2026-12-16T09:10:11.0000000+00:00';
+const task = {
+  id: '11111111-1111-4111-8111-111111111111',
+  title: 'Finish', notes: 'Details', priority: 1, dueDate: '2026-12-30', listId: list.id, repeat: 'weekly',
+  createdAt: timestamp, updatedAt: timestamp, completedAt: timestamp
+};
+const backup = JSON.parse(JSON.stringify(makeBackup([task], [list])));
+assert.equal(planBackup(backup, [task], [list]).duplicates, 1);
+assert.deepEqual(planBackup(backup, [{ ...task, title: 'Changed' }], [list]).conflicts, ['Finish']);
+const plan = planBackup(backup, [], []);
+assert.equal(plan.tasks[0].id, 'e6af5ebf-314e-429f-86a6-fc267207d23f');
+assert.equal(plan.tasks[0].listId, plan.lists[0].id);
+assert.equal(plan.tasks[0].completedAt, timestamp);
+assert.equal(plan.tasks[0].repeat, 'weekly');
+assert.equal(planBackup(backup, plan.tasks, plan.lists).duplicates, 1);
+assert.throws(() => planBackup({ ...backup, tasks: [{ ...task, dueDate: '2026-02-30' }] }, [], []));
+
+const account = '00000000-0000-0000-0000-000000000001';
+let store = new TaskStore('/mock', account);
+store.importBackup(plan.lists, plan.tasks);
+store = new TaskStore('/mock', account);
+assert.equal(store.visible()[0].title, task.title);
+assert.equal(store.lists[0].name, list.name);
+assert.equal(store.next().kind, 'list-add');
+store.reject(store.next(), 409);
+assert.equal(store.next(), undefined);
+store.retryFailed(store.failedDetails()[0]);
+assert.equal(store.next().kind, 'list-add');
+store.accept({ revision: 1, tasks: [], lists: plan.lists }, store.next());
+assert.equal(store.next().kind, 'import');
+store.accept({ revision: 2, tasks: plan.tasks, lists: plan.lists }, store.next());
+assert.equal(store.pendingCount, 0);
+assert.equal(store.visible().length, 1);
+
+const id = task.id;
+store.enqueue({ kind: 'add', taskId: id, time: timestamp, fields: { title: 'Pending' } });
+store.reject(store.next(), 400);
+store.enqueue({ kind: 'edit', taskId: id, time: timestamp, fields: { title: 'Older local edit', priority: 1 } });
+store.enqueue({ kind: 'add', taskId: 'independent', time: timestamp, fields: { title: 'Other' } });
+store.reject(store.next(), 422);
+store.retryFailed(store.failedDetails()[0], { title: 'Fixed', priority: 2, listId: null });
+assert.equal(store.visible().find(row => row.id === id).title, 'Fixed');
+assert.equal(store.pendingCount, 2);
+assert.equal(store.failedDetails()[0].taskId, 'independent');
+console.log('PASS: cross-platform backup, safe preview, partial failure isolation, recovery queue and targeted retry.');

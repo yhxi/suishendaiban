@@ -17,6 +17,7 @@ interface ReminderRecord {
   date: string;
   suspended?: boolean;
   pending?: boolean;
+  snoozeUntil?: number;
 }
 
 const REQUIRED_PERMISSIONS: Permissions[] = ['ohos.permission.READ_CALENDAR', 'ohos.permission.WRITE_CALENDAR'];
@@ -47,6 +48,23 @@ export class LocalReminders {
 
   timeFor(taskId: string): string {
     return this.records.find((item: ReminderRecord) => item.id === taskId)?.time ?? '';
+  }
+
+  snoozeFor(taskId: string): number {
+    const until = this.records.find((item: ReminderRecord) => item.id === taskId)?.snoozeUntil ?? 0;
+    return until > Date.now() ? until : 0;
+  }
+
+  snooze(taskId: string, title: string, dueDate: string, choice: number, now: number = Date.now()): Promise<void> {
+    return this.run(async () => {
+      const existing = this.records.find((item: ReminderRecord) => item.id === taskId);
+      if (!existing) { throw new Error('请先设置到点提醒。'); }
+      const evening = new Date(now);
+      evening.setHours(21, 0, 0, 0);
+      const until = choice === 0 ? now + 600000 : choice === 1 ? now + 3600000 : evening.getTime();
+      if (until <= Date.now()) { throw new Error('今晚 21:00 已过，请选择 10 分钟或 1 小时。'); }
+      await this.install({ id: taskId, title: title, date: dueDate, time: existing.time, snoozeUntil: until }, until, true);
+    });
   }
 
   taskIds(): string[] {
@@ -126,7 +144,7 @@ export class LocalReminders {
     const calendar = await this.openCalendar(explicit);
     if (!calendar) { throw new Error('系统中的随身待办日历已移除，请重新设置提醒。'); }
     this.save(this.records.filter((old: ReminderRecord) => old.id !== record.id).concat({
-      id: record.id, time: record.time, title: record.title, date: record.date, pending: true
+      id: record.id, time: record.time, title: record.title, date: record.date, snoozeUntil: record.snoozeUntil, pending: true
     }));
     try {
       const existing = await this.events(calendar, record.id);
@@ -168,10 +186,10 @@ export class LocalReminders {
     const existing = this.records.find((record: ReminderRecord) => record.id === taskId);
     if (!existing) { return; }
     if (!active || !dueDate) { await this.remove([taskId], true); return; }
-    const start = this.eventDate(dueDate, existing.time);
+    const start = existing.snoozeUntil ?? this.eventDate(dueDate, existing.time);
     if (start <= Date.now()) { await this.remove([taskId], true); return; }
     if (!existing.suspended && !existing.pending && existing.date === dueDate && existing.title === title) { return; }
-    await this.install({ id: taskId, title: title, date: dueDate, time: existing.time }, start, false);
+    await this.install({ id: taskId, title: title, date: dueDate, time: existing.time, snoozeUntil: existing.snoozeUntil }, start, false);
   }
 
   reconcile(taskId: string, title: string, dueDate: string | null, active: boolean): Promise<void> {
@@ -213,7 +231,7 @@ export class LocalReminders {
     }
     if (retain) {
       this.save(this.records.map((record: ReminderRecord) => taskIds.includes(record.id) ?
-        { id: record.id, time: record.time, title: record.title, date: record.date, suspended: true } : record));
+        { id: record.id, time: record.time, title: record.title, date: record.date, snoozeUntil: record.snoozeUntil, suspended: true } : record));
     } else {
       this.save(this.records.filter((item: ReminderRecord) => !taskIds.includes(item.id)));
     }

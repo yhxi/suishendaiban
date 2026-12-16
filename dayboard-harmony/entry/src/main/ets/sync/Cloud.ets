@@ -222,6 +222,10 @@ export class Cloud {
     return JSON.parse(await this.request('DELETE', '/v1/tasks/' + encodeURIComponent(id))) as Snapshot;
   }
 
+  async merge(tasks: Todo[]): Promise<Snapshot> {
+    return JSON.parse(await this.request('POST', '/v1/tasks/merge', JSON.stringify({ tasks: tasks }))) as Snapshot;
+  }
+
   async restore(id: string): Promise<Snapshot> {
     return JSON.parse(await this.request('POST', '/v1/tasks/' + encodeURIComponent(id) + '/restore')) as Snapshot;
   }

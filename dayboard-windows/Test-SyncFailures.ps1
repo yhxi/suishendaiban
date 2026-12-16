@@ -56,4 +56,11 @@ Assert ($null -ne $retry -and $retry.Visibility -eq 'Collapsed' -and -not $main.
 $script:syncState=@{pending=$pending}
 Set-MainSyncStatus 'fixture'
 Assert ($retry.Visibility -eq 'Visible' -and $main.FindName('MainSyncStatus').Text -match '2 项') 'Failed count/retry button not shown'
+$script:tasks=$local
+$replacement=[pscustomobject]@{id='a';title='repaired'}
+Repair-SyncOperation $pending[0] @{title='repaired';listId=$null} $replacement
+Assert ($script:syncState.pending.Count -eq 4) 'Later redundant edit was not folded'
+Assert ($script:syncState.pending[0].body.title -eq 'repaired' -and -not $script:syncState.pending[0].failedStatus) 'Repair did not amend selected row'
+Assert ($script:syncState.pending[1].failedStatus -eq 409) 'Repair changed another failure'
+Assert ($script:tasks[0].title -eq 'repaired') 'Repair did not update the local task'
 'PASS: FIFO isolation, dependency barriers, durable outcomes, overlay/deletes, explicit retry, auth/transient preservation, offscreen retry entry.'

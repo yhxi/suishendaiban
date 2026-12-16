@@ -3,6 +3,7 @@
         Title="设置" Width="400" SizeToContent="Height" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         Background="#F7F9F7" FontFamily="Microsoft YaHei UI" Foreground="#172C27">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="{Binding Source={x:Static SystemParameters.MaximizedPrimaryScreenHeight}}">
     <StackPanel Margin="24">
         <TextBlock Text="设置" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,14"/>
         <TextBlock Text="布局" FontWeight="SemiBold" Margin="0,0,0,8"/>
@@ -18,6 +19,13 @@
         <ComboBox x:Name="CloseBehavior" Margin="0,0,0,14" AutomationProperties.Name="关闭主窗口时">
             <ComboBoxItem Content="退出应用"/>
             <ComboBoxItem Content="关闭时隐藏到托盘"/>
+        </ComboBox>
+        <TextBlock Text="全局速记（应用运行时）" Margin="0,0,0,5"/>
+        <ComboBox x:Name="GlobalQuickHotkey" Margin="0,0,0,14" AutomationProperties.Name="全局速记快捷键">
+            <ComboBoxItem Content="关闭"/>
+            <ComboBoxItem Content="Ctrl+Alt+N"/>
+            <ComboBoxItem Content="Ctrl+Shift+N"/>
+            <ComboBoxItem Content="Alt+Shift+N"/>
         </ComboBox>
         <TextBlock Text="配色" Margin="0,0,0,5"/>
         <ComboBox x:Name="Theme" Margin="0,0,0,14" AutomationProperties.Name="配色">
@@ -38,6 +46,10 @@
         </WrapPanel>
         <Separator Margin="0,0,0,12"/>
         <Button x:Name="SettingsRecentlyDeleted" Content="最近删除" Margin="0,0,0,8" Padding="12,5" HorizontalAlignment="Left"/>
+        <WrapPanel Margin="0,0,0,8">
+            <Button x:Name="ExportTasksBackup" Content="导出待办备份" Padding="12,5" Margin="0,0,8,4"/>
+            <Button x:Name="ImportTasksBackup" Content="恢复待办备份" Padding="12,5" Margin="0,0,0,4"/>
+        </WrapPanel>
         <TextBlock Text="版本更新" FontWeight="SemiBold" Margin="0,0,0,6"/>
         <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
             <Button x:Name="CheckUpdate" Content="检查更新" Padding="12,5"/>
@@ -52,4 +64,5 @@
             <TextBlock x:Name="VersionLabel" VerticalAlignment="Center" Foreground="#586F65" FontSize="12"/>
         </DockPanel>
     </StackPanel>
+    </ScrollViewer>
 </Window>

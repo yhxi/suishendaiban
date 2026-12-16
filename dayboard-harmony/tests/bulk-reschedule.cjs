@@ -53,4 +53,8 @@ failRename=true;
 assert.throws(()=>store.bulkReschedule(['a','b'],'2026-12-22'));
 assert.equal(store.pendingCount,3);
 assert.equal(new TaskStore('/mock',account).visible().find(row=>row.id==='a').dueDate,date);
+failRename = false;
+assert.equal(store.bulkReschedule(['a','b'],null),2);
+assert.deepEqual(store.visible().slice(0,2).map(row=>[row.id,row.dueDate,row.repeat]),[['a',null,'none'],['b',null,'none']]);
+assert.equal(store.visible().find(row=>row.id==='done').dueDate,old);
 console.log('PASS: incomplete only, no system/no-op/duplicate rows, exact confirm, one atomic queue write, crash/reload ordering, unchanged recurrence.');

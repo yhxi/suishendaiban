@@ -6,7 +6,7 @@ export function validBulkDate(date: string): boolean {
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date;
 }
 
-export function bulkCandidates(tasks: Todo[], ids: string[], date: string): Todo[] {
+export function bulkCandidates(tasks: Todo[], ids: string[], date: string | null): Todo[] {
   const selected = new Set<string>(ids);
   return tasks.filter((task: Todo) => selected.has(task.id) && !task.completedAt && task.dueDate !== date);
 }

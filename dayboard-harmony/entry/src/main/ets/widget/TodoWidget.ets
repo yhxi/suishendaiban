@@ -6,16 +6,29 @@ class Snapshot {
   day: string = '';
   lines: string = '';
   total: number = 0;
+  pendingByDate: Record<string, number> = {};
 }
 
 export class TodoWidget {
   static onQuickEntry: (() => void) | null = null;
   private static quick: boolean = false;
+  private static overdue: boolean = false;
   private static last: string = '';
 
   static requestQuickEntry(): void {
     TodoWidget.quick = true;
+    TodoWidget.overdue = false;
     TodoWidget.onQuickEntry?.();
+  }
+  static requestOverdue(): void {
+    TodoWidget.overdue = true;
+    TodoWidget.quick = false;
+    TodoWidget.onQuickEntry?.();
+  }
+  static takeOverdue(): boolean {
+    const open = TodoWidget.overdue;
+    TodoWidget.overdue = false;
+    return open;
   }
   static takeQuickEntry(): boolean {
     const quick = TodoWidget.quick;
@@ -48,9 +61,20 @@ export class TodoWidget {
     const lines = snapshot.day === new Date().toDateString() && typeof snapshot.lines === 'string' ? snapshot.lines : '';
     const available = lines ? lines.split('\n') : [];
     const total = lines && Number.isInteger(snapshot.total) ? Math.max(available.length, snapshot.total) : available.length;
+    const now = new Date();
+    const today = now.getFullYear().toString() + '-' + (now.getMonth() + 1).toString().padStart(2, '0') +
+      '-' + now.getDate().toString().padStart(2, '0');
+    const counts = snapshot.pendingByDate ?? {};
+    let overdue = 0;
+    for (const day of Object.keys(counts)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < today && Number.isInteger(counts[day]) && counts[day] > 0) {
+        overdue += counts[day];
+      }
+    }
     return formBindingData.createFormBindingData({
       lines: available.slice(0, rows).join('\n'),
-      extra: Math.max(0, total - rows)
+      extra: Math.max(0, total - rows),
+      overdue: overdue
     });
   }
   static register(context: common.Context, id: string, rows: number = 3): void {
@@ -63,10 +87,11 @@ export class TodoWidget {
     if (!/^\d+$/.test(id)) { return; }
     try { fs.unlinkSync(TodoWidget.dir(context) + '/f-' + id); } catch (_) {}
   }
-  static update(context: common.Context, titles: string[]): void {
+  static update(context: common.Context, titles: string[], pendingDates: string[] = []): void {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
     snapshot.total = titles.length;
+    for (const day of pendingDates) { snapshot.pendingByDate[day] = (snapshot.pendingByDate[day] ?? 0) + 1; }
     snapshot.lines = titles.slice(0, 4).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
     const data = JSON.stringify(snapshot);
     if (TodoWidget.last === data) { return; }

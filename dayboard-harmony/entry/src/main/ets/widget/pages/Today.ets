@@ -1,5 +1,6 @@
 interface LaunchParams {
   quickTodo: boolean;
+  overdueTodo: boolean;
 }
 interface LaunchAction {
   action: string;
@@ -13,11 +14,13 @@ struct Today {
   @LocalStorageProp('lines') private lines: string = '';
   @LocalStorageProp('extra') private extra: number = 0;
 
-  private launch(quick: boolean): void {
+  @LocalStorageProp('overdue') private overdue: number = 0;
+
+  private launch(quick: boolean, overdue: boolean = false): void {
     const action: LaunchAction = {
       action: 'router',
       abilityName: 'EntryAbility',
-      params: { quickTodo: quick }
+      params: { quickTodo: quick, overdueTodo: overdue }
     };
     postCardAction(this, action);
   }
@@ -25,6 +28,10 @@ struct Today {
     Column({ space: 5 }) {
       Row() {
         Text('今日待办').fontSize(16).fontColor('#193A32').layoutWeight(1).onClick(() => this.launch(false));
+        if (this.overdue > 0) {
+          Text('逾期 ' + this.overdue.toString()).fontSize(11).fontColor('#8D382E').margin({ right: 3 })
+            .onClick(() => this.launch(false, true));
+        }
         if (this.extra > 0) {
           Text('+' + this.extra.toString()).fontSize(11).fontColor('#34564D')
             .margin({ right: 3 }).onClick(() => this.launch(false));

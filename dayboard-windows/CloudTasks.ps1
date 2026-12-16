@@ -238,6 +238,47 @@ function Merge-PendingSyncSnapshot($snapshot, [object[]]$pending, [object[]]$loc
     @{ tasks=$tasks; lists=$lists; supportsLists=$supports }
 }
 
+function Repair-SyncOperation($failed, $fields, $replacement) {
+    if (-not $script:syncState -or -not $failed.failedStatus -or -not @($script:syncState.pending |
+        Where-Object { [object]::ReferenceEquals($_, $failed) }).Count) { throw '此同步项已经变化，请重新打开。' }
+    $corrected = $false
+    $pending = @(
+        foreach ($op in $script:syncState.pending) {
+            if ([object]::ReferenceEquals($op, $failed)) {
+                $body = @{}
+                if ($op.body -is [Collections.IDictionary]) {
+                    foreach ($name in $op.body.Keys) { $body[$name] = $op.body[$name] }
+                } else {
+                    foreach ($property in $op.body.PSObject.Properties) { $body[$property.Name] = $property.Value }
+                }
+                if ($fields) { foreach ($name in $fields.Keys) { $body[$name] = $fields[$name] } }
+                New-SyncOperation $op.method $op.path $body
+                $corrected = $true
+            } elseif ($corrected -and $replacement -and $op.method -eq 'PATCH' -and $op.path -eq ('/v1/tasks/' + $replacement.id)) {
+                $body = @{}
+                if ($op.body -is [Collections.IDictionary]) {
+                    foreach ($name in $op.body.Keys) { if (-not $fields.ContainsKey($name)) { $body[$name] = $op.body[$name] } }
+                } else {
+                    foreach ($property in $op.body.PSObject.Properties) {
+                        if (-not $fields.ContainsKey($property.Name)) { $body[$property.Name] = $property.Value }
+                    }
+                }
+                if ($body.Count) { New-SyncOperation $op.method $op.path $body }
+            } else { $op }
+        }
+    )
+    $tasks = @(
+        foreach ($task in $script:tasks) {
+            if ($replacement -and $task.id -eq $replacement.id) { $replacement } else { $task }
+        }
+    )
+    Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$tasks; lists=$script:lists;
+        supportsLists=$script:supportsLists; pending=$pending; revision=$null }
+    $script:tasks = $tasks
+    Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传"
+    Request-MainSync
+}
+
 function Reset-SyncOperationFailures {
     if (-not @($script:syncState.pending | Where-Object { $_.failedStatus }).Count) { return }
     $pending=@(foreach ($op in $script:syncState.pending) {

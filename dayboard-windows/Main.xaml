@@ -80,7 +80,7 @@
                                     ToolTip="重试上传所有尚未上传的新增和修改"/>
                             <Button x:Name="DownloadCloudTasks" Content="从云端拉取" Style="{DynamicResource RailButton}"
                                     ToolTip="先上传本机待同步修改，再加载最新的云端待办"/>
-                            <Button x:Name="RetryFailedTasks" Content="重试失败项" Style="{DynamicResource RailButton}"
+                            <Button x:Name="RetryFailedTasks" Content="处理同步失败" Style="{DynamicResource RailButton}"
                                     Visibility="Collapsed" ToolTip="重新提交被服务端拒绝的修改，保留同一待办的修改顺序"/>
                             <Button x:Name="SyncReconnect" Content="重新登录" Style="{DynamicResource RailButton}" Visibility="Collapsed"/>
                             <Button x:Name="SyncRetry" Content="重试同步" Style="{DynamicResource RailButton}" Visibility="Collapsed"/>

@@ -41,13 +41,14 @@ assert.deepEqual(forms.map(x=>[x.name,x.defaultDimension]),[
 ]);
 assert.equal(forms.filter(x=>x.isDefault).length,1);
 storage.set('/mock/todo-widget/f-77',''); // Marker created by previous release.
-TodoWidget.update(ability.context,['First','Second','Third','Fourth','Fifth']);
+TodoWidget.update(ability.context,['First','Second','Third','Fourth','Fifth'],['2000-01-01','2000-01-02','2999-01-01']);
 const count = payload => payload.lines ? payload.lines.split('\n').length : 0;
 assert.equal(count(updates.get('77')),3);
 for (const [id,name,rows] of [['78','today_todo_2',2],['79','today_todo',3],['80','today_todo_4',4]]) {
   const payload = add(id,name);
   assert.equal(count(payload),rows);
   assert.equal(payload.extra,5-rows);
+  assert.equal(payload.overdue,2);
   ability.onUpdateForm(id);
   assert.deepEqual(updates.get(id),payload);
 }
@@ -63,4 +64,8 @@ assert.equal(count(updates.get('80')),0);
 assert.equal(updates.get('80').extra,0);
 storage.set('/mock/todo-widget/snapshot.json',JSON.stringify({day:'old',lines:'stale',total:4}));
 assert.equal(count(add('81','today_todo_4')),0);
+assert.equal(add('81','today_todo_4').overdue,0);
+TodoWidget.requestOverdue();
+assert.equal(TodoWidget.takeOverdue(),true);
+assert.equal(TodoWidget.takeOverdue(),false);
 console.log('Widget sizes, legacy migration, overflow and per-instance update passed');

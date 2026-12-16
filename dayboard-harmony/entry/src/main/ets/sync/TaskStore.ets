@@ -5,12 +5,13 @@ import { Snapshot, Todo, TaskFields, TodoList } from './Cloud';
 import { bulkCandidates, validBulkDate } from './BulkReschedule';
 
 export interface PendingChange {
-  kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore';
+  kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore' | 'list-add' | 'import';
   taskId: string;
   time: string;
   fields: TaskFields;
   completed?: boolean;
   restored?: Todo;
+  imported?: Todo[];
   rejectionStatus?: number;
 }
 
@@ -66,7 +67,16 @@ export class TaskStore {
     }
   }
 
-  get lists(): TodoList[] { return this.document.lists ?? []; }
+  get lists(): TodoList[] {
+    const lists = new Map<string, TodoList>();
+    (this.document.lists ?? []).forEach((list: TodoList) => { lists.set(list.id, list); });
+    for (const change of this.document.pending) {
+      if (change.kind === 'list-add' && !lists.has(change.taskId)) {
+        lists.set(change.taskId, { id: change.taskId, name: change.fields.title ?? '' });
+      }
+    }
+    return Array.from(lists.values());
+  }
 
   get listSupport(): boolean { return Array.isArray(this.document.lists); }
 
@@ -101,9 +111,12 @@ export class TaskStore {
   next(): PendingChange | undefined {
     const blocked = new Set<string>();
     for (const change of this.document.pending) {
-      if (change.rejectionStatus !== undefined) {
-        blocked.add(change.taskId);
-      } else if (!blocked.has(change.taskId)) {
+      const targets = change.imported?.map((task: Todo) => task.id) ?? [change.taskId];
+      const listIds = change.imported?.map((task: Todo) => task.listId ?? '') ?? [change.fields.listId ?? ''];
+      if (change.rejectionStatus !== undefined || targets.some((id: string) => blocked.has(id)) ||
+        listIds.some((id: string) => !!id && blocked.has(id))) {
+        targets.forEach((id: string) => { blocked.add(id); });
+      } else {
         return change;
       }
     }
@@ -116,35 +129,72 @@ export class TaskStore {
     }
     const rejected: PendingChange = {
       kind: change.kind, taskId: change.taskId, time: change.time, fields: change.fields,
-      completed: change.completed, restored: change.restored, rejectionStatus: status
+      completed: change.completed, restored: change.restored, imported: change.imported, rejectionStatus: status
     };
     const pending = this.document.pending.map((item: PendingChange) => item === change ? rejected : item);
     this.persist(this.document.tasks, pending);
   }
 
-  retryFailed(): void {
-    const pending = this.document.pending.map((change: PendingChange): PendingChange => {
-      if (change.rejectionStatus === undefined) { return change; }
-      return {
-        kind: change.kind, taskId: change.taskId, time: change.time, fields: change.fields,
-        completed: change.completed, restored: change.restored
-      };
-    });
-    this.persist(this.document.tasks, pending);
+  retryFailed(failure?: FailedTaskChange, fields?: TaskFields): void {
+    let changed = false;
+    const pending: PendingChange[] = [];
+    for (const change of this.document.pending) {
+      if (changed && failure && fields && change.taskId === failure.taskId && change.kind === 'edit') {
+        const old = change.fields;
+        const remaining: TaskFields = {
+          title: fields.title === undefined ? old.title : undefined,
+          notes: fields.notes === undefined ? old.notes : undefined,
+          dueDate: fields.dueDate === undefined ? old.dueDate : undefined,
+          priority: fields.priority === undefined ? old.priority : undefined,
+          repeat: fields.repeat === undefined ? old.repeat : undefined,
+          listId: fields.listId === undefined ? old.listId : undefined
+        };
+        if (remaining.title !== undefined || remaining.notes !== undefined || remaining.dueDate !== undefined ||
+          remaining.priority !== undefined || remaining.repeat !== undefined || remaining.listId !== undefined) {
+          pending.push({ kind: change.kind, taskId: change.taskId, time: change.time, fields: remaining });
+        }
+        continue;
+      }
+      if (change.rejectionStatus !== undefined && (!failure || (!changed && change.taskId === failure.taskId &&
+        change.kind === failure.kind && change.time === failure.time))) {
+        changed = true;
+        pending.push({
+          kind: change.kind, taskId: change.taskId, time: change.time, fields: fields ?? change.fields,
+          completed: change.completed, restored: change.restored, imported: change.imported
+        });
+      } else {
+        pending.push(change);
+      }
+    }
+    if (!changed && failure) { throw new Error('此同步项已经变化，请重新打开。'); }
+    if (changed) { this.persist(this.document.tasks, pending); }
   }
 
   enqueue(change: PendingChange): void {
     this.persist(this.document.tasks, this.document.pending.concat(change));
   }
 
-  bulkReschedule(confirmedIds: string[], dueDate: string): number {
-    if (!validBulkDate(dueDate) || confirmedIds.length === 0) { return 0; }
+  importBackup(lists: TodoList[], tasks: Todo[]): void {
+    const time = new Date().toISOString();
+    const pending = this.document.pending.slice();
+    lists.forEach((list: TodoList) => {
+      pending.push({ kind: 'list-add', taskId: list.id, time: time, fields: { title: list.name } });
+    });
+    for (let index = 0; index < tasks.length; index += 40) {
+      const batch = tasks.slice(index, index + 40);
+      pending.push({ kind: 'import', taskId: batch[0].id, time: time, fields: {}, imported: batch });
+    }
+    this.persist(this.document.tasks, pending);
+  }
+
+  bulkReschedule(confirmedIds: string[], dueDate: string | null): number {
+    if ((dueDate !== null && !validBulkDate(dueDate)) || confirmedIds.length === 0) { return 0; }
     const rows = bulkCandidates(this.visible(), confirmedIds, dueDate);
     // An intervening completion/deletion/no-op requires confirmation again, never a partial local write.
     if (rows.length !== confirmedIds.length) { return 0; }
     const time = new Date().toISOString();
     const changes = rows.map((task: Todo): PendingChange => ({
-      kind: 'edit', taskId: task.id, time: time, fields: { dueDate: dueDate }
+      kind: 'edit', taskId: task.id, time: time, fields: dueDate === null && task.repeat && task.repeat !== 'none' ? { dueDate: null, repeat: 'none' } : { dueDate: dueDate }
     }));
     this.persist(this.document.tasks, this.document.pending.concat(changes));
     return changes.length;
@@ -223,6 +273,13 @@ export class TaskStore {
       tasks.set(task.id, task);
     }
     for (const change of this.document.pending) {
+      if (change.kind === 'list-add') { continue; }
+      if (change.kind === 'import') {
+        (change.imported ?? []).forEach((task: Todo) => {
+          if (!tasks.has(task.id)) { tasks.set(task.id, task); }
+        });
+        continue;
+      }
       if (change.kind === 'remove') {
         tasks.delete(change.taskId);
         continue;
