@@ -1,4 +1,4 @@
-import { dateKey, fromDateKey } from '../pages/TaskViews';
+import { dateKey, fromDateKey, TaskDay } from '../pages/TaskViews';
 
 export interface SharedCalendarEvent {
   id: string;
@@ -91,6 +91,38 @@ export function eventTimeLabel(event: SharedCalendarEvent, day: string): string 
   const a = dateKey(start) < day ? '00:00' : hourMinute(start);
   const b = dateKey(end) > day ? '24:00' : hourMinute(end);
   return a + '–' + b;
+}
+
+export interface BrowseDay extends TaskDay {
+  events: SharedCalendarEvent[];
+}
+
+export function browseCalendarDays(days: TaskDay[], events: SharedCalendarEvent[], today: string,
+  query: string): BrowseDay[] {
+  const byDay = new Map<string, BrowseDay>();
+  for (const day of days) {
+    byDay.set(day.key, { key: day.key, tasks: day.tasks, completed: day.completed, events: [] });
+  }
+  const range = calendarWindow(fromDateKey(today));
+  const keyword = query.trim().toLowerCase();
+  for (const event of events) {
+    if (keyword && !event.title.toLowerCase().includes(keyword)) { continue; }
+    const starts = event.allDayStart ?? dateKey(new Date(event.startMs));
+    const ends = event.allDayEnd ?? dateKey(new Date(event.endMs - 1));
+    const date = fromDateKey(starts > dateKey(new Date(range.start)) ? starts : dateKey(new Date(range.start)));
+    for (; date.getTime() < range.end; date.setDate(date.getDate() + 1)) {
+      const key = dateKey(date);
+      if (event.allDayEnd ? key >= ends : key > ends) { break; }
+      let day = byDay.get(key);
+      if (!day) {
+        day = { key: key, tasks: [], completed: 0, events: [] };
+        byDay.set(key, day);
+      }
+      day.events.push(event);
+    }
+  }
+  return Array.from(byDay.values()).sort((a: BrowseDay, b: BrowseDay) =>
+    a.key === '~' ? 1 : b.key === '~' ? -1 : a.key.localeCompare(b.key));
 }
 
 function hourMinute(date: Date): string {

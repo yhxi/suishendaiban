@@ -36,6 +36,8 @@ function Get-PhoneCalendarDay([object[]]$events, [datetime]$day) {
 function Reset-PhoneCalendar {
     $script:phoneCalendarGeneration++
     $script:phoneCalendarEvents=@()
+    $script:phoneCalendarContentKey=''
+    $script:phoneCalendarRevision++
     $script:phoneCalendarStatus=''
     $script:phoneCalendarNextCheck=[datetime]::MinValue
 }
@@ -62,9 +64,17 @@ function Update-PhoneCalendarSync {
             $result=$worker.engine.EndInvoke($worker.call)
             if ($worker.generation -eq $script:phoneCalendarGeneration) {
                 if ($result.Count -ne 1 -or $worker.engine.HadErrors) { throw 'Calendar GET failed' }
-                $script:phoneCalendarEvents=@($result[0].events)
+                $events=@($result[0].events)
+                $contentKey=ConvertTo-Json -InputObject $events -Depth 3 -Compress
+                $changed=$contentKey -cne $script:phoneCalendarContentKey
+                $script:phoneCalendarEvents=$events
+                $script:phoneCalendarContentKey=$contentKey
                 $script:phoneCalendarStatus=''
                 Update-PhoneCalendarView
+                if ($changed) {
+                    $script:phoneCalendarRevision++
+                    if ($script:filter -eq 'BrowseFilter') { Refresh-Views }
+                }
             }
         } catch {
             if ($worker.generation -eq $script:phoneCalendarGeneration) {
@@ -73,7 +83,7 @@ function Update-PhoneCalendarSync {
             }
         } finally { $worker.engine.Dispose() }
     }
-    if ($script:smokeMode -or $script:filter -ne 'CalendarFilter' -or -not $script:account -or
+    if ($script:smokeMode -or $script:filter -notin @('CalendarFilter','BrowseFilter') -or -not $script:account -or
         $script:phoneCalendarWorker -or [datetime]::UtcNow -lt $script:phoneCalendarNextCheck) { return }
     $script:phoneCalendarNextCheck=[datetime]::UtcNow.AddSeconds(60)
     $engine=$null
@@ -116,4 +126,24 @@ function Initialize-PhoneCalendar($window) {
         }
     })
     $script:phoneCalendarTimer.Start()
+}
+
+function Get-PhoneCalendarBrowseDays([object[]]$events, [datetime]$today, [string]$query) {
+    $days=@{}
+    $first=$today.Date.AddDays(-7)
+    $last=$today.Date.AddDays(60)
+    $culture=[Globalization.CultureInfo]::InvariantCulture
+    foreach ($event in $events) {
+        if ($query -and $event.title.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $start=if ($event.start.Date -gt $first) { $event.start.Date } else { $first }
+        $end=if ($event.end.Date -lt $last) { $event.end.Date } else { $last }
+        for ($date=$start; $date -le $end; $date=$date.AddDays(1)) {
+            $entry=Get-PhoneCalendarDay @($event) $date
+            if (-not $entry) { continue }
+            $key=$date.ToString('yyyy-MM-dd', $culture)
+            if (-not $days.ContainsKey($key)) { $days[$key]=[Collections.Generic.List[string]]::new() }
+            $days[$key].Add($entry)
+        }
+    }
+    $days
 }

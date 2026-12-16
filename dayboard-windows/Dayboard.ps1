@@ -1103,10 +1103,10 @@ function Refresh-Views {
     if ($query) { $main.FindName('ViewTitle').Text = '搜索结果' }
     $visible = @($visibleTasks | Where-Object { $null -ne $_ })
     if ($browseOpen) {
-        $browseKey = "$($script:browseCards)|$($script:browseKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+        $browseKey = "$($script:browseCards)|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
         if ($main.FindName('BrowseRows').Tag -cne $browseKey) {
             Show-BrowseTasks $visible
-            $main.FindName('BrowseRows').Tag = "$($script:browseCards)|$($script:browseKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+            $main.FindName('BrowseRows').Tag = "$($script:browseCards)|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
         }
     }
     else { Add-TaskRows ($main.FindName('TaskRows')) $visible $false }
@@ -1134,7 +1134,7 @@ function Get-BrowseDateLabel([string]$key) {
     $date.ToString('yyyy年M月d日 · ddd', [Globalization.CultureInfo]::GetCultureInfo('zh-CN'))
 }
 
-function Add-BrowseGroup($panel, [string]$key, [object[]]$items, [bool]$card) {
+function Add-BrowseGroup($panel, [string]$key, [object[]]$items, [bool]$card, [string[]]$events = @()) {
     $body = [Windows.Controls.StackPanel]::new()
     $section = [Windows.Controls.Border]::new()
     $section.Child = $body
@@ -1168,9 +1168,26 @@ function Add-BrowseGroup($panel, [string]$key, [object[]]$items, [bool]$card) {
         $progress.Foreground = New-Brush '#17604E'
         [void]$body.Children.Add($progress)
     }
-    $rows = [Windows.Controls.StackPanel]::new()
-    Add-TaskRows $rows $items $false
-    [void]$body.Children.Add($rows)
+    if ($items.Count -or -not $events.Count) {
+        $rows = [Windows.Controls.StackPanel]::new()
+        Add-TaskRows $rows $items $false
+        [void]$body.Children.Add($rows)
+    }
+    if ($events.Count) {
+        $eventHeading = [Windows.Controls.TextBlock]::new()
+        $eventHeading.Text = "手机系统日程 · $($events.Count)"
+        $eventHeading.FontWeight = 'SemiBold'
+        $eventHeading.Margin = [Windows.Thickness]::new(4, 8, 4, 6)
+        [void]$body.Children.Add($eventHeading)
+        foreach ($event in $events) {
+            $entry = [Windows.Controls.TextBlock]::new()
+            $entry.Text = $event
+            $entry.TextWrapping = 'Wrap'
+            $entry.Margin = [Windows.Thickness]::new(6, 3, 4, 4)
+            $entry.Foreground = New-Brush '#365D50'
+            [void]$body.Children.Add($entry)
+        }
+    }
     [void]$panel.Children.Add($section)
 }
 
@@ -1181,6 +1198,10 @@ function Show-BrowseTasks([object[]]$items) {
         $key = if ($task.dueDate) { [string]$task.dueDate } else { '~' }
         if (-not $groups.ContainsKey($key)) { $groups[$key] = [Collections.Generic.List[object]]::new() }
         $groups[$key].Add($task)
+    }
+    $events = Get-PhoneCalendarBrowseDays $script:phoneCalendarEvents ([DateTime]::Today) $searchBox.Text.Trim()
+    foreach ($key in $events.Keys) {
+        if (-not $groups.ContainsKey($key)) { $groups[$key] = [Collections.Generic.List[object]]::new() }
     }
     $script:browseKeys = @($groups.Keys | Where-Object { $_ -ne '~' } | Sort-Object)
     if ($groups.ContainsKey('~')) { $script:browseKeys += '~' }
@@ -1194,10 +1215,15 @@ function Show-BrowseTasks([object[]]$items) {
     $main.FindName('BrowseList').FontWeight = if ($cards) { 'Normal' } else { 'SemiBold' }
     $panel = $main.FindName('BrowseRows')
     $panel.Children.Clear()
-    if ($cards) { Add-BrowseGroup $panel $script:browseKey ($groups[$script:browseKey].ToArray()) $true }
+    if ($cards) {
+        $key = $script:browseKey
+        Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $true $events[$key]
+    }
     else {
         foreach ($key in $script:browseKeys) {
-            if ($groups[$key].Count -gt 0) { Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $false }
+            if ($groups[$key].Count -gt 0 -or $events.ContainsKey($key)) {
+                Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $false $events[$key]
+            }
         }
         if (-not $panel.Children.Count) { Add-TaskRows $panel @() $false }
     }
