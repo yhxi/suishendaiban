@@ -1,11 +1,11 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const ts = require(path.resolve(process.argv[2]));
 const files = new Map();
 const modules = {
-  '@kit.ArkTS': { util: { TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } } } },
+  '@kit.ArkTS': { util: { generateRandomUUID: randomUUID, TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } } } },
   '@kit.CryptoArchitectureKit': { cryptoFramework: { createMd() {
     const hash = createHash('sha256');
     return { updateSync: ({data}) => hash.update(data), digestSync: () => ({data: hash.digest()}) };
@@ -54,10 +54,16 @@ store = new TaskStore('/mock', account);
 assert.equal(store.visible()[0].title, task.title);
 assert.equal(store.lists[0].name, list.name);
 assert.equal(store.next().kind, 'list-add');
-assert.deepEqual(store.backupReceiptRows(null).map(row => row.status), ['待上传','待上传']);
+const firstBatch = store.backupBatches()[0].id;
+const offlineRepeat = planBackup(backup, store.visible(), store.lists);
+store.importBackup(offlineRepeat.lists, offlineRepeat.tasks, offlineRepeat.skipped);
+store = new TaskStore('/mock', account);
+assert.equal(store.backupBatches().length, 2);
+assert.equal(store.backupReceiptRows(null)[0].status, '跳过重复');
+assert.deepEqual(store.backupReceiptRows(null, firstBatch).map(row => row.status), ['待上传','待上传']);
 store.reject(store.next(), 409);
 assert.equal(store.next(), undefined);
-assert.deepEqual(store.backupReceiptRows(null).map(row => row.status), ['同步失败','同步失败']);
+assert.deepEqual(store.backupReceiptRows(null, firstBatch).map(row => row.status), ['同步失败','同步失败']);
 store.retryFailed(store.failedDetails()[0]);
 assert.equal(store.next().kind, 'list-add');
 store.accept({ revision: 1, tasks: [], lists: plan.lists }, store.next());
@@ -65,8 +71,8 @@ assert.equal(store.next().kind, 'import');
 store.accept({ revision: 2, tasks: plan.tasks, lists: plan.lists }, store.next());
 assert.equal(store.pendingCount, 0);
 assert.equal(store.visible().length, 1);
-assert.deepEqual(store.backupReceiptRows(null).map(row => row.status), ['云端已接收','云端已接收']);
-assert.deepEqual(store.backupReceiptRows({ revision: 2, windows: { revision: 2 } }).map(row => row.status),
+assert.deepEqual(store.backupReceiptRows(null, firstBatch).map(row => row.status), ['云端已接收','云端已接收']);
+assert.deepEqual(store.backupReceiptRows({ revision: 2, windows: { revision: 2 } }, firstBatch).map(row => row.status),
   ['Windows 已确认','Windows 已确认']);
 const repeated = planBackup(backup, store.visible(), store.lists);
 store.importBackup(repeated.lists,repeated.tasks,repeated.skipped);
@@ -94,4 +100,16 @@ assert.equal(missing.missingList,true);
 repair.retryWithoutList(missing);
 assert.equal(repair.next().fields.listId,null);
 assert.equal(repair.next().fields.title,'Keep title');
+const conflicts = new TaskStore('/mock3', account);
+conflicts.accept({revision:1,tasks:[task],lists:[list]});
+conflicts.enqueue({kind:'edit',taskId:id,time:timestamp,fields:{dueDate:null,notes:'local',title:'New title'}});
+assert.deepEqual(conflicts.next().base,{ dueDate:'2026-12-30',notes:'Details' });
+conflicts.reject(conflicts.next(),409,'',{ dueDate:'2026-12-29',notes:'remote' });
+conflicts.retryFailed();
+assert.equal(conflicts.next(),undefined);
+conflicts.resolveConflict(conflicts.failedDetails()[0],false);
+assert.equal(conflicts.next().fields.title,'New title');
+assert.equal(conflicts.next().fields.notes,'remote');
+assert.equal(conflicts.next().fields.dueDate,'2026-12-29');
+assert.equal(conflicts.next().base.notes,'remote');
 console.log('PASS: cross-platform backup, safe preview, partial failure isolation, recovery queue and targeted retry.');

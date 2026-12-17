@@ -20,9 +20,10 @@ def now():
 
 
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, conflicts=None):
         super().__init__(message)
         self.status = status
+        self.conflicts = conflicts
 
 
 def task_id(value):
@@ -394,6 +395,12 @@ class Workspace:
 
     def patch(self, identifier, body):
         data = fields(body)
+        base = body.get("base")
+        if base is not None:
+            if (not isinstance(base, dict) or not set(base) <= {"dueDate", "notes"}
+                    or not set(base) <= set(data)):
+                raise ApiError("400 Bad Request", "待办编辑基线无效。")
+            base = fields(base)
         if not data:
             raise ApiError("400 Bad Request", "没有可保存的修改。")
         with self.transaction(write=True) as db:
@@ -403,6 +410,10 @@ class Workspace:
             if db.execute("SELECT 1 FROM deleted_tasks WHERE id = ?", (identifier,)).fetchone():
                 # Acknowledge queued edits from older clients without resurrecting deleted tasks.
                 return self.snapshot(db, include_tasks=True)
+            conflicts = {key: current[key] for key, original in (base or {}).items()
+                         if current[key] != original and current[key] != data[key]}
+            if conflicts:
+                raise ApiError("409 Conflict", "待办已在另一端修改，请选择保留的内容。", conflicts)
             title = data.get("title", current["title"])
             due_date = data.get("dueDate", current["dueDate"])
             done = data.get("completed", current["completedAt"] is not None)
@@ -648,7 +659,7 @@ def create_application(path=None, token_hash=None):
                 elif re.fullmatch(r"/v1/tasks/[^/]+/restore", path) and method == "POST":
                     result = workspace.set_deleted(path.split("/")[3], deleted=False)
                 elif path.startswith("/v1/tasks/") and method == "PATCH":
-                    result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ))
+                    result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ, limit=16384))
                 elif path == "/v1/lists" and method == "POST":
                     body = read_body(environ)
                     result = workspace.mutate_list(body.get("id"), method, body)
@@ -672,6 +683,8 @@ def create_application(path=None, token_hash=None):
                     raise ApiError("404 Not Found", "接口不存在。")
         except ApiError as error:
             status, result = error.status, {"message": str(error)}
+            if error.conflicts:
+                result["conflicts"] = error.conflicts
         except sqlite3.OperationalError:
             status, result = "503 Service Unavailable", {"message": "存储暂时不可用。"}
         data = json.dumps(result, ensure_ascii=False).encode("utf-8")

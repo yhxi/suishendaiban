@@ -115,17 +115,31 @@ export async function clearSession(): Promise<void> {
   await asset.remove(sessionQuery());
 }
 
-interface RejectionBody {
-  message?: string;
+export interface EditBasis {
+  dueDate?: string | null;
+  notes?: string;
 }
 
-function rejectionMessage(body: string | null | undefined): string {
-  if (!body) { return ''; }
+interface EditRequest extends TaskFields {
+  base?: EditBasis;
+}
+
+interface RejectionBody {
+  message?: string;
+  conflicts?: EditBasis;
+}
+
+function rejectionDetails(body: string | null | undefined): RejectionBody {
+  if (!body) { return {}; }
   try {
     const value = JSON.parse(body) as RejectionBody;
-    return typeof value?.message === 'string' ? value.message : '';
+    if (typeof value?.message !== 'string') { return {}; }
+    const conflicts = value.conflicts;
+    return { message: value.message, conflicts: conflicts &&
+      (conflicts.dueDate === null || typeof conflicts.dueDate === 'string' || typeof conflicts.notes === 'string') ?
+      { dueDate: conflicts.dueDate, notes: conflicts.notes } : undefined };
   } catch (_) {
-    return '';
+    return {};
   }
 }
 
@@ -145,12 +159,14 @@ export class CloudHttpError extends Error {
   readonly reportedByService: boolean;
 
   readonly field: string;
+  readonly conflicts?: EditBasis;
 
-  constructor(status: number, reportedByService: boolean, field: string = '') {
+  constructor(status: number, reportedByService: boolean, field: string = '', conflicts?: EditBasis) {
     super('HTTP ' + status.toString());
     this.status = status;
     this.reportedByService = reportedByService;
     this.field = field;
+    this.conflicts = conflicts;
   }
 }
 
@@ -189,8 +205,9 @@ export class Cloud {
       }
       const json = response.toString();
       if (response.statusCode !== 200 || !json) {
-        const reason = rejectionMessage(json);
-        throw new CloudHttpError(response.statusCode, !!reason, rejectionField(reason));
+        const reason = rejectionDetails(json);
+        throw new CloudHttpError(response.statusCode, !!reason.message, rejectionField(reason.message ?? ''),
+          response.statusCode === 409 ? reason.conflicts : undefined);
       }
       return json;
     } finally {
@@ -224,8 +241,10 @@ export class Cloud {
     return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
   }
 
-  async edit(id: string, changes: TaskFields): Promise<Snapshot> {
-    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(changes))) as Snapshot;
+  async edit(id: string, changes: TaskFields, base?: EditBasis): Promise<Snapshot> {
+    const body: EditRequest = { title: changes.title, notes: changes.notes, dueDate: changes.dueDate,
+      listId: changes.listId, repeat: changes.repeat, priority: changes.priority, base: base };
+    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
   }
 
   async toggle(id: string, completed: boolean): Promise<Snapshot> {

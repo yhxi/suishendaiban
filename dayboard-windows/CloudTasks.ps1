@@ -55,6 +55,7 @@ function Invoke-CloudTasks($key, [string]$method, [string]$path, [hashtable]$bod
     try { Invoke-RestMethod @parameters }
     catch {
         $status = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+        $responseBody = $_.ErrorDetails.Message
         $message = switch ($status) {
             401 { '用户名或密码不正确，或登录已失效。' }
             409 { '云端账号或工作区存在冲突。' }
@@ -65,8 +66,9 @@ function Invoke-CloudTasks($key, [string]$method, [string]$path, [hashtable]$bod
         $error.Data['httpStatus'] = $status
         if ($status -in @(400,404,409,413,422)) {
             try {
-                $body = $_.ErrorDetails.Message | ConvertFrom-Json
-                $error.Data['field'] = Get-SyncRejectionField ([string]$body.message)
+                $details = $responseBody | ConvertFrom-Json
+                $error.Data['field'] = Get-SyncRejectionField ([string]$details.message)
+                if ($status -eq 409 -and $details.conflicts) { $error.Data['conflicts'] = $details.conflicts }
             } catch {}
         }
         throw $error
@@ -102,6 +104,7 @@ function Disconnect-CloudAccount {
 function Write-MainSyncState($state) {
     if (-not $state.ContainsKey('recentlyDeleted')) { $state.recentlyDeleted=@(Get-RecentDeleted $script:recentlyDeleted) }
     if (-not $state.ContainsKey('backupReceipt')) { $state.backupReceipt = $script:backupReceipt }
+    if (-not $state.ContainsKey('backupHistory')) { $state.backupHistory = $script:backupHistory }
     Write-Json $script:syncPath $state
     $script:syncState = $state
 }
@@ -127,6 +130,7 @@ function Open-TaskProfile([string]$path) {
     $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists
     $script:backupReceipt = $state.backupReceipt
+    $script:backupHistory = @($state.backupHistory | Where-Object { $_ })
     $script:backupCloudSnapshot = $null
     $script:backupCloudSeen = $null
     if ($state) {
@@ -138,7 +142,9 @@ function Open-TaskProfile([string]$path) {
         $script:lists = @($local.lists | Where-Object { $_ })
         $script:recentlyDeleted = @(Get-RecentDeleted $local.recentlyDeleted)
         $script:backupReceipt = $local.backupReceipt
+        $script:backupHistory = @($local.backupHistory | Where-Object { $_ })
     }
+    if (-not $script:backupHistory.Count -and $script:backupReceipt) { $script:backupHistory = @($script:backupReceipt) }
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
     $script:syncOverlayRevision = $null
@@ -233,6 +239,9 @@ function Merge-SyncQueueResult([object[]]$pending, [object[]]$batch, $result) {
         $copy=$op.PSObject.Copy()
         $copy | Add-Member -NotePropertyName failedStatus -NotePropertyValue ([int]$changes[$i].status) -Force
         $copy | Add-Member -NotePropertyName failedField -NotePropertyValue ([string]$changes[$i].field) -Force
+        if ($changes[$i].conflicts) {
+            $copy | Add-Member -NotePropertyName conflicts -NotePropertyValue $changes[$i].conflicts -Force
+        }
         $copy
     }
 }
@@ -262,7 +271,7 @@ function Merge-PendingSyncSnapshot($snapshot, [object[]]$pending, [object[]]$loc
     @{ tasks=$tasks; lists=$lists; supportsLists=$supports }
 }
 
-function Repair-SyncOperation($failed, $fields, $replacement) {
+function Repair-SyncOperation($failed, $fields, $replacement, [switch]$KeepLaterEdits) {
     if (-not $script:syncState -or -not $failed.failedStatus -or -not @($script:syncState.pending |
         Where-Object { [object]::ReferenceEquals($_, $failed) }).Count) { throw '此同步项已经变化，请重新打开。' }
     $corrected = $false
@@ -278,7 +287,7 @@ function Repair-SyncOperation($failed, $fields, $replacement) {
                 if ($fields) { foreach ($name in $fields.Keys) { $body[$name] = $fields[$name] } }
                 New-SyncOperation $op.method $op.path $body
                 $corrected = $true
-            } elseif ($corrected -and $replacement -and $op.method -eq 'PATCH' -and $op.path -eq ('/v1/tasks/' + $replacement.id)) {
+            } elseif ($corrected -and $replacement -and -not $KeepLaterEdits -and $op.method -eq 'PATCH' -and $op.path -eq ('/v1/tasks/' + $replacement.id)) {
                 $body = @{}
                 if ($op.body -is [Collections.IDictionary]) {
                     foreach ($name in $op.body.Keys) { if (-not $fields.ContainsKey($name)) { $body[$name] = $op.body[$name] } }
@@ -286,6 +295,13 @@ function Repair-SyncOperation($failed, $fields, $replacement) {
                     foreach ($property in $op.body.PSObject.Properties) {
                         if (-not $fields.ContainsKey($property.Name)) { $body[$property.Name] = $property.Value }
                     }
+                }
+                if ($body.base) {
+                    $basis = @{}
+                    foreach ($key in @('dueDate','notes')) {
+                        if (-not $fields.ContainsKey($key) -and (Test-OperationField $body.base $key)) { $basis[$key] = $body.base.$key }
+                    }
+                    if ($basis.Count) { $body.base = $basis } else { $body.Remove('base') }
                 }
                 if ($body.Count) { New-SyncOperation $op.method $op.path $body }
             } else { $op }
@@ -303,10 +319,15 @@ function Repair-SyncOperation($failed, $fields, $replacement) {
     Request-MainSync
 }
 
+function Test-OperationField($body, [string]$key) {
+    if ($body -is [Collections.IDictionary]) { return $body.Contains($key) }
+    return $null -ne $body.PSObject.Properties[$key]
+}
+
 function Reset-SyncOperationFailures {
     if (-not @($script:syncState.pending | Where-Object { $_.failedStatus }).Count) { return }
     $pending=@(foreach ($op in $script:syncState.pending) {
-        if (-not $op.failedStatus) { $op; continue }
+        if (-not $op.failedStatus -or $op.conflicts) { $op; continue }
         [pscustomobject]@{method=$op.method;path=$op.path;body=$op.body}
     })
     Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$script:tasks; lists=$script:lists; supportsLists=$script:supportsLists; pending=$pending; revision=$null }
@@ -334,7 +355,7 @@ function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$le
             } catch {
                 $status=[int]$_.Exception.Data['httpStatus']
                 if ($status -notin @(400,404,409,413,422)) { throw }
-                $result.outcomes+=@{index=$i;status=$status;field=[string]$_.Exception.Data['field']}
+                $result.outcomes+=@{index=$i;status=$status;field=[string]$_.Exception.Data['field'];conflicts=$_.Exception.Data['conflicts']}
                 foreach ($key in $keys.targets) { $blocked[$key]=$true }
             }
         }

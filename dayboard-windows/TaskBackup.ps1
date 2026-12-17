@@ -147,8 +147,8 @@ function Import-TaskBackup($owner) {
     } catch { [void][Windows.MessageBox]::Show($owner,('恢复未完成。' + $_.Exception.Message),'随身待办') }
 }
 
-function Get-TaskBackupReceiptRows {
-    if (-not $script:backupReceipt) { return }
+function Get-TaskBackupReceiptRows($receipt = $script:backupReceipt) {
+    if (-not $receipt) { return }
     $queued = @{}
     $rejected = @{}
     foreach ($operation in @($script:syncState.pending | Where-Object { $_ })) {
@@ -169,7 +169,7 @@ function Get-TaskBackupReceiptRows {
     $seen = $script:backupCloudSeen
     $peer = $snapshot -and $seen -and $seen.revision -eq $snapshot.revision -and
         $null -ne $seen.harmony -and $seen.harmony.revision -eq $snapshot.revision
-    foreach ($row in $script:backupReceipt.rows) {
+    foreach ($row in $receipt.rows) {
         $key = $row.kind + ':' + $row.id
         $dependency = 'list:' + $row.listId
         $note = ''
@@ -195,8 +195,9 @@ function Get-TaskBackupReceiptRows {
 
 function Update-TaskBackupReceiptView($window) {
     $view = $window.Tag
-    if ($view.receipt -ne $script:backupReceipt) { $window.Close(); return }
-    $rows = @(Get-TaskBackupReceiptRows)
+    if ($view.profile -ne $script:dataFile) { $window.Close(); return }
+    $receipt = $view.history.SelectedItem.receipt
+    $rows = @(Get-TaskBackupReceiptRows $receipt)
     $added = @($rows | Where-Object { $_.source.outcome -eq 'added' }).Count
     $duplicate = @($rows | Where-Object status -eq '跳过重复').Count
     $conflict = @($rows | Where-Object status -eq '保留冲突').Count
@@ -207,7 +208,7 @@ function Update-TaskBackupReceiptView($window) {
     $items = if ($filter -eq '全部') { @($rows) } elseif ($filter -eq '新增') {
         @($rows | Where-Object { $_.source.outcome -eq 'added' })
     } else { @($rows | Where-Object status -eq $filter) }
-    $signature = ($items | ForEach-Object { $_.source.id + ':' + $_.source.outcome + ':' + $_.status + ':' + $_.note }) -join '|'
+    $signature = [string]$receipt.createdAt + ':' + (($items | ForEach-Object { $_.source.id + ':' + $_.source.outcome + ':' + $_.status + ':' + $_.note }) -join '|')
     if ($view.filterKey -eq $filter -and $view.signature -eq $signature) { return }
     $view.signature = $signature
     $view.filterKey = $filter
@@ -230,18 +231,30 @@ function Show-TaskBackupReceipt($owner) {
     }
     $window = New-TaskBatchDialog '恢复明细' '' @() $false $owner
     $panel = $window.Content
+    $history = [Windows.Controls.ComboBox]::new()
+    $history.DisplayMemberPath = 'label'
+    $history.Margin = [Windows.Thickness]::new(0,0,0,5)
+    $history.ItemsSource = @(foreach ($receipt in $script:backupHistory) {
+        $stamp = [DateTimeOffset]::Parse($receipt.createdAt).ToLocalTime().ToString('MM-dd HH:mm:ss')
+        [pscustomobject]@{ label="$stamp · $(@($receipt.rows).Count) 项"; receipt=$receipt }
+    })
+    $history.SelectedIndex = 0
+    [Windows.Automation.AutomationProperties]::SetName($history,'选择恢复批次')
+    [Windows.Controls.DockPanel]::SetDock($history,'Top')
+    $panel.Children.Insert(1,$history)
     $filter = [Windows.Controls.ComboBox]::new()
     $filter.ItemsSource = @('全部','新增','跳过重复','保留冲突','待上传','同步失败','云端已接收','鸿蒙已确认','待核对','待云端核对','仅存本机')
     $filter.SelectedIndex = 0
     [Windows.Automation.AutomationProperties]::SetName($filter,'筛选恢复明细')
     [Windows.Controls.DockPanel]::SetDock($filter,'Top')
-    $panel.Children.Insert(1,$filter)
+    $panel.Children.Insert(2,$filter)
     $detail = [Windows.Controls.TextBlock]::new()
     $detail.TextWrapping = 'Wrap'
     $detail.Margin = [Windows.Thickness]::new(0,8,0,0)
     [Windows.Controls.DockPanel]::SetDock($detail,'Bottom')
-    $panel.Children.Insert(3,$detail)
-    $window.Tag = @{ receipt=$script:backupReceipt; filter=$filter; detail=$detail; filterKey=''; signature='' }
+    $panel.Children.Insert(4,$detail)
+    $window.Tag = @{ profile=$script:dataFile; history=$history; filter=$filter; detail=$detail; filterKey=''; signature='' }
+    $history.Add_SelectionChanged({ param($sender,$e) Update-TaskBackupReceiptView ([Windows.Window]::GetWindow($sender)) })
     $filter.Add_SelectionChanged({ param($sender,$e) Update-TaskBackupReceiptView ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('Choices').Add_SelectionChanged({
         param($sender,$e)

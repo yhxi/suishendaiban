@@ -46,6 +46,28 @@ class OrganizerTest(unittest.TestCase):
         self.workspace.patch(new, {"dueDate": None})
         self.assertEqual(self.tasks()[new]["repeat"], "none")
 
+    def test_conditional_patch_conflicts_and_keeps_independent_fields(self):
+        item = self.add(dueDate="2026-12-15", notes="original")
+        self.workspace.patch(item, {"dueDate": "2026-12-20", "base": {"dueDate": "2026-12-15"}})
+        self.workspace.patch(item, {"notes": "remote", "base": {"notes": "original"}})
+        before = self.workspace.get()
+        with self.assertRaises(ApiError) as caught:
+            self.workspace.patch(item, {
+                "dueDate": "2026-12-25", "notes": "mine", "title": "new title",
+                "base": {"dueDate": "2026-12-15", "notes": "original"}
+            })
+        self.assertEqual(caught.exception.status, "409 Conflict")
+        self.assertEqual(caught.exception.conflicts, {"dueDate": "2026-12-20", "notes": "remote"})
+        self.assertEqual(before, self.workspace.get())
+        body = {"dueDate": "2026-12-20", "notes": "mine", "title": "new title",
+                "base": {"dueDate": "2026-12-20", "notes": "remote"}}
+        saved = self.workspace.patch(item, body)
+        self.assertEqual(self.workspace.patch(item, body), saved)
+        self.assertEqual(self.tasks()[item]["notes"], "mine")
+        self.assertEqual(self.tasks()[item]["title"], "new title")
+        with self.assertRaises(ApiError):
+            self.workspace.patch(item, {"notes": "test", "base": {"dueDate": None}})
+
     def test_lists_idempotence_account_isolation_and_delete(self):
         key = uid()
         self.assertEqual(self.workspace.mutate_list(key, "POST", {"name": "Work"})["lists"], [{"id":key,"name":"Work"}])

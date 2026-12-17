@@ -124,17 +124,21 @@ function Get-RecentDeleted([object[]]$records, [DateTimeOffset]$now = [DateTimeO
 function Save-Tasks([object[]]$items, $operation, [object[]]$lists = $script:lists,
         [object[]]$recentlyDeleted = $script:recentlyDeleted, $backupReceipt = $script:backupReceipt) {
     $recent=@(Get-RecentDeleted $recentlyDeleted)
+    $history = @($script:backupHistory | Where-Object { $_ })
+    if ($PSBoundParameters.ContainsKey('backupReceipt') -and $backupReceipt) {
+        $history = @((@($backupReceipt) + $history) | Select-Object -First 5)
+    }
     if ($script:syncState) {
         if (-not $operation -and -not $PSBoundParameters.ContainsKey('backupReceipt')) { throw '缺少待同步操作。' }
         $pending = @($script:syncState.pending)
         if ($operation) { $pending += $operation }
         $revision = if (-not $operation) { $script:syncState.revision }
-        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt; supportsLists = $script:supportsLists; pending = $pending; revision = $revision }
+        Write-MainSyncState @{ schemaVersion = 1; owner = $script:syncState.owner; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt; backupHistory = $history; supportsLists = $script:supportsLists; pending = $pending; revision = $revision }
         if ($operation) { Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传" }
     } else {
-        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt }
+        Write-Json $script:dataFile @{ schemaVersion = 1; tasks = $items; lists = $lists; recentlyDeleted = $recent; backupReceipt = $backupReceipt; backupHistory = $history }
     }
-    $script:tasks = $items; $script:lists = $lists; $script:recentlyDeleted = $recent; $script:backupReceipt = $backupReceipt
+    $script:tasks = $items; $script:lists = $lists; $script:recentlyDeleted = $recent; $script:backupReceipt = $backupReceipt; $script:backupHistory = $history
     if ($script:syncState) { Request-MainSync }
 }
 
@@ -824,6 +828,10 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
     if ([int]$task.priority -ne $priority) { $changes.priority = $priority }
     if ([bool]$task.completedAt -ne [bool]$completedAt) { $changes.completed = [bool]$completedAt }
     if ($changes.Count -eq 0) { return }
+    $basis = @{}
+    if ($changes.ContainsKey('dueDate')) { $basis.dueDate = $task.dueDate }
+    if ($changes.ContainsKey('notes')) { $basis.notes = [string]$task.notes }
+    if ($basis.Count) { $changes.base = $basis }
     $replacement = [pscustomobject]@{
         id = $task.id
         title = $title
@@ -878,7 +886,7 @@ function Set-BulkReschedule([string[]]$ids, [datetime]$date) {
         $item | Add-Member -NotePropertyName dueDate -NotePropertyValue $target -Force
         $item | Add-Member -NotePropertyName updatedAt -NotePropertyValue $stamp -Force
         $changed[[string]$task.id]=$item
-        New-SyncOperation 'PATCH' ('/v1/tasks/'+$task.id) @{dueDate=$target}
+        New-SyncOperation 'PATCH' ('/v1/tasks/'+$task.id) @{dueDate=$target; base=@{dueDate=$task.dueDate}}
     })
     $items=@(foreach ($task in $script:tasks) { if ($changed.ContainsKey([string]$task.id)) { $changed[[string]$task.id] } else { $task } })
     Save-Tasks $items $ops
@@ -1046,6 +1054,71 @@ function Retry-FailedTaskWithoutList($op) {
     Refresh-Views
 }
 
+function Resolve-TaskConflict($operation, [bool]$keepLocal) {
+    $id = Get-FailedTaskOperation $operation
+    $task = Find-Task $id
+    $basis = @{}
+    $fields = @{ base=$basis }
+    $replacement = if ($task -and -not $keepLocal) { $task.PSObject.Copy() }
+    $found = $false
+    $later = @{}
+    foreach ($queued in $script:syncState.pending) {
+        if ([object]::ReferenceEquals($queued,$operation)) { $found = $true; continue }
+        if (-not $found -or $queued.path -ne $operation.path) { continue }
+        foreach ($key in @('dueDate','notes')) {
+            if (Test-OperationField $queued.body $key) { $later[$key] = $true }
+        }
+    }
+    $hasConflicts = $false
+    foreach ($key in @('dueDate','notes')) {
+        if (Test-OperationField $operation.body.base $key) { $basis[$key] = $operation.body.base.$key }
+        if (-not (Test-OperationField $operation.conflicts $key)) { continue }
+        $hasConflicts = $true
+        $remote = $operation.conflicts.$key
+        $basis[$key] = $remote
+        if (-not $keepLocal) {
+            $fields[$key] = $remote
+            if ($replacement -and -not $later.ContainsKey($key)) { $replacement.$key = $remote }
+        }
+    }
+    if (-not $hasConflicts) { throw '此冲突已发生变化，请重新打开。' }
+    if (-not $keepLocal -and (Test-OperationField $operation.conflicts 'dueDate') -and -not $basis.dueDate -and $operation.body.repeat -in @('daily','weekly','monthly')) {
+        $fields.repeat = 'none'
+        if ($replacement -and -not $replacement.dueDate) { $replacement.repeat = 'none' }
+    }
+    Repair-SyncOperation $operation $fields $replacement -KeepLaterEdits
+    Refresh-Views
+}
+
+function Open-TaskSyncConflict($op, $owner) {
+    $rows = @(foreach ($key in @('dueDate','notes')) {
+        if (-not (Test-OperationField $op.conflicts $key)) { continue }
+        $fieldName = Get-FailedTaskFieldName $key
+        $local = if ($op.body.$key) { $op.body.$key } else { '（空）' }
+        $remote = if ($op.conflicts.$key) { $op.conflicts.$key } else { '（空）' }
+        @{ id=$key; label="$fieldName · 本机：$local" }
+        @{ id=$key; label="$fieldName · 云端：$remote" }
+    })
+    $dialog = New-TaskBatchDialog '同步冲突' '选择保留本机或云端的冲突字段，其他修改仍会上传。' $rows $false $owner
+    foreach ($item in $dialog.FindName('Choices').Items) {
+        $label = [Windows.Controls.TextBlock]::new()
+        $label.Text = $item.Content
+        $label.TextWrapping = 'Wrap'
+        $item.Content = $label
+    }
+    $dialog.Tag = $op
+    foreach ($label in @('保留本机','保留云端')) {
+        $button = Add-TaskBatchButton $dialog $label $label
+        $button.Add_Click({
+            param($sender,$e)
+            $window = [Windows.Window]::GetWindow($sender)
+            try { Resolve-TaskConflict $window.Tag ($sender.Tag -eq '保留本机'); $window.DialogResult = $true }
+            catch { $window.FindName('Description').Text = $_.Exception.Message }
+        })
+    }
+    [bool]$dialog.ShowDialog()
+}
+
 function Open-SyncFailures {
     $rows = @(
         foreach ($op in $script:syncState.pending) {
@@ -1062,7 +1135,7 @@ function Open-SyncFailures {
                 elseif ($op.method -eq 'POST') { '新增' }
                 elseif ($editableId) { '修改' } else { '修改完成状态' }
             $field = Get-FailedTaskFieldName $op.failedField
-            $reason = if (Test-FailedTaskListMissing $op) { '目标清单已不存在' }
+            $reason = if ($op.conflicts) { '两端修改冲突' } elseif (Test-FailedTaskListMissing $op) { '目标清单已不存在' }
                 elseif ($editableId -and $field) { "请检查$field" } else { "错误 $($op.failedStatus)" }
             @{ id=$op; label=("$action · $title · $reason") }
         }
@@ -1080,9 +1153,10 @@ function Open-SyncFailures {
         param($sender,$eventArgs)
         $window = [Windows.Window]::GetWindow($sender)
         $selected = $sender.SelectedItem
-        $window.Tag.retry.IsEnabled = [bool]$selected
+        $window.Tag.retry.IsEnabled = [bool]$selected -and -not $selected.Tag.conflicts
+        $window.Tag.edit.Content = if ($selected.Tag.conflicts) { '解决冲突' } else { '修改待办' }
         $window.Tag.edit.IsEnabled = [bool]($selected -and (Find-Task (Get-FailedTaskOperation $selected.Tag)))
-        $window.Tag.noList.Visibility = if ($window.Tag.edit.IsEnabled -and (Test-FailedTaskListMissing $selected.Tag)) { 'Visible' } else { 'Collapsed' }
+        $window.Tag.noList.Visibility = if ($window.Tag.edit.IsEnabled -and -not $selected.Tag.conflicts -and (Test-FailedTaskListMissing $selected.Tag)) { 'Visible' } else { 'Collapsed' }
         $window.Tag.retry.Visibility = if ($window.Tag.noList.Visibility -eq 'Visible') { 'Collapsed' } else { 'Visible' }
     })
     $noList.Add_Click({
@@ -1095,6 +1169,10 @@ function Open-SyncFailures {
         param($sender,$eventArgs)
         $window = [Windows.Window]::GetWindow($sender)
         $window.Tag.operation = $window.FindName('Choices').SelectedItem.Tag
+        if ($window.Tag.operation.conflicts) {
+            if (Open-TaskSyncConflict $window.Tag.operation $window) { $window.Close() }
+            return
+        }
         $window.DialogResult = $true
     })
     $retry.Add_Click({
@@ -1266,7 +1344,28 @@ function Open-QuickTaskEntry($owner) {
     if ($owner -eq $main -and $script:filter -eq 'CustomList') { $listPicker.SelectedValue = $script:activeList }
     $listPicker.Margin = [Windows.Thickness]::new(0,3,0,8)
     $listPicker.Visibility = 'Collapsed'
+    [Windows.Automation.AutomationProperties]::SetName($listPicker, '统一清单')
     $panel.Children.Insert(3, $listPicker)
+    $batchDates = [Windows.Controls.StackPanel]::new()
+    $batchDates.Orientation = 'Horizontal'
+    $batchDates.Visibility = 'Collapsed'
+    $batchDates.Margin = [Windows.Thickness]::new(0,0,0,7)
+    $dateChoice = [Windows.Controls.ComboBox]::new()
+    $dateChoice.ItemsSource = @('无到期日','今天','明天','自选日期')
+    $dateChoice.SelectedIndex = 0
+    [Windows.Automation.AutomationProperties]::SetName($dateChoice,'统一到期日')
+    $batchDate = [Windows.Controls.DatePicker]::new()
+    $batchDate.Visibility = 'Collapsed'
+    $batchDate.Margin = [Windows.Thickness]::new(7,0,0,0)
+    [Windows.Automation.AutomationProperties]::SetName($batchDate,'自选到期日期')
+    [void]$batchDates.Children.Add($dateChoice)
+    [void]$batchDates.Children.Add($batchDate)
+    $panel.Children.Insert(4, $batchDates)
+    $dateChoice.Add_SelectionChanged({
+        param($sender,$e)
+        $picker = [Windows.Window]::GetWindow($sender).Tag.batchDate
+        $picker.Visibility = if ($sender.SelectedIndex -eq 3) { 'Visible' } else { 'Collapsed' }
+    })
     $preview = [Windows.Controls.ListBox]::new()
     $preview.MaxHeight = 236
     $preview.Focusable = $false
@@ -1277,12 +1376,12 @@ function Open-QuickTaskEntry($owner) {
     $preview.ItemContainerStyle.Setters.Add([Windows.Setter]::new([Windows.Controls.Control]::HorizontalContentAlignmentProperty,
         [Windows.HorizontalAlignment]::Stretch))
     $preview.Visibility = 'Collapsed'
-    $panel.Children.Insert(4, $preview)
+    $panel.Children.Insert(5, $preview)
     $reset = [Windows.Controls.Button]::new()
     $reset.Content = '重新粘贴'
     $reset.Visibility = 'Collapsed'
     [void]$buttons.Children.Add($reset)
-    $dialog.Tag = @{ field = $field; feedback = $feedback; save = $save; list = $listPicker; preview = $preview; reset = $reset; rows = @() }
+    $dialog.Tag = @{ field = $field; feedback = $feedback; save = $save; list = $listPicker; preview = $preview; reset = $reset; rows = @(); batchDates = $batchDates; dateChoice = $dateChoice; batchDate = $batchDate }
     $reset.Add_Click({
         param($sender,$eventArgs)
         $view = [Windows.Window]::GetWindow($sender).Tag
@@ -1313,7 +1412,7 @@ function Open-QuickTaskEntry($owner) {
         $multiple = $titles.Count -gt 1
         $view.preview.Items.Clear()
         $view.rows = @()
-        $view.list.Visibility = $view.preview.Visibility = $view.reset.Visibility = if ($multiple) { 'Visible' } else { 'Collapsed' }
+        $view.batchDates.Visibility = $view.list.Visibility = $view.preview.Visibility = $view.reset.Visibility = if ($multiple) { 'Visible' } else { 'Collapsed' }
         $view.field.Visibility = if ($multiple) { 'Collapsed' } else { 'Visible' }
         $view.save.IsDefault = -not $multiple
         $view.save.IsEnabled = $true
@@ -1370,7 +1469,16 @@ function Open-QuickTaskEntry($owner) {
         try {
             $due = if ($owner -eq $main -and $script:filter -eq 'CalendarFilter') { $script:calendarDate.ToString('yyyy-MM-dd') }
                 elseif ($owner -eq $main -and $script:filter -eq 'TodayFilter') { [datetime]::Today.ToString('yyyy-MM-dd') }
-            if (-not $owner -or $multiple) { $due = $null }
+            if ($multiple) {
+                $due = switch ($dialog.Tag.dateChoice.SelectedIndex) {
+                    1 { [DateTime]::Today.ToString('yyyy-MM-dd') }
+                    2 { [DateTime]::Today.AddDays(1).ToString('yyyy-MM-dd') }
+                    3 {
+                        if (-not $dialog.Tag.batchDate.SelectedDate) { throw '请选择有效的统一到期日期。' }
+                        $dialog.Tag.batchDate.SelectedDate.ToString('yyyy-MM-dd')
+                    }
+                }
+            } elseif (-not $owner) { $due = $null }
             Add-QuickTaskBatch $titles $due $dialog.Tag.list.SelectedValue
             $dialog.DialogResult = $true
         } catch { $feedback.Text = '未保存。' + $_.Exception.Message; if (-not $multiple) { [void]$field.Focus() } }
@@ -3402,6 +3510,7 @@ try {
                     $window.Tag.rows[0].title.Text = '第一条已编辑待办'
                     $window.Tag.rows[1].include.IsChecked = $false
                     $window.Tag.rows[3].include.IsChecked = $false
+                    $window.Tag.dateChoice.SelectedIndex = 2
                     $window.Tag.save.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
                 } else { $window.Close() }
             }
@@ -3414,12 +3523,21 @@ try {
         try { Open-QuickTaskEntry $main } finally { $batchQuickSmoke.Stop() }
         $expectedBatch = @('第一条已编辑待办','多行待办 3','多行待办 5','多行待办 6','多行待办 7','多行待办 8','多行待办 9','多行待办 10')
         if (($script:tasks[0..7].title -join '|') -ne ($expectedBatch -join '|') -or
-            $script:tasks[8].title -ne '快捷新增验收') { throw '多行编辑、排除或原子保存失败。' }
+            $script:tasks[8].title -ne '快捷新增验收' -or @($script:tasks[0..7] | Where-Object dueDate -ne ([DateTime]::Today.AddDays(1).ToString('yyyy-MM-dd'))).Count) { throw '多行编辑、排除或原子保存失败。' }
         $backup = Get-TaskBackup | ConvertTo-Json -Depth 6 | ConvertFrom-Json
         $backupPlan = Get-TaskBackupPlan $backup
         if ($backupPlan.duplicates -ne $script:tasks.Count) { throw '正式包备份未完整保留当前待办。' }
+        $offlineReceipt = [pscustomobject]@{
+            createdAt=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
+            rows=@([pscustomobject]@{ id=$offlineId; kind='task'; title='第一次恢复'; outcome='added' })
+        }
+        Save-Tasks $script:tasks $null -backupReceipt $offlineReceipt
         $receipt = [pscustomobject]@{ createdAt=[DateTimeOffset]::UtcNow.ToString('o'); rows=$backupPlan.skipped }
         Save-Tasks $script:tasks $null -backupReceipt $receipt
+        $stored = Get-Content -LiteralPath $script:syncPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($stored.backupHistory.Count -ne 2 -or $stored.backupHistory[1].rows[0].title -ne '第一次恢复') {
+            throw '重新读取恢复历史时遗失较早的批次。'
+        }
         if (@(Get-TaskBackupReceiptRows | Where-Object status -eq '跳过重复').Count -ne $script:tasks.Count) {
             throw '恢复明细未记录跳过的重复项。'
         }
@@ -3440,6 +3558,20 @@ try {
         $receiptTimer.Start()
         try { Show-TaskBackupReceipt $main } finally { $receiptTimer.Stop() }
         if (-not $script:receiptSmokeOK) { throw '恢复明细窗口的筛选或选中明细失败。' }
+        for ($attempt=0; $script:syncState.pending.Count -and $attempt -lt 10; $attempt++) { Sync-MainTasks }
+        if ($script:syncState.pending.Count) { throw '模拟冲突前未能清空录入队列。' }
+        $conflictTask = Find-Task $offlineId
+        [void](Invoke-CloudTasks $testKey 'PATCH' ('/v1/tasks/' + $offlineId) @{notes='鸿蒙备注'})
+        Update-Task $conflictTask $conflictTask.title $conflictTask.completedAt -notes 'Windows 备注'
+        Sync-MainTasks
+        $failed = $script:syncState.pending | Where-Object { $_.failedStatus -eq 409 -and $_.conflicts.notes } | Select-Object -First 1
+        if (-not $failed -or $failed.conflicts.notes -ne '鸿蒙备注') {
+            $pendingStatus = ($script:syncState.pending | ForEach-Object { [string]$_.failedStatus + '/' + [bool]$_.conflicts }) -join ','
+            throw "正式包未识别云端备注冲突。待上传状态：$pendingStatus"
+        }
+        Resolve-TaskConflict $failed $false
+        Sync-MainTasks
+        if ((Find-Task $offlineId).notes -ne '鸿蒙备注' -or $script:syncState.pending.Count) { throw '保留云端处理未上传成功。' }
 
         if (-not ('SuishenSmoke.Message' -as [type])) {
             Add-Type -Namespace SuishenSmoke -Name Message -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);'

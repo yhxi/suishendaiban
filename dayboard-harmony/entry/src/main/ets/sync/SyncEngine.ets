@@ -5,7 +5,7 @@ export class SyncEngine {
   private static apply(cloud: Cloud, change: PendingChange): Promise<Snapshot> {
     switch (change.kind) {
       case 'add': return cloud.add(change.taskId, change.fields);
-      case 'edit': return cloud.edit(change.taskId, change.fields);
+      case 'edit': return cloud.edit(change.taskId, change.fields, change.base);
       case 'complete': return cloud.toggle(change.taskId, !!change.completed);
       case 'remove': return cloud.remove(change.taskId);
       case 'restore': return cloud.restore(change.taskId);
@@ -30,7 +30,7 @@ export class SyncEngine {
             const failure = error as Error;
             throw failure instanceof Error ? failure : new Error('Sync request failed');
           }
-          store.reject(change, error.status, error.field);
+          store.reject(change, error.status, error.field, error.conflicts);
           changed(null);
           change = store.next();
           continue;

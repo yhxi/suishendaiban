@@ -5,7 +5,7 @@ import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_RE
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
-import { BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
+import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
@@ -36,6 +36,8 @@ struct Index {
   @State private backupMessage: string = '';
   @State private backupPlan: BackupPlan | null = null;
   @State private backupRows: BackupReceiptRow[] = [];
+  @State private backupBatches: BackupBatch[] = [];
+  @State private backupBatchId: string = '';
   @State private backupFilter: string = '全部';
   @State private backupDetail: string = '';
   private backupDocument: BackupDocument | null = null;
@@ -286,7 +288,7 @@ struct Index {
     }
     else if (this.syncFailures.length > 0) { this.syncFailures = []; this.syncExpanded = false; }
     this.lastSyncAt = store.lastSyncAt;
-    if (this.screen === AppSection.Backup) { this.backupRows = store.backupReceiptRows(this.syncState); }
+    if (this.screen === AppSection.Backup) { this.loadBackupHistory(store); }
     const wasReady = this.ready;
     this.ready = true;
     if (changed || !wasReady) { this.updateWidget(); }
@@ -507,6 +509,8 @@ struct Index {
     this.backupPlan = null;
     this.backupDocument = null;
     this.backupRows = [];
+    this.backupBatches = [];
+    this.backupBatchId = '';
     this.backupDetail = '';
     this.backupMessage = '';
     this.syncAuthRequired = false;
@@ -845,6 +849,37 @@ struct Index {
     return syncNotice(this.syncAuthRequired, this.failed, this.pending, this.uploadError, this.ready, !!this.lastSyncAt);
   }
 
+  private chooseTaskConflict(failure: FailedTaskChange): void {
+    const remote = failure.conflicts;
+    if (!remote || !this.store) { return; }
+    const lines: string[] = [];
+    if (remote.dueDate !== undefined) {
+      lines.push('到期日 · 本机 ' + (failure.local?.dueDate || '无') + ' · 云端 ' + (remote.dueDate || '无'));
+    }
+    if (remote.notes !== undefined) {
+      lines.push('本机备注：' + (failure.local?.notes || '（空）'));
+      lines.push('云端备注：' + (remote.notes || '（空）'));
+    }
+    this.getUIContext().showAlertDialog({
+      title: '选择要保留的内容',
+      message: lines.join('\n'),
+      primaryButton: { value: '保留本机', action: () => { this.resolveTaskConflict(failure, true); } },
+      secondaryButton: { value: '保留云端', action: () => { this.resolveTaskConflict(failure, false); } }
+    });
+  }
+
+  private resolveTaskConflict(failure: FailedTaskChange, keepLocal: boolean): void {
+    const store = this.store;
+    if (!store || this.busy) { return; }
+    try {
+      store.resolveConflict(failure, keepLocal);
+      this.display(store);
+      this.refresh(true);
+    } catch (error) {
+      this.uploadError = (error as Error).message || '无法处理这项冲突。';
+    }
+  }
+
   private editFailedTask(failure: FailedTaskChange): void {
     const task = this.tasks.find((row: Todo) => row.id === failure.taskId);
     if (!task || this.busy) { return; }
@@ -939,14 +974,17 @@ struct Index {
         ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
           Row({ space: 5 }) {
             Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
-              (failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
+              (failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
               '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
               .fontSize(12).fontColor('#773D2D').layoutWeight(1).maxLines(4)
-            if ((failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
+            if (!failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
               Button('修改', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
                 .onClick(() => { this.editFailedTask(failure); })
             }
-            if (failure.missingList && (failure.kind === 'add' || failure.kind === 'edit')) {
+            if (failure.conflicts) {
+              Button('解决冲突', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+                .onClick(() => { this.chooseTaskConflict(failure); })
+            } else if (failure.missingList && (failure.kind === 'add' || failure.kind === 'edit')) {
               Button('改为未分类并重试', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
                 .onClick(() => { this.retryUncategorized(failure); })
             } else {
@@ -992,6 +1030,11 @@ struct Index {
   }
 
   private visibleTasks(): Todo[] {
+    if (this.page === '清单' && this.filter === '即将提醒') {
+      const rows = this.viewCache.list(this.tasks, '', '待完成', this.query, this.today, this.selectedList);
+      return rows.filter((task: Todo) => (this.reminderTimes[task.id] ?? 0) > this.upcomingNow && !task.completedAt)
+        .sort((a: Todo, b: Todo) => this.reminderTimes[a.id] - this.reminderTimes[b.id]);
+    }
     return this.viewCache.list(this.tasks, this.page === '日历' ? this.selectedDay : '',
       this.filter, this.query, this.today, this.selectedList);
   }
@@ -1069,7 +1112,7 @@ struct Index {
   private filters() {
     Scroll() {
       Row({ space: 7 }) {
-        ForEach(['全部', '今天', '待完成', '逾期', '重要', '紧急', '已完成'], (label: string) => {
+        ForEach(['全部', '今天', '待完成', '逾期', '即将提醒', '重要', '紧急', '已完成'], (label: string) => {
           Button(label, { type: ButtonType.Normal }).height(36).borderRadius(10)
             .fontSize(13).padding({ left: 11, right: 11 })
             .fontColor(this.filter === label ? '#FFFFFF' : '#365549')
@@ -1615,7 +1658,7 @@ struct Index {
         if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); }
         else {
           this.screen = target;
-          if (target === AppSection.Backup) { this.backupRows = this.store?.backupReceiptRows(this.syncState) ?? []; }
+          if (target === AppSection.Backup && this.store) { this.loadBackupHistory(this.store); }
         }
       })
   }
@@ -2726,6 +2769,7 @@ struct Index {
         return;
       }
       store.importBackup(current.lists, current.tasks, current.skipped);
+      this.backupBatchId = '';
       this.backupFilter = '全部';
       this.backupDetail = '';
       this.backupPlan = null;
@@ -2763,8 +2807,19 @@ struct Index {
       if (this.backupMessage) {
         Text(this.backupMessage).fontSize(13).fontColor('#526F60').width('100%')
       }
-      if (!this.backupPlan && this.backupRows.length) {
-        Text('上次恢复明细').fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+      if (!this.backupPlan && this.backupBatches.length) {
+        Text('恢复历史').fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.backupBatches, (batch: BackupBatch) => {
+              Button(batch.createdAt ? new Date(batch.createdAt).toLocaleString() : '旧版恢复记录',
+                { type: ButtonType.Normal }).height(32).fontSize(11)
+                .backgroundColor(this.backupBatchId === batch.id ? '#21614E' : '#EAF1E9')
+                .fontColor(this.backupBatchId === batch.id ? '#FFFFFF' : '#21614E')
+                .onClick(() => { this.selectBackupBatch(batch.id); })
+            }, (batch: BackupBatch) => batch.id)
+          }
+        }.scrollable(ScrollDirection.Horizontal).width('100%')
         Text('新增 ' + this.backupCount('新增') + ' · 重复 ' + this.backupCount('跳过重复') +
           ' · 冲突 ' + this.backupCount('保留冲突') + ' · 待上传 ' + this.backupCount('待上传') + ' · 失败 ' + this.backupCount('同步失败'))
           .fontSize(12).fontColor('#526F60').width('100%')
@@ -2794,6 +2849,21 @@ struct Index {
         }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
       }
     }.width('100%').layoutWeight(1).padding(12).backgroundColor('#FFFFFF').borderRadius(12)
+  }
+
+  private loadBackupHistory(store: TaskStore): void {
+    this.backupBatches = store.backupBatches();
+    if (!this.backupBatches.some((batch: BackupBatch) => batch.id === this.backupBatchId)) {
+      this.backupBatchId = this.backupBatches[0]?.id ?? '';
+    }
+    this.backupRows = store.backupReceiptRows(this.syncState, this.backupBatchId);
+  }
+
+  private selectBackupBatch(id: string): void {
+    this.backupBatchId = id;
+    this.backupDetail = '';
+    this.backupFilter = '全部';
+    if (this.store) { this.loadBackupHistory(this.store); }
   }
 
   private backupCount(status: string): string {

@@ -87,6 +87,11 @@ def verify(base, key, legacy_key, legacy_task):
     assert any(row["id"] == legacy_task for row in adopted["tasks"])
     assert request("/v1/auth/adopt-legacy", "POST", {"proof": legacy_key})["revision"] == adopted["revision"]
     request("/v1/auth/adopt-legacy", "POST", {"proof": legacy_key}, token=other["token"], status=409)
+    request(task_path, "PATCH", {"notes": "Phone edit", "base": {"notes": "会议备忘"}}, platform="harmony")
+    conflict = request(task_path, "PATCH", {"notes": "PC edit", "base": {"notes": "会议备忘"}}, status=409)
+    assert conflict["conflicts"] == {"notes": "Phone edit"}
+    request(task_path, "PATCH", {"notes": "PC edit", "base": {"notes": "Phone edit"}})
+    assert next(row for row in request("/v1/tasks")["tasks"] if row["id"] == first["id"])["notes"] == "PC edit"
 
 
 def main():
