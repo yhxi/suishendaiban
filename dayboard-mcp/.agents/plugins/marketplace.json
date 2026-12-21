@@ -1,0 +1,10 @@
+{
+  "name": "suishendaiban-local",
+  "interface": {"displayName": "随身待办本地插件"},
+  "plugins": [{
+    "name": "suishendaiban",
+    "source": {"source": "local", "path": "./plugins/suishendaiban"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Productivity"
+  }]
+}

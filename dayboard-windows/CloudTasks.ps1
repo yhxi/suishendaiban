@@ -19,11 +19,79 @@ function Get-CloudSession {
     if ($session) { $session | ConvertFrom-Json }
 }
 
+function Get-McpAccessPath {
+    Join-Path ([IO.Path]::GetDirectoryName((Cloud-SessionPath))) 'mcp-access.json'
+}
+
+function Get-McpGrantPath { Join-Path $dataDirectory 'mcp-grant.json' }
+
+function Read-McpGrant {
+    try { [IO.File]::ReadAllText((Get-McpGrantPath)) | ConvertFrom-Json } catch { }
+}
+
+function Get-McpSessionHash {
+    $sessionBytes = [IO.File]::ReadAllBytes((Cloud-SessionPath))
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha256.ComputeHash($sessionBytes)).Replace('-', '') }
+    finally { $sha256.Dispose() }
+}
+
+function Test-McpAccess {
+    if (-not $script:account -or -not [IO.File]::Exists((Cloud-SessionPath))) { return $false }
+    try {
+        $permission = [IO.File]::ReadAllText((Get-McpAccessPath)) | ConvertFrom-Json
+        return $permission.enabled -is [bool] -and $permission.enabled -and $permission.sessionHash -ceq (Get-McpSessionHash)
+    } catch { return $false }
+}
+
+function Save-McpGrant($session) {
+    Write-Json (Get-McpGrantPath) @{ profileId = [string]$script:account.id; accountId = [string]$session.accountId }
+}
+
+function Write-McpSessionAccess {
+    # Keep the existing local plugin's session check while remembering consent separately.
+    Write-Json (Get-McpAccessPath) @{ enabled = $true; sessionHash = (Get-McpSessionHash); grantVersion = 1 }
+}
+
+function Set-McpAccess([bool]$allowed) {
+    if (-not $allowed) {
+        [IO.File]::Delete((Get-McpAccessPath))
+        [IO.File]::Delete((Get-McpGrantPath))
+        return
+    }
+    $session = Get-CloudSession
+    if (-not $session.accountId) { throw '请先登录随身待办云端账号。' }
+    Save-McpGrant $session
+    Write-McpSessionAccess
+}
+
+function Remember-LegacyMcpGrant($session) {
+    if ($session.accountId -and -not [IO.File]::Exists((Get-McpGrantPath)) -and (Test-McpAccess)) {
+        $permission = [IO.File]::ReadAllText((Get-McpAccessPath)) | ConvertFrom-Json
+        if (-not $permission.grantVersion) { Save-McpGrant $session }
+    }
+}
+
+function Reset-McpGrantForProfile([string]$profileId) {
+    $grant = Read-McpGrant
+    if ($grant -and $grant.profileId -ne $profileId) {
+        [IO.File]::Delete((Get-McpGrantPath))
+    }
+}
+
 function Write-CloudSession($session) {
+    if ($script:account -and -not [IO.File]::Exists((Get-McpGrantPath)) -and [IO.File]::Exists((Get-McpAccessPath))) {
+        try { Remember-LegacyMcpGrant (Get-CloudSession) } catch { }
+    }
+    $grant = Read-McpGrant
+    $restoreAccess = $script:account -and $grant -and $grant.profileId -eq $script:account.id -and
+        $grant.accountId -eq $session.accountId
+    if ($grant -and -not $restoreAccess) { [IO.File]::Delete((Get-McpGrantPath)) }
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($script:dataFile))
     $protected = ConvertTo-SecureString ($session | ConvertTo-Json -Compress) -AsPlainText -Force
     try { [IO.File]::WriteAllText((Cloud-SessionPath), (ConvertFrom-SecureString $protected)) }
     finally { $protected.Dispose() }
+    if ($restoreAccess) { Write-McpSessionAccess }
     if ($script:account) { [IO.File]::WriteAllText((Join-Path $dataDirectory 'last-account.txt'), $script:account.id) }
 }
 
@@ -93,12 +161,16 @@ function New-CloudSession([string]$username, [string]$password, [bool]$allowRegi
 function Disconnect-CloudAccount {
     try {
         $session = Get-CloudSession
-        if ($session) { [void](Invoke-CloudTasks $session.token 'POST' '/v1/auth/logout') }
+        if ($session) {
+            try { Remember-LegacyMcpGrant $session } catch { }
+            [void](Invoke-CloudTasks $session.token 'POST' '/v1/auth/logout')
+        }
     } catch { }
     $file = Cloud-SessionPath
     $lastAccount = Join-Path $dataDirectory 'last-account.txt'
     if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
     if ([IO.File]::Exists($lastAccount)) { [IO.File]::Delete($lastAccount) }
+    [IO.File]::Delete((Get-McpAccessPath))
 }
 
 function Write-MainSyncState($state) {
@@ -125,7 +197,6 @@ function Open-TaskProfile([string]$path) {
     $script:syncPath = $syncPath
     $script:syncState = $state
     $script:tasks = @($tasks | Where-Object { $null -ne $_ })
-    $script:activeList = ''
     $script:lists = @()
     $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists

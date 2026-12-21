@@ -260,6 +260,7 @@ function Set-Account($account) {
         $newDataFile = Join-Path (Join-Path $dataDirectory $accountId) 'tasks.json'
     }
     Open-TaskProfile $newDataFile
+    if ($account) { Reset-McpGrantForProfile $accountId }
     $script:account = $account
     Reset-PhoneCalendar
     $script:filter = 'AllFilter'
@@ -540,9 +541,30 @@ function Update-AutoStartTarget {
     }
 }
 
+function Update-McpAccessControls($dialog) {
+    $toggle = $dialog.FindName('McpEnabled')
+    $toggle.IsEnabled = [bool]$script:account -and [IO.File]::Exists((Cloud-SessionPath))
+    $toggle.IsChecked = Test-McpAccess
+    $dialog.FindName('McpAccountStatus').Text = if (-not $toggle.IsEnabled) {
+        '请先在「账号」页登录随身待办。'
+    } elseif ($toggle.IsChecked) {
+        '已开启 · 同一账号重新登录后保留授权'
+    } else {
+        '已关闭 · ChatGPT 无法访问待办'
+    }
+}
+
 function Open-Preferences {
     $window = Open-Window 'Settings.xaml'
     $window.Owner = $main
+    $source = [Windows.PresentationSource]::FromVisual($main)
+    if ($source -and $source.CompositionTarget) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $workArea = [Windows.Forms.Screen]::FromHandle($source.Handle).WorkingArea
+        $bounds = $source.CompositionTarget.TransformFromDevice.Transform([Windows.Vector]::new($workArea.Width, $workArea.Height))
+        $window.MaxHeight = $bounds.Y
+        $window.MaxWidth = $bounds.X
+    }
     if (Test-Path Variable:DayboardVersion) {
         $window.FindName('VersionLabel').Text = 'v' + $DayboardVersion
     }
@@ -551,6 +573,18 @@ function Open-Preferences {
     $window.FindName('ExportTasksBackup').Add_Click({ param($sender,$e) Export-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('ImportTasksBackup').Add_Click({ param($sender,$e) Import-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('ViewTasksBackupReceipt').Add_Click({ param($sender,$e) Show-TaskBackupReceipt ([Windows.Window]::GetWindow($sender)) })
+    Update-McpAccessControls $window
+    $window.FindName('McpEnabled').Add_Click({
+        param($sender,$eventArgs)
+        $dialog = [Windows.Window]::GetWindow($sender)
+        try {
+            Set-McpAccess ([bool]$sender.IsChecked)
+            Update-McpAccessControls $dialog
+        } catch {
+            Update-McpAccessControls $dialog
+            $dialog.FindName('McpAccountStatus').Text = '权限未更改。请确认登录后重试。'
+        }
+    })
     Initialize-UpdateControls $window $DayboardVersion
     $status = $window.FindName('SettingsAccountStatus')
     $signInButton = $window.FindName('SettingsSignIn')
@@ -763,28 +797,19 @@ function New-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority 
 function Can-UseLists { return (-not $script:syncState -or $script:supportsLists) }
 
 function Set-ListControls {
-    $script:populatingLists = $true
-    try {
-        $choices = @([pscustomobject]@{ id = ''; name = '未分类' }) + @($script:lists | Sort-Object name)
-        $editorList = $main.FindName('TaskList')
-        $nav = $main.FindName('ListNav')
-        $key = ConvertTo-Json -InputObject $choices -Compress
-        if ($key -cne $script:listControlKey) {
-            $selected = [string]$editorList.SelectedValue
-            $editorList.ItemsSource = $choices
-            $editorList.SelectedValue = $selected
-            if ($editorList.SelectedIndex -lt 0) { $editorList.SelectedIndex = 0 }
-            $nav.ItemsSource = @([pscustomobject]@{ id = '-'; name = '自定义清单' }) + $choices
-            $script:listControlKey = $key
-        }
-        $target = if ($script:filter -eq 'CustomList') { [string]$script:activeList } else { '-' }
-        if ([string]$nav.SelectedValue -cne $target) { $nav.SelectedValue = $target }
-        if ($nav.SelectedIndex -lt 0) { $nav.SelectedIndex = 0 }
-        $can = Can-UseLists
-        $nav.IsEnabled = $can
-        $editorList.IsEnabled = $can
-        $main.FindName('TaskRepeat').IsEnabled = $can
-    } finally { $script:populatingLists = $false }
+    $choices = @([pscustomobject]@{ id = ''; name = '未分类' }) + @($script:lists | Sort-Object name)
+    $editorList = $main.FindName('TaskList')
+    $key = ConvertTo-Json -InputObject $choices -Compress
+    if ($key -cne $script:listControlKey) {
+        $selected = [string]$editorList.SelectedValue
+        $editorList.ItemsSource = $choices
+        $editorList.SelectedValue = $selected
+        if ($editorList.SelectedIndex -lt 0) { $editorList.SelectedIndex = 0 }
+        $script:listControlKey = $key
+    }
+    $can = Can-UseLists
+    $editorList.IsEnabled = $can
+    $main.FindName('TaskRepeat').IsEnabled = $can
 }
 
 function Get-NextMonday([datetime]$today) {
@@ -1341,7 +1366,6 @@ function Open-QuickTaskEntry($owner) {
     $listPicker.DisplayMemberPath = 'name'
     $listPicker.SelectedValuePath = 'id'
     $listPicker.SelectedIndex = 0
-    if ($owner -eq $main -and $script:filter -eq 'CustomList') { $listPicker.SelectedValue = $script:activeList }
     $listPicker.Margin = [Windows.Thickness]::new(0,3,0,8)
     $listPicker.Visibility = 'Collapsed'
     [Windows.Automation.AutomationProperties]::SetName($listPicker, '统一清单')
@@ -1519,7 +1543,7 @@ function Set-Editor($task) {
         $script:calendarDate
     } else { Read-TaskDueDate $task }
     if (-not $task -and $script:filter -eq 'TodayFilter') { $dateInput.SelectedDate = [datetime]::Today }
-    $main.FindName('TaskList').SelectedValue = if ($task) { [string]$task.listId } elseif ($script:filter -eq 'CustomList') { [string]$script:activeList } else { '' }
+    $main.FindName('TaskList').SelectedValue = [string]$task.listId
     $main.FindName('TaskRepeat').SelectedIndex = [Math]::Max(0, [array]::IndexOf(@('none','daily','weekly','monthly'), [string]$task.repeat))
     $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
     $submit.Content = '添加'
@@ -1764,10 +1788,6 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
 
 function Refresh-Views([switch]$MainOnly) {
     if ($script:searchRefreshTimer) { $script:searchRefreshTimer.Stop() }
-    if ($script:filter -eq 'CustomList' -and $script:activeList -and -not ($script:lists | Where-Object id -eq $script:activeList)) {
-        $script:filter = 'AllFilter'
-        if (-not $script:editingId) { $main.FindName('TaskList').SelectedIndex = 0 }
-    }
     Set-ListControls
     $pending = @($script:tasks | Where-Object { -not $_.completedAt })
     $done = @($script:tasks | Where-Object { $_.completedAt })
@@ -1779,7 +1799,6 @@ function Refresh-Views([switch]$MainOnly) {
     $bar.Value = $done.Count
 
     $viewKey = switch ($script:filter) {
-        'CustomList' { 'CustomList/' + [string]$script:activeList }
         'CalendarFilter' { 'CalendarFilter/' + $script:calendarDate.ToString('yyyy-MM-dd') }
         'BrowseFilter' { 'BrowseFilter/' + [string]$script:browseCards }
         default { $script:filter }
@@ -1799,7 +1818,6 @@ function Refresh-Views([switch]$MainOnly) {
     $main.FindName('BrowseScroll').Visibility = if ($browseOpen) { 'Visible' } else { 'Collapsed' }
     $main.FindName('MainTaskScroll').Visibility = if ($browseOpen) { 'Collapsed' } else { 'Visible' }
     $visibleTasks = switch ($script:filter) {
-        'CustomList' { @($pending + $done) | Where-Object { [string]$_.listId -eq [string]$script:activeList } }
         'OpenFilter' { $pending }
         'DoneFilter' { $done }
         'TodayFilter' { $pending | Where-Object { (Read-TaskDueDate $_) -eq [DateTime]::Today } }
@@ -1814,7 +1832,7 @@ function Refresh-Views([switch]$MainOnly) {
     }
     $query = $searchBox.Text.Trim()
     if ($query) {
-        $searchScope = if ($calendarOpen -or $browseOpen -or $script:filter -eq 'CustomList') { @($visibleTasks) } else { @($pending + $done) }
+        $searchScope = if ($calendarOpen -or $browseOpen) { @($visibleTasks) } else { @($pending + $done) }
         $visibleTasks = $searchScope | Where-Object {
             ([string]$_.title).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
             ([string]$_.notes).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -1831,10 +1849,6 @@ function Refresh-Views([switch]$MainOnly) {
             $filterButton.FontWeight = 'SemiBold'
             $main.FindName('ViewTitle').Text = [string]$filterButton.Content
         }
-    }
-    if ($script:filter -eq 'CustomList') {
-        $current = $script:lists | Where-Object id -eq $script:activeList | Select-Object -First 1
-        $main.FindName('ViewTitle').Text = if ($current) { [string]$current.name } else { '未分类' }
     }
     if ($query) { $main.FindName('ViewTitle').Text = '搜索结果' }
     $visible = @($visibleTasks | Where-Object { $null -ne $_ })
@@ -2848,14 +2862,6 @@ try {
         $script:searchRefreshTimer.Stop()
         $script:searchRefreshTimer.Start()
     })
-    $main.FindName('ListNav').Add_SelectionChanged({
-        param($sender,$e)
-        if ($script:populatingLists -or $null -eq $sender.SelectedItem) { return }
-        $script:activeList = [string]$sender.SelectedItem.id
-        $script:filter = if ($script:activeList -eq '-') { 'AllFilter' } else { 'CustomList' }
-        if (-not $script:editingId) { $main.FindName('TaskList').SelectedValue = if ($script:filter -eq 'CustomList') { $script:activeList } else { '' } }
-        Refresh-Views -MainOnly
-    })
     $main.FindName('ShowTaskDetails').Add_Click({
         $panel = $main.FindName('TaskDetails')
         $panel.Visibility = if ($panel.Visibility -eq 'Collapsed') { 'Visible' } else { 'Collapsed' }
@@ -3184,6 +3190,16 @@ try {
         if ((Read-Tasks).dueDate) { throw '无法清除已经保存的到期日期。' }
         [void]$main.Dispatcher.InvokeAsync([Action]{
             $dialog = $main.OwnedWindows | Where-Object Title -eq '设置' | Select-Object -First 1
+            $tabs = $dialog.FindName('SettingsTabs')
+            $script:settingsLayoutSmoke = $tabs.Items.Count -eq 5 -and $dialog.ActualHeight -le 358
+            $names = @('CardLayer','SettingsAccountStatus','ViewTasksBackupReceipt','McpAccountStatus','CheckUpdate')
+            for ($index=0; $index -lt $names.Count; $index++) {
+                $tabs.SelectedIndex = $index
+                $dialog.UpdateLayout()
+                $script:settingsLayoutSmoke = $script:settingsLayoutSmoke -and
+                    $dialog.FindName($names[$index]).IsVisible -and $dialog.FindName('Save').IsVisible
+            }
+            $tabs.SelectedIndex = 0
             $dialog.FindName('ShowOverview').IsChecked = $false
             $dialog.FindName('CardLayer').SelectedIndex = 0
             $dialog.FindName('AutoStart').IsChecked = $true
@@ -3194,6 +3210,7 @@ try {
             if ($dialog.IsVisible) { $dialog.Close() }
         })
         $main.FindName('Preferences').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not $script:settingsLayoutSmoke) { throw '设置页切换、窗口高度或底部按钮验证失败。' }
         $savedLayout = Get-Content -LiteralPath $layoutFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($savedLayout.overview -or $savedLayout.pinned -or $savedLayout.onDesktop -or $savedLayout.theme -ne 1 -or
             $main.FindName('OverviewColumn').Width.Value -ne 0 -or $script:mini.Topmost -or
@@ -3392,9 +3409,14 @@ try {
         $listId = [guid]::NewGuid().ToString()
         Save-Tasks $script:tasks (New-SyncOperation 'POST' '/v1/lists' @{ id = $listId; name = '测试清单' }) @([pscustomobject]@{ id=$listId; name='测试清单' })
         Refresh-Views
-        $main.FindName('ListNav').SelectedValue = $listId
-        if ($script:filter -ne 'CustomList' -or $main.FindName('TaskList').SelectedValue -ne $listId) { throw '侧栏未预填新待办清单。' }
-        Add-Task '重复验收' ([datetime]::Today.ToString('yyyy-MM-dd')) '备注检索词' 0 $listId 'weekly'
+        $editorList = $main.FindName('TaskList')
+        $editorList.SelectedValue = $listId
+        if ($editorList.SelectedValue -ne $listId) { throw '待办编辑区无法选择已有清单。' }
+        $inputBox.Text = '重复验收'
+        $dateInput.SelectedDate = [datetime]::Today
+        $notesInput.Text = '备注检索词'
+        $main.FindName('TaskRepeat').SelectedIndex = 2
+        $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $repeatTask = $script:tasks[0]
         Update-Task $repeatTask $repeatTask.title (Get-Date).ToString('o')
         $follow = $script:tasks[0]
@@ -3432,6 +3454,13 @@ try {
         $testKey = $testSession.token
         $script:account = [pscustomobject]@{ id = $testSession.accountId; username = $testSession.username }
         Start-MainSync $testSession
+        if (Test-McpAccess) { throw 'MCP 默认授权应关闭。' }
+        Set-McpAccess $true
+        if (-not (Test-McpAccess)) { throw 'MCP 开关未保存授权。' }
+        Write-CloudSession $testSession
+        if (-not (Test-McpAccess)) { throw '替换同一账号的登录会话后 MCP 授权丢失。' }
+        Set-McpAccess $false
+        if ((Test-McpAccess) -or [IO.File]::Exists((Get-McpAccessPath)) -or [IO.File]::Exists((Get-McpGrantPath))) { throw 'MCP 开关未撤回授权。' }
         $snapshot = Invoke-CloudTasks $testKey 'GET' '/v1/tasks'
         $migrated = $snapshot.tasks | Where-Object id -eq $legacy.id
         if ($migrated.dueDate -ne $legacy.dueDate -or $migrated.completedAt -ne $legacy.completedAt -or

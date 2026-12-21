@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "suishendaiban", "version": "0.1.3",
+  "description": "操作当前 Windows 用户的随身待办云端清单。",
+  "author": {"name": "随身待办"},
+  "extensions": {"com.openai": {"requires_local_executor": true, "interface": {
+    "displayName": "随身待办", "shortDescription": "查询、新增、改期和完成待办",
+    "developerName": "随身待办", "category": "Productivity",
+    "defaultPrompt": "列出今天到期的待办。"
+  }}}
+}

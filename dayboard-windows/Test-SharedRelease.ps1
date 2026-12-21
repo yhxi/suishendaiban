@@ -32,4 +32,10 @@ if (Find-WindowsRelease $bad '1.0.26') { throw 'Invalid release selected' }
 if (Find-WindowsRelease @($shared, $legacy) '1.1.0') { throw 'Expected current version' }
 $higher = New-Row 'v1.10.0' '1.10.0'
 if ((Find-WindowsRelease @($higher, $shared) '1.0.26').version -ne [version]'1.10.0') { throw 'Version sort failed' }
-'PASS: stable shared and legacy releases, invalid and Harmony-only assets ignored, numeric ordering, no downgrade'
+$installer = New-Row 'windows-v1.1.9' '1.1.9'
+$setupAsset = (New-Row 'windows-v1.1.9' '1.1.9').assets[0]
+$setupAsset.name = 'suishendaiban-windows-v1.1.9-x64-setup.exe'
+$setupAsset.browser_download_url = "https://github.com/yhxi/suishendaiban/releases/download/$($installer.tag_name)/$($setupAsset.name)"
+$installer.assets += $setupAsset
+if ((Find-WindowsRelease @($installer) '1.1.5').name -cne $setupAsset.name) { throw 'Expected the Windows installer' }
+'PASS: installer preferred, stable shared and legacy releases, invalid and Harmony-only assets ignored, numeric ordering, no downgrade'

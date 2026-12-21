@@ -68,10 +68,6 @@
                             <Button x:Name="OverdueFilter" Content="已逾期" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="OpenFilter" Content="待完成" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
-                            <StackPanel Margin="4,6">
-                                <ComboBox x:Name="ListNav" DisplayMemberPath="name" SelectedValuePath="id" ToolTip="查看已有清单；在鸿蒙端管理清单"/>
-
-                            </StackPanel>
                             <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
                             <Button x:Name="BulkRescheduleTasks" Content="批量改期" Style="{DynamicResource RailButton}" ToolTip="选择多条待办，一次调整到期日"/>

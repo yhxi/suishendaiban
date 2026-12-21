@@ -6,7 +6,8 @@
         $number = [version]$Matches[1]
         if ($number -le $current -or ($best -and ($number -lt $best.version -or
             ($number -eq $best.version -and $release.tag_name -clike 'windows-*')))) { continue }
-        $name = "suishendaiban-windows-v$number-x64.exe"
+        $installer = "suishendaiban-windows-v$number-x64-setup.exe"
+        $name = if ($release.assets | Where-Object name -ceq $installer) { $installer } else { "suishendaiban-windows-v$number-x64.exe" }
         $url = "https://github.com/yhxi/suishendaiban/releases/download/$($release.tag_name)/$name"
         $asset = @($release.assets | Where-Object { $_.name -ceq $name -and $_.browser_download_url -ceq $url })
         if ($asset.Count -ne 1 -or $asset[0].state -cne 'uploaded' -or
@@ -21,11 +22,17 @@
 function Confirm-WindowsReleaseFile([string]$path, $release) {
     if ($release.digest -cnotmatch '^sha256:[\da-f]{64}$' -or -not [IO.File]::Exists($path) -or
         ([IO.FileInfo]$path).Length -ne $release.size) { return $false }
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try { $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha256.Dispose() }
+    } finally { $stream.Dispose() }
     if ($actual -ine $release.digest.Substring(7)) { return $false }
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
     $version = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart)
-    $info.ProductName -ceq '随身待办' -and $info.CompanyName -ceq 'SuishenTodo' -and $version -eq $release.version
+    ([string]$info.ProductName).TrimEnd() -ceq '随身待办' -and
+        ([string]$info.CompanyName).TrimEnd() -ceq 'SuishenTodo' -and $version -eq $release.version
 }
 
 function Get-WindowsUpdate([string]$installed, [string]$folder) {

@@ -1,69 +1,178 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="设置" Width="400" SizeToContent="Height" ResizeMode="NoResize"
+        Title="设置" Width="480" Height="358" ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
         Background="#F7F9F7" FontFamily="Microsoft YaHei UI" Foreground="#172C27">
-    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="{Binding Source={x:Static SystemParameters.MaximizedPrimaryScreenHeight}}">
-    <StackPanel Margin="24">
-        <TextBlock Text="设置" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,14"/>
-        <TextBlock Text="布局" FontWeight="SemiBold" Margin="0,0,0,8"/>
-        <CheckBox x:Name="ShowOverview" Content="显示主窗口概览" Margin="0,0,0,12"/>
-        <TextBlock Text="桌面卡片显示位置" Margin="0,0,0,5"/>
-        <ComboBox x:Name="CardLayer" Margin="0,0,0,12" AutomationProperties.Name="桌面卡片显示位置">
-            <ComboBoxItem Content="普通窗口"/>
-            <ComboBoxItem Content="置于桌面（置底）"/>
-            <ComboBoxItem Content="桌面卡片置顶"/>
-        </ComboBox>
-        <CheckBox x:Name="AutoStart" Content="登录 Windows 时自动启动" Margin="0,0,0,16"/>
-        <TextBlock Text="关闭主窗口时" Margin="0,0,0,5"/>
-        <ComboBox x:Name="CloseBehavior" Margin="0,0,0,14" AutomationProperties.Name="关闭主窗口时">
-            <ComboBoxItem Content="退出应用"/>
-            <ComboBoxItem Content="关闭时隐藏到托盘"/>
-        </ComboBox>
-        <TextBlock Text="全局速记（应用运行时）" Margin="0,0,0,5"/>
-        <ComboBox x:Name="GlobalQuickHotkey" Margin="0,0,0,14" AutomationProperties.Name="全局速记快捷键">
-            <ComboBoxItem Content="关闭"/>
-            <ComboBoxItem Content="Ctrl+Alt+N"/>
-            <ComboBoxItem Content="Ctrl+Shift+N"/>
-            <ComboBoxItem Content="Alt+Shift+N"/>
-        </ComboBox>
-        <TextBlock Text="配色" Margin="0,0,0,5"/>
-        <ComboBox x:Name="Theme" Margin="0,0,0,14" AutomationProperties.Name="配色">
-            <ComboBoxItem Content="森林绿"/>
-            <ComboBoxItem Content="深海蓝"/>
-            <ComboBoxItem Content="陶土红"/>
-        </ComboBox>
-        <TextBlock Text="卡片背景不透明度" Margin="0,0,0,5"/>
-        <Slider x:Name="OpacityLevel" Minimum="0.55" Maximum="1" TickFrequency="0.05"
-                IsSnapToTickEnabled="True" AutomationProperties.Name="卡片背景不透明度" Margin="0,0,0,18"/>
-        <Separator Margin="0,0,0,12"/>
-        <TextBlock Text="账号" FontWeight="SemiBold" Margin="0,0,0,6"/>
-        <TextBlock x:Name="SettingsAccountStatus" Margin="0,0,0,6" TextWrapping="Wrap" Foreground="#586F65"/>
-        <WrapPanel Margin="0,0,0,4">
-            <Button x:Name="SettingsSignIn" Content="登录 / 注册" Padding="12,5" Margin="0,0,8,8"/>
-            <Button x:Name="SettingsBindEmail" Content="绑定邮箱" Padding="12,5" Margin="0,0,8,8" Visibility="Collapsed"/>
-            <Button x:Name="SettingsSignOut" Content="退出账号" Padding="12,5" Margin="0,0,8,8" Visibility="Collapsed"/>
-        </WrapPanel>
-        <Separator Margin="0,0,0,12"/>
-        <Button x:Name="SettingsRecentlyDeleted" Content="最近删除" Margin="0,0,0,8" Padding="12,5" HorizontalAlignment="Left"/>
-        <WrapPanel Margin="0,0,0,8">
-            <Button x:Name="ExportTasksBackup" Content="导出待办备份" Padding="12,5" Margin="0,0,8,4"/>
-            <Button x:Name="ImportTasksBackup" Content="恢复待办备份" Padding="12,5" Margin="0,0,8,4"/>
-            <Button x:Name="ViewTasksBackupReceipt" Content="恢复历史" Padding="12,5" Margin="0,0,0,4"/>
-        </WrapPanel>
-        <TextBlock Text="版本更新" FontWeight="SemiBold" Margin="0,0,0,6"/>
-        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-            <Button x:Name="CheckUpdate" Content="检查更新" Padding="12,5"/>
-            <Button x:Name="OpenUpdate" Content="打开新版" Padding="12,5" Margin="8,0,0,0" Visibility="Collapsed"/>
-        </StackPanel>
-        <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" Foreground="#586F65" FontSize="12" Margin="0,0,0,12"/>
-        <DockPanel>
+    <Window.Resources>
+        <Style x:Key="SettingLabel" TargetType="Label">
+            <Setter Property="Padding" Value="0,0,10,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style TargetType="TabItem">
+            <Setter Property="Foreground" Value="#536B60"/>
+            <Setter Property="Padding" Value="13,6"/>
+            <Setter Property="Margin" Value="0,0,5,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="TabSurface" Background="Transparent" BorderBrush="Transparent"
+                                BorderThickness="1" CornerRadius="7" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
+                                              SnapsToDevicePixels="True"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="TabSurface" Property="Background" Value="#ECF2EE"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="TabSurface" Property="Background" Value="#E0EDE5"/>
+                                <Setter Property="Foreground" Value="#17604E"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="TabSurface" Property="BorderBrush" Value="#68887B"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid Margin="16,12,16,12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TabControl x:Name="SettingsTabs" SelectedIndex="0" BorderThickness="0" Background="Transparent"
+                    Padding="0" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+            <TabControl.Template>
+                <ControlTemplate TargetType="TabControl">
+                    <Grid KeyboardNavigation.TabNavigation="Local">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TabPanel IsItemsHost="True" Margin="0,0,0,8" KeyboardNavigation.TabIndex="1"/>
+                        <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#DFE8E1" BorderThickness="1" CornerRadius="9">
+                            <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"
+                                              KeyboardNavigation.TabIndex="2"/>
+                        </Border>
+                    </Grid>
+                </ControlTemplate>
+            </TabControl.Template>
+            <TabItem Header="常规">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="13,8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="142"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <WrapPanel Grid.ColumnSpan="2" Margin="0,3,0,7">
+                            <CheckBox x:Name="ShowOverview" Content="显示主窗口概览" Margin="0,0,13,5"/>
+                            <CheckBox x:Name="AutoStart" Content="登录 Windows 时自动启动" Margin="0,0,0,5"/>
+                        </WrapPanel>
+                        <Label Grid.Row="1" Target="{Binding ElementName=CardLayer}" Content="桌面卡片位置"
+                               Style="{StaticResource SettingLabel}"/>
+                        <ComboBox x:Name="CardLayer" Grid.Row="1" Grid.Column="1" Margin="0,0,0,4"
+                                  Style="{DynamicResource TaskOptionCombo}" AutomationProperties.Name="桌面卡片位置">
+                            <ComboBoxItem Content="普通窗口"/>
+                            <ComboBoxItem Content="置于桌面（置底）"/>
+                            <ComboBoxItem Content="桌面卡片置顶"/>
+                        </ComboBox>
+                        <Label Grid.Row="2" Target="{Binding ElementName=CloseBehavior}" Content="关闭主窗口时"
+                               Style="{StaticResource SettingLabel}"/>
+                        <ComboBox x:Name="CloseBehavior" Grid.Row="2" Grid.Column="1" Margin="0,0,0,4"
+                                  Style="{DynamicResource TaskOptionCombo}" AutomationProperties.Name="关闭主窗口时">
+                            <ComboBoxItem Content="退出应用"/>
+                            <ComboBoxItem Content="关闭时隐藏到托盘"/>
+                        </ComboBox>
+                        <Label Grid.Row="3" Target="{Binding ElementName=GlobalQuickHotkey}" Content="全局速记快捷键"
+                               Style="{StaticResource SettingLabel}"/>
+                        <ComboBox x:Name="GlobalQuickHotkey" Grid.Row="3" Grid.Column="1" Margin="0,0,0,4"
+                                  Style="{DynamicResource TaskOptionCombo}" AutomationProperties.Name="全局速记快捷键">
+                            <ComboBoxItem Content="关闭"/>
+                            <ComboBoxItem Content="Ctrl+Alt+N"/>
+                            <ComboBoxItem Content="Ctrl+Shift+N"/>
+                            <ComboBoxItem Content="Alt+Shift+N"/>
+                        </ComboBox>
+                        <Label Grid.Row="4" Target="{Binding ElementName=Theme}" Content="配色" Style="{StaticResource SettingLabel}"/>
+                        <ComboBox x:Name="Theme" Grid.Row="4" Grid.Column="1" Margin="0,0,0,4"
+                                  Style="{DynamicResource TaskOptionCombo}" AutomationProperties.Name="配色">
+                            <ComboBoxItem Content="森林绿"/>
+                            <ComboBoxItem Content="深海蓝"/>
+                            <ComboBoxItem Content="陶土红"/>
+                        </ComboBox>
+                        <Label Grid.Row="5" Target="{Binding ElementName=OpacityLevel}" Content="卡片背景不透明度"
+                               Style="{StaticResource SettingLabel}"/>
+                        <Slider x:Name="OpacityLevel" Grid.Row="5" Grid.Column="1" Minimum="0.55" Maximum="1" TickFrequency="0.05"
+                                Margin="0,4,0,3" VerticalAlignment="Center" IsSnapToTickEnabled="True"
+                                AutomationProperties.Name="卡片背景不透明度"/>
+                    </Grid>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="账号">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,13">
+                    <StackPanel>
+                        <TextBlock x:Name="SettingsAccountStatus" Margin="0,0,0,10" TextWrapping="Wrap" Foreground="#586F65"/>
+                        <WrapPanel>
+                            <Button x:Name="SettingsSignIn" Content="登录 / 注册" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                            <Button x:Name="SettingsBindEmail" Content="绑定邮箱" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6" Visibility="Collapsed"/>
+                            <Button x:Name="SettingsSignOut" Content="退出账号" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6" Visibility="Collapsed"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="数据">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,13">
+                    <StackPanel>
+                        <WrapPanel>
+                            <Button x:Name="ExportTasksBackup" Content="导出待办备份" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                            <Button x:Name="ImportTasksBackup" Content="恢复待办备份" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                            <Button x:Name="ViewTasksBackupReceipt" Content="恢复历史" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                        </WrapPanel>
+                        <Button x:Name="SettingsRecentlyDeleted" Content="最近删除" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="ChatGPT / MCP">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,13">
+                    <StackPanel>
+                        <CheckBox x:Name="McpEnabled" Content="允许 ChatGPT 访问随身待办"
+                                  Margin="0,0,0,10" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="McpAccountStatus" Margin="0,0,0,8" TextWrapping="Wrap" Foreground="#586F65"/>
+                        <TextBlock Text="开启后，本机插件可查询、新增、改期和完成当前账号的待办。"
+                                   TextWrapping="Wrap" Foreground="#586F65"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="更新">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,13">
+                    <StackPanel>
+                        <WrapPanel>
+                            <Button x:Name="CheckUpdate" Content="检查更新" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6"/>
+                            <Button x:Name="OpenUpdate" Content="打开新版" HorizontalAlignment="Left" Margin="0,0,8,8" Padding="11,6" Visibility="Collapsed"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" Foreground="#586F65" FontSize="12"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+        <DockPanel Grid.Row="1" Margin="0,10,0,0">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <Button x:Name="Reset" Content="恢复默认" Padding="12,6" Margin="0,0,8,0"/>
-                <Button x:Name="Save" Content="应用" IsDefault="True" Padding="16,6" Style="{DynamicResource PrimaryButton}"/>
+                <Button x:Name="Reset" Content="恢复默认" Padding="11,6" Margin="0,0,8,0"
+                        ToolTip="恢复常规设置的默认值"/>
+                <Button x:Name="Save" Content="应用" IsDefault="True" Padding="15,6" Style="{DynamicResource PrimaryButton}"/>
             </StackPanel>
             <TextBlock x:Name="VersionLabel" VerticalAlignment="Center" Foreground="#586F65" FontSize="12"/>
         </DockPanel>
-    </StackPanel>
-    </ScrollViewer>
+    </Grid>
 </Window>
