@@ -72,6 +72,7 @@ struct Index {
   @State private restMinutesInput: string = '5';
   @State private focusError: string = '';
   @State private focusTaskId: string = '';
+  @State private focusPanelTask: Todo | null = null;
   @State private focusStatus: string = 'idle';
   @State private focusSeconds: number = 25 * 60;
   @State private calendarEvents: SharedCalendarEvent[] = [];
@@ -455,6 +456,7 @@ struct Index {
     this.focusStorage = null;
     this.focus = new FocusTimer();
     this.focusTaskId = '';
+    this.focusPanelTask = null;
     this.focusError = '';
     this.configuredFocusMinutes = 25;
     this.focusMinutesInput = '25';
@@ -909,11 +911,16 @@ struct Index {
     if (!task || this.busy) { return; }
     this.openEditor(task);
     this.editingFailure = failure;
+    if (failure.field === 'listId' || failure.field === 'missing-list') {
+      this.editorList = '';
+      this.editorError = '清单无法上传，保存后将这条待办改为未分类。';
+      return;
+    }
     if (this.editorList && !this.lists.some((list: TodoList) => list.id === this.editorList)) { this.editorList = ''; }
     const field = this.syncFieldLabel(failure.field ?? '');
     this.editorError = field ? '请检查「' + field + '」后保存。' : '保存后会更新这次失败的同步操作。';
     if (failure.field === 'dueDate') { this.showDatePicker = true; }
-    const id = failure.field === 'missing-list' ? 'listId' : failure.field ?? '';
+    const id = failure.field ?? '';
     if (field) {
       setTimeout(() => {
         if (this.editorOpen && this.editingFailure === failure) {
@@ -1213,6 +1220,7 @@ struct Index {
       if (this.listSupport) {
         MenuItem({ content: '移动清单', builder: () => { this.listChoices(task); } }).enabled(!this.busy)
       }
+      MenuItem({ content: '专注计时' }).enabled(!this.busy).onClick(() => { this.focusPanelTask = task; })
       MenuItem({ content: '复制' }).enabled(!this.busy).onClick(() => { this.copyTask(task); })
     }
   }
@@ -2271,9 +2279,9 @@ struct Index {
     this.saveFocus();
   }
 
-  private returnToFocusTask(): void {
+  private openActiveFocus(): void {
     const task = this.tasks.find((item: Todo) => item.id === this.focusTaskId);
-    if (task) { this.quickOpen = false; this.openEditor(task); }
+    if (task) { this.focusPanelTask = task; }
     else { this.getUIContext().getPromptAction().showToast({ message: '原待办已不在清单中，可结束这次计时。' }); }
   }
 
@@ -2318,6 +2326,17 @@ struct Index {
   }
 
   @Builder
+  private focusScreen(task: Todo) {
+    Row({ space: 8 }) {
+      Text('专注计时').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+      Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(9)
+        .backgroundColor('#EAF1E9').fontColor('#21614E').onClick(() => { this.focusPanelTask = null; })
+    }.width('100%')
+    Text(task.title).fontSize(16).fontColor('#17392D').width('100%')
+    this.focusPanel(task)
+  }
+
+  @Builder
   private editor() {
     Row({ space: 8 }) {
       Text(this.editorCopy ? '复制为新待办' : this.original ? '编辑待办' : '新待办').fontSize(27).fontWeight(FontWeight.Bold)
@@ -2334,9 +2353,6 @@ struct Index {
         if (this.editorCopy) {
           Text('只复制内容和归类，不复制完成状态、重复设置或提醒。').fontSize(12).fontColor('#526F60').width('100%')
         }
-        if (this.original) {
-          this.focusPanel(this.original)
-        }
         Text('标题').fontSize(13).fontColor('#526F60').width('100%')
         TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).id('repair-title').maxLength(160).height(46)
           .onChange((value: string) => { this.editorTitle = value; })
@@ -2344,21 +2360,6 @@ struct Index {
         TextArea({ placeholder: '补充细节', text: this.editorNotes }).id('repair-notes').maxLength(1000).height(90)
           .onChange((value: string) => { this.editorNotes = value; })
         if (this.listSupport) {
-          Text('所属清单 · ' + this.listName(this.editorList)).fontSize(13).fontColor('#526F60').width('100%')
-          Scroll() {
-            Row({ space: 7 }) {
-              Button('未分类', { type: ButtonType.Normal }).id('repair-listId').height(34)
-                .backgroundColor(!this.editorList ? '#21614E' : '#EAF1E9')
-                .fontColor(!this.editorList ? '#FFFFFF' : '#21614E')
-                .onClick(() => { this.editorList = ''; })
-              ForEach(this.lists, (list: TodoList) => {
-                Button(list.name, { type: ButtonType.Normal }).height(34)
-                  .backgroundColor(this.editorList === list.id ? '#21614E' : '#EAF1E9')
-                  .fontColor(this.editorList === list.id ? '#FFFFFF' : '#21614E')
-                  .onClick(() => { this.editorList = list.id; })
-              }, (list: TodoList) => list.id)
-            }
-          }.scrollable(ScrollDirection.Horizontal).width('100%')
           Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
           Row({ space: 5 }) {
             ForEach(['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
@@ -2501,6 +2502,7 @@ struct Index {
       return true;
     }
     if (this.journalOpen) { this.closeJournal(); return true; }
+    if (this.focusPanelTask) { this.focusPanelTask = null; return true; }
     if (this.drawerOpen) { this.drawerOpen = false; return true; }
     if (this.smartOpen) { this.smartOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
@@ -2511,7 +2513,8 @@ struct Index {
       this.editorOpen = false;
       return true;
     }
-    if (this.screen === AppSection.CalendarShare || this.screen === AppSection.RecentlyDeleted || this.screen === AppSection.Backup) {
+    if (this.screen === AppSection.CalendarShare || this.screen === AppSection.RecentlyDeleted ||
+      this.screen === AppSection.Backup || this.screen === AppSection.Updates) {
       this.screen = AppSection.Settings;
       return true;
     }
@@ -2523,7 +2526,7 @@ struct Index {
       this.screen = AppSection.Main;
       return true;
     }
-    return this.screen === AppSection.Updates || this.editorOpen;
+    return this.editorOpen;
   }
 
   private headerTitle(): string {
@@ -2920,6 +2923,8 @@ struct Index {
         this.bulkReschedulePage()
       } else if (this.journalOpen && this.signedIn) {
         this.journalScreen()
+      } else if (this.focusPanelTask && this.signedIn) {
+        this.focusScreen(this.focusPanelTask)
       } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
       } else if (this.smartOpen && this.signedIn) {
@@ -2964,9 +2969,9 @@ struct Index {
           }
           if (this.focusTaskId && (this.focusStatus === 'running' || this.focusStatus === 'paused' || this.focusMode === 'rest')) {
             Row({ space: 6 }) {
-              Button((this.focusMode === 'rest' ? '休息 ' : '专注 ') + this.focusTime() + ' · 返回待办',
+              Button((this.focusMode === 'rest' ? '休息 ' : '专注 ') + this.focusTime() + ' · 查看计时',
                 { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
-                .enabled(!this.busy).onClick(() => { this.returnToFocusTask(); })
+                .enabled(!this.busy).onClick(() => { this.openActiveFocus(); })
               Button('结束', { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#526F60')
                 .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
             }.width('100%')

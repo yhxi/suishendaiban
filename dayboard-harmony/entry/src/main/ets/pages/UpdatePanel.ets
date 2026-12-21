@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
-import { downloadUpdate, findUpdate, installedVersion, openUpdate, saveUpdate, UpdatePackage } from '../sync/Updates';
+import { downloadUpdate, findUpdate, installedVersion, openUpdate, openUpdateInBrowser,
+  saveUpdate, UpdateDownload, UpdatePackage } from '../sync/Updates';
 
 @Component
 export struct UpdatePanel {
@@ -13,10 +14,18 @@ export struct UpdatePanel {
   @State private downloading: boolean = false;
   @State private transferOpen: boolean = false;
   @State private downloaded: string = '';
+  private active: boolean = false;
+  private activeDownload: UpdateDownload | null = null;
   onClose: () => void = () => {};
 
   aboutToAppear(): void {
+    this.active = true;
     this.check();
+  }
+
+  aboutToDisappear(): void {
+    this.active = false;
+    this.cancelDownload();
   }
 
   private context(): common.UIAbilityContext {
@@ -32,12 +41,13 @@ export struct UpdatePanel {
     try {
       this.version = installedVersion();
       const update = await findUpdate(this.version);
+      if (!this.active) { return; }
       this.update = update;
       this.status = update ? '发现新版本 v' + update.version : '当前已是最新版本';
     } catch (error) {
-      this.status = this.errorMessage(error as Error, '无法连接 GitHub，请检查网络后重试。');
+      if (this.active) { this.status = this.errorMessage(error as Error, '无法连接 GitHub，请检查网络后重试。'); }
     } finally {
-      this.checking = false;
+      if (this.active) { this.checking = false; }
     }
   }
 
@@ -51,22 +61,47 @@ export struct UpdatePanel {
       return;
     }
     this.downloading = true;
-    this.status = '正在下载更新…';
+    this.status = '正在连接下载服务器…';
     this.percent = 0;
+    let attempt: UpdateDownload | null = null;
     try {
-      this.downloaded = await downloadUpdate(this.context(), update, (value: number) => {
+      attempt = downloadUpdate(this.context(), update, (value: number) => {
+        if (!this.active || !attempt || this.activeDownload !== attempt) { return; }
         this.percent = Math.max(this.percent, value);
-        if (value === 99) {
-          this.status = '正在校验安装包…';
-        }
+        this.status = value >= 99 ? '正在校验安装包…' : '正在下载更新…';
       });
+      this.activeDownload = attempt;
+      const path = await attempt.result;
+      if (!this.active || this.activeDownload !== attempt) { return; }
+      this.downloaded = path;
       this.status = '下载完成';
     } catch (error) {
+      if (!this.active || this.activeDownload !== attempt) { return; }
       this.percent = 0;
-      this.status = this.errorMessage(error as Error, '下载失败，请检查网络后重试。');
+      this.status = this.errorMessage(error as Error, '下载失败，请重试或用浏览器下载。');
     } finally {
-      this.downloading = false;
+      if (this.activeDownload === attempt) {
+        this.activeDownload = null;
+        this.downloading = false;
+      }
     }
+  }
+
+  private cancelDownload(): void {
+    const attempt = this.activeDownload;
+    if (!attempt) { return; }
+    this.activeDownload = null;
+    attempt.cancel();
+    this.downloading = false;
+    this.percent = 0;
+    this.status = '已取消下载。';
+  }
+
+  private async openBrowser(): Promise<void> {
+    const update = this.update;
+    if (!update) { return; }
+    try { await openUpdateInBrowser(this.context(), update); }
+    catch (_) { if (this.active) { this.status = '无法打开浏览器，请在 GitHub 发行页下载。'; } }
   }
 
   private async transfer(open: boolean): Promise<void> {
@@ -102,7 +137,7 @@ export struct UpdatePanel {
         Text('版本更新').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
         Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(10)
           .fontColor('#17604E').backgroundColor('#E8EEE7')
-          .enabled(!this.downloading && !this.transferOpen).onClick(() => { this.onClose(); })
+          .onClick(() => { this.onClose(); })
       }.width('100%')
       Column({ space: 12 }) {
         if (this.version) {
@@ -129,10 +164,16 @@ export struct UpdatePanel {
             Button('保存到文件').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
               .enabled(!this.transferOpen).onClick(() => { this.transfer(false); })
           }.width('100%')
-        } else if (this.update && !this.downloading) {
-          Button('下载安装包').width('100%').backgroundColor('#17604E')
-            .onClick(() => { this.download(); })
-        } else if (!this.checking && !this.downloading) {
+        } else if (this.downloading) {
+          Button('取消下载').width('100%').fontColor('#17604E').backgroundColor('#E8EEE7')
+            .onClick(() => { this.cancelDownload(); })
+        } else if (this.update) {
+          Row({ space: 8 }) {
+            Button('下载安装包').layoutWeight(1).backgroundColor('#17604E').onClick(() => { this.download(); })
+            Button('用浏览器下载').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+              .onClick(() => { this.openBrowser(); })
+          }.width('100%')
+        } else if (!this.checking) {
           Button('重新检查').width('100%').fontColor('#17604E').backgroundColor('#E8EEE7')
             .onClick(() => { this.check(); })
         }

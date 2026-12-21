@@ -2,11 +2,14 @@ import { bundleManager, common, Want, wantConstant } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { fileIo, fileUri, hash, picker } from '@kit.CoreFileKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
+import { util } from '@kit.ArkTS';
 
 const REPO: string = 'yhxi/suishendaiban';
 const API: string = 'https://api.github.com/repos/' + REPO + '/releases?per_page=30';
 const DOWNLOAD_ROOT: string = 'https://github.com/' + REPO + '/releases/download/';
 const MAX_PACKAGE_SIZE: number = 100 * 1024 * 1024;
+const DOWNLOAD_IDLE_MS: number = 20000;
+const DOWNLOAD_LIMIT_MS: number = 120000;
 
 interface ReleaseAsset {
   name: string;
@@ -29,6 +32,11 @@ export interface UpdatePackage {
   size: number;
   sha256: string;
   url: string;
+}
+
+export interface UpdateDownload {
+  result: Promise<string>;
+  cancel: () => void;
 }
 
 function compareVersions(first: string, second: string): number {
@@ -98,35 +106,79 @@ export async function findUpdate(current: string): Promise<UpdatePackage | null>
   }
 }
 
-export async function downloadUpdate(context: common.UIAbilityContext, update: UpdatePackage,
-  progress: (percent: number) => void): Promise<string> {
+export function downloadUpdate(context: common.UIAbilityContext, update: UpdatePackage,
+  progress: (percent: number) => void): UpdateDownload {
   const path = context.cacheDir + '/' + update.fileName;
-  const staging = path + '.part';
+  const staging = path + '.' + util.generateRandomUUID() + '.part';
+  let canceled = false;
+  let closed = false;
+  let receivedBytes = 0;
+  let idleTimer = -1;
+  let stop: (error: Error) => void = () => {};
+  const interrupted = new Promise<string>((_resolve, reject) => { stop = reject; });
   const session = rcp.createSession({
     requestConfiguration: {
-      transfer: { autoRedirect: true, maxAutoRedirects: 4, timeout: { connectMs: 10000, transferMs: 120000 } },
+      transfer: { autoRedirect: true, maxAutoRedirects: 4,
+        timeout: { connectMs: 10000, transferMs: DOWNLOAD_LIMIT_MS, inactivityMs: DOWNLOAD_IDLE_MS } },
       tracing: {
         httpEventsHandler: {
           onDownloadProgress: (_total: number, received: number) => {
+            if (canceled || received <= receivedBytes) { return; }
+            receivedBytes = received;
+            resetIdleTimer();
             progress(Math.min(99, Math.floor(received * 100 / update.size)));
           }
         }
       }
     }
   });
-  try {
-    const response = await session.downloadToFile(update.url, { kind: 'file', file: staging, keepLocal: false });
-    if (response.statusCode !== 200 || (await fileIo.stat(staging)).size !== update.size ||
-      (await hash.hash(staging, 'sha256')).toLowerCase() !== update.sha256) {
-      throw new Error('安装包校验失败，请重新下载。');
+  const closeSession = (): void => {
+    if (closed) { return; }
+    closed = true;
+    try { session.close(); } catch (_) {}
+  };
+  const interrupt = (message: string): void => {
+    if (canceled) { return; }
+    canceled = true;
+    stop(new Error(message));
+    try { session.cancel(); } catch (_) {}
+    closeSession();
+  };
+  const resetIdleTimer = (): void => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { interrupt('下载长时间没有进展，请重试或用浏览器下载。'); }, DOWNLOAD_IDLE_MS);
+  };
+  resetIdleTimer();
+  const limitTimer = setTimeout(() => { interrupt('下载超时，请重试或用浏览器下载。'); }, DOWNLOAD_LIMIT_MS);
+  const transfer = async (): Promise<string> => {
+    try {
+      const response = await session.downloadToFile(update.url, { kind: 'file', file: staging, keepLocal: false });
+      clearTimeout(idleTimer);
+      if (canceled) { return ''; }
+      if (response.statusCode !== 200) { throw new Error('GitHub 下载失败，请重试或用浏览器下载。'); }
+      progress(99);
+      if ((await fileIo.stat(staging)).size !== update.size ||
+        (await hash.hash(staging, 'sha256')).toLowerCase() !== update.sha256) {
+        throw new Error('安装包校验失败，请重新下载。');
+      }
+      if (canceled) { return ''; }
+      await fileIo.rename(staging, path);
+      if (!canceled) { progress(100); }
+      return path;
+    } finally {
+      closeSession();
+      await fileIo.unlink(staging).catch(() => {});
     }
-    await fileIo.rename(staging, path);
-    progress(100);
-    return path;
-  } finally {
-    session.close();
-    await fileIo.unlink(staging).catch(() => {});
-  }
+  };
+  const result = Promise.race([transfer(), interrupted]).finally(() => {
+    clearTimeout(idleTimer);
+    clearTimeout(limitTimer);
+  });
+  return { result: result, cancel: () => { interrupt('已取消下载。'); } };
+}
+
+export async function openUpdateInBrowser(context: common.UIAbilityContext, update: UpdatePackage): Promise<void> {
+  await context.openLink(update.url, { appLinkingOnly: false });
 }
 
 export async function saveUpdate(context: common.UIAbilityContext, path: string, name: string): Promise<boolean> {
