@@ -1,5 +1,5 @@
 import { dateKey, fromDateKey } from './TaskViews';
-import { organizeTaskDrafts, SmartTaskDraft } from './SmartTaskDrafts';
+import { organizeTaskDrafts, SmartDraftDefaults, SmartTaskDraft } from './SmartTaskDrafts';
 
 @Observed
 class EditableTaskDraft {
@@ -68,6 +68,10 @@ struct SmartDraftCard {
 @Component
 export struct SmartTaskPanel {
   @Prop initialText: string = '';
+  @Prop initialDate: string = '';
+  @Prop initialNotes: string = '';
+  @Prop initialPriority: number = 0;
+  @Prop showScheduleHint: boolean = false;
   @State private transcript: string = '';
   @State private draftSource: string = '';
   @State private drafts: EditableTaskDraft[] = [];
@@ -95,7 +99,10 @@ export struct SmartTaskPanel {
   private generateDrafts(): void {
     const source = this.transcript;
     const prefix = (++this.generation).toString() + '-';
-    this.drafts = organizeTaskDrafts(source).map((draft: SmartTaskDraft, index: number) =>
+    const defaults: SmartDraftDefaults = {
+      dueDate: this.initialDate || null, notes: this.initialNotes, priority: this.initialPriority
+    };
+    this.drafts = organizeTaskDrafts(source, new Date(), defaults).map((draft: SmartTaskDraft, index: number) =>
       new EditableTaskDraft(prefix + index.toString(), draft));
     this.draftSource = source;
   }
@@ -139,6 +146,9 @@ export struct SmartTaskPanel {
       }.width('100%').layoutWeight(1).align(Alignment.Top)
       if (this.error) {
         Text(this.error).fontSize(13).fontColor('#9A3C2A').width('100%')
+      }
+      if (this.showScheduleHint) {
+        Text('重复和到点提醒可在保存后逐条设置。').fontSize(12).fontColor('#526F60').width('100%')
       }
       Button('确认保存', { type: ButtonType.Normal }).width('100%').height(46).borderRadius(12)
         .backgroundColor('#21614E').enabled(this.drafts.length > 0 && this.draftSource === this.transcript)

@@ -612,7 +612,7 @@ struct Index {
   private saveSmartDrafts(drafts: SmartTaskDraft[]): string {
     const store = this.store;
     if (!store || !this.smartOpen || this.busy || !drafts.length) { return '暂时无法保存，请重试。'; }
-    const listId = this.newTaskList() || undefined;
+    const listId = (this.editorOpen ? this.editorList : this.newTaskList()) || undefined;
     try {
       store.addTasks(drafts.map((draft: SmartTaskDraft): TaskFields => ({
         title: draft.title, dueDate: draft.dueDate, notes: draft.notes, priority: draft.priority, listId: listId
@@ -621,6 +621,7 @@ struct Index {
       return (error as Error).message === '全部待办最多 3000 条。' ? '全部待办最多 3000 条。' : '无法写入手机存储，草稿已保留。';
     }
     this.smartOpen = false;
+    this.editorOpen = false;
     this.quickOpen = false;
     this.quickTitle = '';
     this.display(store);
@@ -2321,6 +2322,10 @@ struct Index {
     Row({ space: 8 }) {
       Text(this.editorCopy ? '复制为新待办' : this.original ? '编辑待办' : '新待办').fontSize(27).fontWeight(FontWeight.Bold)
         .fontColor('#17392D').layoutWeight(1)
+      if (!this.original) {
+        Button('智能整理', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+          .enabled(!this.busy).onClick(() => { this.smartOpen = true; })
+      }
       Button('取消', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
         .enabled(!this.busy).onClick(() => { this.editorOpen = false; })
     }.width('100%')
@@ -2918,7 +2923,11 @@ struct Index {
       } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
       } else if (this.smartOpen && this.signedIn) {
-        SmartTaskPanel({ initialText: this.quickTitle, onClose: () => { this.smartOpen = false; },
+        SmartTaskPanel({ initialText: this.editorOpen ? this.editorTitle : this.quickTitle,
+          initialDate: this.editorOpen ? this.editorDate : '', initialNotes: this.editorOpen ? this.editorNotes : '',
+          initialPriority: this.editorOpen ? this.editorPriority : 0,
+          showScheduleHint: this.editorOpen && (this.editorRepeat !== 'none' || !!this.editorReminder),
+          onClose: () => { this.smartOpen = false; },
           onSave: (drafts: SmartTaskDraft[]): string => this.saveSmartDrafts(drafts) })
       } else if (this.editorOpen && this.signedIn) {
         this.editor()
@@ -2988,7 +2997,12 @@ struct Index {
               }
             }.height('100%').width('100%')
             if (!this.quickOpen) {
-              Button('＋').width(55).height(55).fontSize(30).fontColor('#FFFFFF').backgroundColor('#21614E')
+              Button({ type: ButtonType.Circle }) {
+                Stack({ alignContent: Alignment.Center }) {
+                  Row().width(19).height(2.5).borderRadius(1.25).backgroundColor('#FFFFFF')
+                  Row().width(2.5).height(19).borderRadius(1.25).backgroundColor('#FFFFFF')
+                }.width('100%').height('100%')
+              }.width(55).height(55).padding(0).backgroundColor('#21614E')
                 .margin({ right: 4, bottom: 8 }).accessibilityText('快速新建待办')
                 .enabled(!this.busy).onClick(() => { this.quickError = ''; this.quickOpen = true; })
             }

@@ -57,6 +57,12 @@ assert.equal(organizeTaskDrafts('下周一发报价', today)[0].dueDate, '2026-1
 assert.equal(organizeTaskDrafts('2026-02-30联系客户', today)[0].dueDate, null);
 assert.equal(organizeTaskDrafts('检查报价', today)[0].dueDate, null);
 assert.deepEqual(organizeTaskDrafts(' ；\n', today), []);
+assert.deepEqual(organizeTaskDrafts('明天给小林发报价；买牛奶', today, {
+  dueDate: '2026-12-24', notes: '检查新版报价', priority: 2
+}), [
+  { title: '给小林发报价', dueDate: '2026-12-22', notes: '检查新版报价', priority: 2 },
+  { title: '买牛奶', dueDate: '2026-12-24', notes: '', priority: 0 }
+]);
 
 const account = '00000000-0000-0000-0000-000000000001';
 const store = new TaskStore('/mock', account);

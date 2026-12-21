@@ -8,6 +8,12 @@ export interface SmartTaskDraft {
   priority: number;
 }
 
+export interface SmartDraftDefaults {
+  dueDate: string | null;
+  notes: string;
+  priority: number;
+}
+
 const DATE_PREFIX: RegExp = /^(今天|明天|后天|(?:本|这|下)?(?:周|星期)[一二三四五六日天]|(?:\d{4}年)?[一二两三四五六七八九十\d]{1,3}月[一二两三四五六七八九十\d]{1,3}[日号]|\d{4}-\d{2}-\d{2})(?:之前|以前|截止|前)?\s*/;
 const CLAUSE_BOUNDARY: RegExp = /[。！？!?；;\n]+|[，,]?\s*(?:然后(?:再)?|接着|另外|再就是)[，,：:\s]*|[，,]\s*(?=(?:今天|明天|后天|(?:本|这|下)?(?:周|星期)[一二三四五六日天]|[一二两三四五六七八九十\d]{1,3}月[一二两三四五六七八九十\d]{1,3}[日号]|\d{4}-\d{2}-\d{2}|上午|下午|晚上|还要|记得|帮我))/;
 const CLOCK_PREFIX: RegExp = /^((?:凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(?:\d{1,2}[:：]\d{2}|[零一二两三四五六七八九十\d]{1,3}(?:点|时)(?:(?:[零一二两三四五六七八九十\d]{1,3}分)|半|一刻|三刻)?))\s*/;
@@ -68,7 +74,8 @@ function clockNote(raw: string): string {
   return '时间：' + hours.toString().padStart(2, '0') + ':' + minutes.toString().padStart(2, '0');
 }
 
-export function organizeTaskDrafts(transcript: string, today: Date = new Date()): SmartTaskDraft[] {
+export function organizeTaskDrafts(transcript: string, today: Date = new Date(),
+  defaults?: SmartDraftDefaults): SmartTaskDraft[] {
   const drafts: SmartTaskDraft[] = [];
   for (const clause of transcript.split(CLAUSE_BOUNDARY)) {
     const original = clause.trim().replace(/^[，,、\s]+|[，,、\s]+$/g, '');
@@ -91,15 +98,23 @@ export function organizeTaskDrafts(transcript: string, today: Date = new Date())
         if (dueDate) { previous.dueDate = dueDate; }
         if (clock) { previous.notes = [previous.notes, clockNote(clock[1].trim())].filter((value: string) => !!value).join('\n'); }
       } else {
-        drafts.push({ title: original, dueDate: null, notes: '', priority: 0 });
+        drafts.push({ title: original, dueDate: null, notes: '', priority: drafts.length === 0 ? defaults?.priority ?? 0 : 0 });
       }
       continue;
     }
     const notes: string[] = [];
     if (clock) { notes.push(clockNote(clock[1].trim())); }
     if (note && note.index > 0) { notes.push(note[1].trim()); }
-    const priority = flag && flag.index > 0 ? (flag[1] === '紧急' ? 2 : flag[1] === '重要' ? 1 : 0) : 0;
+    const priority = flag && flag.index > 0 ? (flag[1] === '紧急' ? 2 : flag[1] === '重要' ? 1 : 0) :
+      (drafts.length === 0 ? defaults?.priority ?? 0 : 0);
     drafts.push({ title: title, dueDate: dueDate, notes: notes.join('\n'), priority: priority });
+  }
+  if (defaults && drafts.length > 0) {
+    drafts.forEach((draft: SmartTaskDraft) => { draft.dueDate = draft.dueDate ?? defaults.dueDate; });
+    const editorNotes = defaults.notes.trim();
+    if (editorNotes && drafts[0].notes !== editorNotes) {
+      drafts[0].notes = drafts[0].notes ? editorNotes + '\n' + drafts[0].notes : editorNotes;
+    }
   }
   return drafts;
 }
