@@ -29,6 +29,7 @@ if (-not $DayboardOwnsMutex) { $mutex = [Threading.Mutex]::new($false, $mutexNam
 
 function Read-AppResource($fileName) {
     if (Test-Path Variable:DayboardResources) {
+        if (-not $DayboardResources.ContainsKey($fileName)) { throw "缺少应用资源：$fileName" }
         $DayboardResources[$fileName]
     } else {
         [IO.File]::ReadAllText((Join-Path $PSScriptRoot $fileName))
@@ -42,6 +43,7 @@ $script:updateCode = Read-AppResource 'Updates.ps1'
 . ([scriptblock]::Create((Read-AppResource 'LunarCalendar.ps1')))
 . ([scriptblock]::Create((Read-AppResource 'MonitorLayouts.ps1')))
 . ([scriptblock]::Create((Read-AppResource 'TaskBackup.ps1')))
+. ([scriptblock]::Create((Read-AppResource 'TaskTemplates.ps1')))
 
 function Read-Markup($fileName) {
     $source = [IO.StringReader]::new((Read-AppResource $fileName))
@@ -1294,13 +1296,19 @@ function Set-GlobalQuickHotkey([int]$choice) {
 }
 
 function Add-QuickTaskBatch([string[]]$titles, $due, $listId) {
-    if (-not $titles.Count -or $titles.Count -gt 100 -or $script:tasks.Count + $titles.Count -gt 3000) {
+    $entries = @(foreach ($title in $titles) { @{ title = $title; notes = ''; priority = 0 } })
+    Add-TaskBatch $entries $due $listId
+}
+
+function Add-TaskBatch([object[]]$entries, $due, $listId) {
+    if (-not $entries.Count -or $entries.Count -gt 100 -or $script:tasks.Count + $entries.Count -gt 3000) {
         throw '每批最多 100 条，全部待办最多 3000 条。'
     }
     $items = @(
-        foreach ($title in $titles) {
+        foreach ($entry in $entries) {
+            $title = [string]$entry.title
             if (-not $title.Trim() -or $title.Length -gt 160) { throw '每条标题须为 1–160 个字符。' }
-            $task = New-Task $title.Trim() $due
+            $task = New-Task $title.Trim() $due ([string]$entry.notes) ([int]$entry.priority)
             $task | Add-Member -NotePropertyName listId -NotePropertyValue $listId
             $task | Add-Member -NotePropertyName repeat -NotePropertyValue 'none'
             $task
@@ -1308,7 +1316,7 @@ function Add-QuickTaskBatch([string[]]$titles, $due, $listId) {
     )
     $ops = @(
         foreach ($task in $items) {
-            $body = @{ id=$task.id; title=$task.title; dueDate=$task.dueDate; notes=''; priority=0 }
+            $body = @{ id=$task.id; title=$task.title; dueDate=$task.dueDate; notes=$task.notes; priority=$task.priority }
             if ($listId) { $body.listId = $listId }
             New-SyncOperation 'POST' '/v1/tasks' $body
         }
@@ -3007,6 +3015,7 @@ try {
     $submit.Add_Click({ Submit-Task })
     $cancel.Add_Click({ Set-Editor $null })
     $main.FindName('BulkRescheduleTasks').Add_Click({ Open-BulkReschedule })
+    $main.FindName('TaskTemplates').Add_Click({ Open-TaskTemplates $main })
     $main.FindName('DeleteEditingTask').Add_Click({
         if (-not $script:editingId) { return }
         if ([Windows.MessageBox]::Show($main,'删除这项待办？7 天内可在设置中恢复。','删除待办','YesNo','Question') -ne 'Yes') { return }
@@ -3113,6 +3122,22 @@ try {
 
     if ($SmokeDirectory) {
         $main.Show()
+        $script:templateSmokePassed = $false
+        $templateSmokeTimer = [Windows.Threading.DispatcherTimer]::new()
+        $templateSmokeTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+        $templateSmokeTimer.Add_Tick({
+            $dialog = $main.OwnedWindows | Where-Object { $_.IsVisible -and $_.Title -eq '待办模板' } | Select-Object -First 1
+            if (-not $dialog) { return }
+            try {
+                $script:templateSmokePassed = $dialog.FindName('TemplateList').Items.Count -ge 2 -and
+                    $dialog.FindName('TemplatePreview').Items.Count -gt 0
+            } finally { $dialog.Close() }
+        })
+        $templateSmokeTimer.Start()
+        try {
+            $main.FindName('TaskTemplates').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        } finally { $templateSmokeTimer.Stop() }
+        if (-not $script:templateSmokePassed) { throw '安装包内的待办模板窗口未载入内置模板。' }
         $settingsSmoke = Open-Window 'Settings.xaml'
         if (-not $settingsSmoke.FindName('CheckUpdate') -or -not $settingsSmoke.FindName('OpenUpdate') -or -not $settingsSmoke.FindName('SettingsSignIn') -or -not $settingsSmoke.FindName('SettingsSignOut') -or $main.FindName('Account').Visibility -ne 'Collapsed') { throw '更新按钮未加载。' }
         $settingsSmoke.Close()

@@ -13,6 +13,8 @@ import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
+import { SmartTaskPanel } from './SmartTaskPanel';
+import { SmartTaskDraft } from './SmartTaskDrafts';
 import { LocalJournal } from './LocalJournal';
 import { eventCountdown, upcomingTime } from './UpcomingEvent';
 import { CalendarLocalPhase, CalendarReadView, calendarLocalCaption } from './CalendarReadView';
@@ -123,6 +125,7 @@ struct Index {
   @State private quickOpen: boolean = false;
   @State private quickTitle: string = '';
   @State private quickError: string = '';
+  @State private smartOpen: boolean = false;
   @State private editorOpen: boolean = false;
   @State private editorTitle: string = '';
   @State private editorNotes: string = '';
@@ -490,6 +493,7 @@ struct Index {
     this.quickOpen = false;
     this.quickTitle = '';
     this.quickError = '';
+    this.smartOpen = false;
     this.editorOpen = false;
     this.query = '';
     this.browseQuery = '';
@@ -603,6 +607,25 @@ struct Index {
     this.editorTitle = this.quickTitle;
     this.editorDate = this.newTaskDate() ?? '';
     this.quickOpen = false;
+  }
+
+  private saveSmartDrafts(drafts: SmartTaskDraft[]): string {
+    const store = this.store;
+    if (!store || !this.smartOpen || this.busy || !drafts.length) { return '暂时无法保存，请重试。'; }
+    const listId = this.newTaskList() || undefined;
+    try {
+      store.addTasks(drafts.map((draft: SmartTaskDraft): TaskFields => ({
+        title: draft.title, dueDate: draft.dueDate, notes: draft.notes, priority: draft.priority, listId: listId
+      })));
+    } catch (error) {
+      return (error as Error).message === '全部待办最多 3000 条。' ? '全部待办最多 3000 条。' : '无法写入手机存储，草稿已保留。';
+    }
+    this.smartOpen = false;
+    this.quickOpen = false;
+    this.quickTitle = '';
+    this.display(store);
+    this.refresh();
+    return '';
   }
 
   private pickerDate(time: string): Date {
@@ -2442,6 +2465,8 @@ struct Index {
         }
         Button('更多', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
           .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.expandQuick(); })
+        Button('智能整理', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.smartOpen = true; })
         Button('关闭', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
           .fontColor('#526F60').backgroundColor('#FFFFFF').onClick(() => { this.quickOpen = false; })
       }.width('100%')
@@ -2472,6 +2497,7 @@ struct Index {
     }
     if (this.journalOpen) { this.closeJournal(); return true; }
     if (this.drawerOpen) { this.drawerOpen = false; return true; }
+    if (this.smartOpen) { this.smartOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
       this.quickOpen = false;
       return true;
@@ -2891,6 +2917,9 @@ struct Index {
         this.journalScreen()
       } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
+      } else if (this.smartOpen && this.signedIn) {
+        SmartTaskPanel({ initialText: this.quickTitle, onClose: () => { this.smartOpen = false; },
+          onSave: (drafts: SmartTaskDraft[]): string => this.saveSmartDrafts(drafts) })
       } else if (this.editorOpen && this.signedIn) {
         this.editor()
       } else {

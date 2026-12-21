@@ -244,6 +244,16 @@ export class TaskStore {
     this.persist(this.document.tasks, this.document.pending.concat(change));
   }
 
+  addTasks(fields: TaskFields[]): void {
+    if (!fields.length) { return; }
+    if (this.visible().length + fields.length > 3000) { throw new Error('全部待办最多 3000 条。'); }
+    const time = new Date().toISOString();
+    const changes = fields.map((task: TaskFields): PendingChange => ({
+      kind: 'add', taskId: util.generateRandomUUID(), time: time, fields: task
+    }));
+    this.persist(this.document.tasks, this.document.pending.concat(changes));
+  }
+
   importBackup(lists: TodoList[], tasks: Todo[], skipped: BackupReceiptEntry[] = []): void {
     const time = new Date().toISOString();
     const pending = this.document.pending.slice();

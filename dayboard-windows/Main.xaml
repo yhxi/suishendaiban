@@ -114,6 +114,8 @@
                                 <Label Target="{Binding ElementName=TaskSearch}" Content="搜索任务" Padding="0,0,0,4" Foreground="#596F67"/>
                                 <TextBox x:Name="TaskSearch" Height="32" ToolTip="搜索任务标题和备注" AutomationProperties.Name="搜索任务"/>
                             </StackPanel>
+                            <Button x:Name="TaskTemplates" DockPanel.Dock="Right" Content="待办模板"
+                                    Height="32" Margin="12,0,0,0" VerticalAlignment="Bottom"/>
                             <StackPanel>
                             <TextBlock x:Name="DateStamp" Foreground="#596F67" FontSize="13"/>
                             <TextBlock x:Name="ViewTitle" Text="全部待办" FontSize="33" FontWeight="SemiBold" Margin="0,6,0,0"/>
