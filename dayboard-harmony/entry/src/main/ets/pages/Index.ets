@@ -9,7 +9,7 @@ import { TodoWidget } from '../widget/TodoWidget';
 import { WidgetSettings } from './WidgetSettings';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
-import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
+import { copyTaskDraft, describeSyncProblem, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
 import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
@@ -163,6 +163,8 @@ struct Index {
   @State private editorCopy: boolean = false;
   @State private lastSyncAt: string = '';
   @State private lastSyncProblem: string = '';
+  @State private lastSyncDiagnostic: string = '';
+  @State private showSyncDiagnostic: boolean = false;
   @State private syncNowRunning: boolean = false;
   @State private syncState: SyncState | null = null;
   @State private deletedTasks: DeletedTask[] = [];
@@ -294,6 +296,8 @@ struct Index {
     this.uploadError = '';
     this.consecutiveSyncFailures = 0;
     this.lastSyncProblem = '';
+    this.lastSyncDiagnostic = '';
+    this.showSyncDiagnostic = false;
     this.display(store);
   }
 
@@ -346,23 +350,25 @@ struct Index {
       this.consecutiveSyncFailures = 0;
       this.uploadError = '';
       this.lastSyncProblem = '';
+      this.lastSyncDiagnostic = '';
+      this.showSyncDiagnostic = false;
     } catch (error) {
       if (this.cloud !== cloud) { return; }
       const message = (error as Error).message;
+      this.lastSyncDiagnostic = '';
       if (message === LOGIN_REQUIRED) {
         this.lastSyncProblem = '账号登录已过期，请重新登录。';
         this.syncState = null;
         this.syncAuthRequired = true;
       } else if (message?.startsWith('服务器未确认操作')) {
-        this.lastSyncProblem = message;
+        this.lastSyncProblem = '云端还未确认本次操作';
         this.consecutiveSyncFailures = 0;
         this.syncState = null;
         this.uploadError = message;
       } else {
-        const code = (error as BusinessError).code;
-        this.lastSyncProblem = /^HTTP \d{3}$/.test(message) ? '同步请求返回 ' + message + '。' :
-          message?.startsWith('云端请求过于频繁') ? '云端请求过于频繁，请稍后再试。' :
-            Number.isInteger(code) ? '同步请求失败（错误 ' + code.toString() + '）。' : '这次同步没有得到云端确认。';
+        const problem = describeSyncProblem(message, (error as BusinessError).code);
+        this.lastSyncProblem = problem.summary;
+        this.lastSyncDiagnostic = problem.diagnostic;
         if (++this.consecutiveSyncFailures >= 3) {
           this.syncState = null;
           this.uploadError = '暂未连接云端';
@@ -531,6 +537,8 @@ struct Index {
     this.syncState = null;
     this.lastSyncAt = '';
     this.lastSyncProblem = '';
+    this.lastSyncDiagnostic = '';
+    this.showSyncDiagnostic = false;
     this.deletedTasks = [];
     this.deletedError = '';
     this.undoTask = null;
@@ -1081,41 +1089,46 @@ struct Index {
           }
         }
       }.width('100%')
-      if (this.syncExpanded && this.failed > 0) {
-        ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
-          Row({ space: 5 }) {
-            Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
-              (failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
-              '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
-              .fontSize(12).fontColor('#773D2D').layoutWeight(1).maxLines(4)
-            if (!failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
-              Button('修改', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
-                .onClick(() => { this.editFailedTask(failure); })
-            }
-            if (failure.conflicts) {
-              Button('解决冲突', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
-                .onClick(() => { this.chooseTaskConflict(failure); })
-            } else if (failure.missingList && (failure.kind === 'add' || failure.kind === 'edit')) {
-              Button('改为未分类并重试', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
-                .onClick(() => { this.retryUncategorized(failure); })
-            } else {
-              Button('重试此项', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
-                .onClick(() => { this.retryTaskSync(failure); })
-            }
-          }.width('100%')
-        }, (failure: FailedTaskChange) => failure.taskId + ':' + failure.time + ':' + failure.kind)
-        if (this.failed > 5) {
-          Row({ space: 5 }) {
-            Button('上一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled(this.syncPage > 0)
-              .onClick(() => { this.syncPage--; })
-            Text((this.syncPage + 1).toString() + ' / ' + Math.ceil(this.failed / 5).toString())
-              .fontSize(11).fontColor('#526F60').layoutWeight(1)
-            Button('下一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled((this.syncPage + 1) * 5 < this.failed)
-              .onClick(() => { this.syncPage++; })
-          }.width('100%')
-        }
-      }
+      if (this.syncExpanded && this.failed > 0) { this.syncFailureRows() }
     }.width('100%').padding({ left: 5, right: 5, top: 2, bottom: 2 })
+  }
+
+  @Builder
+  private syncFailureRows() {
+    Column({ space: 7 }) {
+      ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
+        Row({ space: 5 }) {
+          Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
+            (failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
+            '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
+            .fontSize(12).fontColor('#773D2D').layoutWeight(1).maxLines(4)
+          if (!failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
+            Button('修改', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+              .onClick(() => { this.editFailedTask(failure); })
+          }
+          if (failure.conflicts) {
+            Button('解决冲突', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+              .onClick(() => { this.chooseTaskConflict(failure); })
+          } else if (failure.missingList && (failure.kind === 'add' || failure.kind === 'edit')) {
+            Button('改为未分类并重试', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+              .onClick(() => { this.retryUncategorized(failure); })
+          } else {
+            Button('重试此项', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+              .onClick(() => { this.retryTaskSync(failure); })
+          }
+        }.width('100%')
+      }, (failure: FailedTaskChange) => failure.taskId + ':' + failure.time + ':' + failure.kind)
+      if (this.failed > 5) {
+        Row({ space: 5 }) {
+          Button('上一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled(this.syncPage > 0)
+            .onClick(() => { this.syncPage--; })
+          Text((this.syncPage + 1).toString() + ' / ' + Math.ceil(this.failed / 5).toString())
+            .fontSize(11).fontColor('#526F60').layoutWeight(1)
+          Button('下一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled((this.syncPage + 1) * 5 < this.failed)
+            .onClick(() => { this.syncPage++; })
+        }.width('100%')
+      }
+    }.width('100%')
   }
 
   @Builder
@@ -2239,28 +2252,74 @@ struct Index {
     }.width('100%').layoutWeight(1)
   }
 
+  private syncStatusHeading(): string {
+    if (this.syncAuthRequired) { return '需要重新登录'; }
+    if (this.syncNowRunning) { return '正在同步'; }
+    if (this.lastSyncProblem) { return this.lastSyncProblem; }
+    if (this.failed > 0) { return '有待办需要处理'; }
+    if (this.pending > 0) { return '有待办等待上传'; }
+    return this.syncLabel();
+  }
+
+  private async syncFromSettings(): Promise<void> {
+    if (this.syncAuthRequired) { this.screen = AppSection.Account; return; }
+    if (this.syncNowRunning || this.busy) { return; }
+    this.syncNowRunning = true;
+    try { await this.refresh(true); } finally { this.syncNowRunning = false; }
+  }
+
   @Builder
   private syncStatusSettings() {
     Scroll() {
       Column({ space: 12 }) {
-        Column({ space: 9 }) {
-          Text('最近成功同步 · ' + (this.localTimeLabel(this.lastSyncAt) || '本机暂无记录'))
-            .fontSize(15).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
-          Text('待上传 ' + Math.max(0, this.pending - this.failed).toString() + ' 项 · 失败 ' + this.failed.toString() + ' 项')
-            .fontSize(13).fontColor('#526F60').width('100%')
-          if (this.lastSyncProblem) {
-            Text('最近一次 · ' + this.lastSyncProblem).fontSize(13).fontColor('#8E4338').width('100%')
+        Column({ space: 10 }) {
+          Text(this.syncStatusHeading()).fontSize(22).fontWeight(FontWeight.Bold)
+            .fontColor(this.lastSyncProblem && !this.syncNowRunning ? '#8E4338' : '#17392D').width('100%')
+          if (this.syncAuthRequired) {
+            Text('本机待办已保留，登录后继续同步。').fontSize(13).fontColor('#526F60').width('100%')
+          } else if (this.lastSyncProblem && !this.syncNowRunning) {
+            Text('本机待办可继续使用，应用会自动重试。').fontSize(13).fontColor('#526F60').width('100%')
           }
-          this.syncBar()
-          Button(this.syncNowRunning ? '正在同步…' : '立即同步', { type: ButtonType.Normal })
-            .width('100%').backgroundColor('#21614E').enabled(!this.syncNowRunning && !this.busy && !this.syncAuthRequired)
-            .onClick(async () => {
-              this.syncNowRunning = true;
-              try { await this.refresh(true); } finally { this.syncNowRunning = false; }
-            });
-        }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+          Text('上次成功同步 · ' + (this.localTimeLabel(this.lastSyncAt) || '暂无记录'))
+            .fontSize(13).fontColor('#526F60').width('100%')
+          Button(this.syncAuthRequired ? '重新登录' : '立即同步', { type: ButtonType.Normal })
+            .width('100%').height(42).borderRadius(10).backgroundColor('#21614E')
+            .enabled(!this.syncNowRunning && !this.busy).onClick(() => { this.syncFromSettings(); });
+        }.width('100%').padding(16).borderRadius(12).backgroundColor('#FFFFFF')
+        Row({ space: 14 }) {
+          this.syncCount('待上传', Math.max(0, this.pending - this.failed), '#17392D')
+          this.syncCount('上传失败', this.failed, this.failed > 0 ? '#8E4338' : '#17392D')
+        }.width('100%')
+        if (this.failed > 0) {
+          Column({ space: 10 }) {
+            Text('待处理的待办').fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+            this.syncFailureRows()
+          }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+        }
+        if (this.lastSyncDiagnostic && !this.syncAuthRequired) {
+          Column({ space: 4 }) {
+            Button({ type: ButtonType.Normal }) {
+              Row() {
+                Text('诊断详情').fontSize(13).fontColor('#526F60').layoutWeight(1)
+                Text(this.showSyncDiagnostic ? '收起' : '展开').fontSize(12).fontColor('#21614E')
+              }.width('100%')
+            }.width('100%').padding(8).backgroundColor('#F2F5F2')
+              .onClick(() => { this.showSyncDiagnostic = !this.showSyncDiagnostic; })
+            if (this.showSyncDiagnostic) {
+              Text('错误代码 · ' + this.lastSyncDiagnostic).fontSize(12).fontColor('#526F60').width('100%').padding(8)
+            }
+          }.width('100%')
+        }
       }.width('100%')
     }.width('100%').layoutWeight(1).align(Alignment.Top)
+  }
+
+  @Builder
+  private syncCount(label: string, count: number, color: string) {
+    Column({ space: 4 }) {
+      Text(count.toString() + ' 项').fontSize(20).fontWeight(FontWeight.Medium).fontColor(color)
+      Text(label).fontSize(12).fontColor('#526F60')
+    }.layoutWeight(1).alignItems(HorizontalAlign.Start).padding(13).borderRadius(10).backgroundColor('#EAF1EC')
   }
 
   @Builder

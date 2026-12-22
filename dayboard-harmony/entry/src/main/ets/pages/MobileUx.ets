@@ -2,6 +2,22 @@ import { TaskFields, Todo } from '../sync/Cloud';
 
 export type SyncNotice = 'quiet' | 'loading' | 'pending' | 'offline' | 'failed' | 'signin';
 
+export interface SyncProblem {
+  summary: string;
+  diagnostic: string;
+}
+
+export function describeSyncProblem(message: string, code: number): SyncProblem {
+  if (code === 1007900028) { return { summary: '云端请求超时', diagnostic: code.toString() }; }
+  if (message?.startsWith('云端请求过于频繁')) {
+    return { summary: '同步请求过于频繁', diagnostic: 'HTTP 429' };
+  }
+  if (/^HTTP \d{3}$/.test(message)) {
+    return { summary: message.startsWith('HTTP 5') ? '云端服务暂时不可用' : '云端未接受本次同步请求', diagnostic: message };
+  }
+  return { summary: '这次同步没有得到云端确认', diagnostic: Number.isInteger(code) ? code.toString() : '' };
+}
+
 export function syncNotice(loginRequired: boolean, failed: number, pending: number, error: string,
   ready: boolean, confirmedOnce: boolean): SyncNotice {
   if (loginRequired) { return 'signin'; }

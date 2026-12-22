@@ -31,6 +31,7 @@ function compile(name) {
 const { CloudHttpError, LOGIN_REQUIRED } = compile('Cloud');
 const { TaskStore } = compile('TaskStore');
 const { SyncEngine } = compile('SyncEngine');
+const { describeSyncProblem } = compile('../pages/MobileUx');
 const account = '00000000-0000-0000-0000-000000000001';
 const row = (id, title) => ({
   id, title, dueDate: null, notes: '', priority: 0, createdAt: '2026-01-01T00:00:00Z', updatedAt: '', completedAt: null
@@ -48,7 +49,8 @@ async function checkOfflineNotice() {
   const code = ts.transpileModule(`class Index { ${methods.join('\n')} }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 }
   }).outputText;
-  const Index = new Function('SyncEngine', 'LOGIN_REQUIRED', `${code}\nreturn Index;`)(SyncEngine, LOGIN_REQUIRED);
+  const Index = new Function('SyncEngine', 'LOGIN_REQUIRED', 'describeSyncProblem', `${code}\nreturn Index;`)(
+    SyncEngine, LOGIN_REQUIRED, describeSyncProblem);
   const index = new Index();
   const state = { revision: 2, windows: { revision: 2 }, harmony: { revision: 2 } };
   let failure = new Error('offline');
@@ -74,9 +76,15 @@ async function checkOfflineNotice() {
   failure = new Error('offline');
   await index.refresh();
   assert.equal(index.uploadError, '');
+  failure = Object.assign(new Error('Timeout was reached'), {code: 1007900028});
+  await index.refresh();
+  assert.equal(index.lastSyncProblem, '云端请求超时');
+  assert.equal(index.lastSyncDiagnostic, '1007900028');
+  assert.equal(index.uploadError, '');
   failure = new Error(LOGIN_REQUIRED);
   await index.refresh();
   assert.equal(index.syncAuthRequired, true);
+  assert.equal(index.lastSyncDiagnostic, '');
 }
 
 (async () => {
