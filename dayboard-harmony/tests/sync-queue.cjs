@@ -216,7 +216,7 @@ async function checkLocalEditOrder() {
   assert.equal(store.visible().find(t => t.id === 'z').listId, null);
   assert.equal(store.visible().find(t => t.id === 'z').repeat, 'none');
   console.log('PASS: v1 migration, retained optimistic changes, same-ID ordering, independent flush, restart, retry, ack race, transient errors, stale snapshot');
-})().then(localListAndAsyncDate).catch(error => { console.error(error); process.exitCode = 1; });
+})().then(localListAndAsyncDate).then(immediateOperations).catch(error => { console.error(error); process.exitCode = 1; });
 
 async function localListAndAsyncDate() {
   const store = new TaskStore('/async-list',account);
@@ -284,4 +284,60 @@ async function localListAndAsyncDate() {
   assert.equal(restoredAgain.visible()[0].listId,null);
   assert.deepEqual(restoredAgain.visible()[0].tags,['家里','工作']);
   console.log('PASS: local list operations upload in order, tags round-trip, duplicate collision recovery and date commit');
+}
+
+async function immediateOperations() {
+  const store=new TaskStore('/instant-operations',account);
+  const base={...row('old','原任务'),dueDate:'2026-12-22',listId:'work'};
+  store.accept({...snap(1,[base]),lists:[{id:'work',name:'工作'}]});
+  const source=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/Index.ets'),'utf8');
+  const start=source.indexOf('  private async commitLocalChange(');
+  const method=source.slice(start,source.indexOf('\n  }',start)+4);
+  const compiled=ts.transpileModule('class Index { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText;
+  const Index=new Function(compiled+'\nreturn Index;')();
+  const index=new Index();
+  let frame;
+  index.store=store;
+  index.display=()=>{index.tasks=store.visible(index.localChangePreview??undefined);};
+  const ops=[
+    {kind:'add',taskId:'new',time:'2026-12-22T08:00:00Z',fields:{title:'新增',listId:'work'}},
+    {kind:'edit',taskId:'new',time:'2026-12-22T08:00:01Z',fields:{dueDate:'2026-12-24',priority:2,listId:null}},
+    {kind:'complete',taskId:'new',time:'2026-12-22T08:00:02Z',fields:{},completed:true}
+  ];
+  for(const op of ops) {
+    index.afterLocalFrame=()=>new Promise(r=>frame=r);
+    const count=store.pendingCount;
+    const result=index.commitLocalChange(store,op);
+    assert.equal(store.pendingCount,count,'must render before durable enqueue');
+    const preview=index.tasks.find(x=>x.id==='new');
+    if(op.kind==='add') assert.equal(preview.title,'新增');
+    if(op.kind==='edit') assert.deepEqual([preview.dueDate,preview.priority,preview.listId],['2026-12-24',2,null]);
+    if(op.kind==='complete') assert.equal(preview.completedAt,op.time);
+    store.accept({...snap(store.revision+1,[base]),lists:[{id:'work',name:'工作'}]});
+    index.display();
+    assert.deepEqual(index.tasks.find(x=>x.id==='new'),preview,'older remote snapshot must not revert preview');
+    frame(); assert.equal(await result,true);
+    assert.equal(store.pendingCount,count+1);
+    assert.deepEqual(new TaskStore('/instant-operations',account).visible(),index.tasks);
+  }
+  const io=modules['@kit.CoreFileKit'].fileIo;
+  const fsync=io.fsync;
+  index.afterLocalFrame=async()=>{};
+  const oldRows=store.visible();
+  io.fsync=async()=>{throw new Error('injected disk failure');};
+  const result=index.commitLocalChange(store,{kind:'edit',taskId:'new',time:'2026-12-22T08:00:03Z',fields:{priority:1}});
+  assert.equal(index.tasks.find(x=>x.id==='new').priority,1);
+  assert.equal(await result,false);
+  io.fsync=fsync;
+  assert.deepEqual(index.tasks,oldRows);
+  const listAdd={kind:'list-add',taskId:'quick-list',time:'2026-12-22T08:00:04Z',fields:{title:'快速分类'}};
+  assert.equal(store.visibleLists(listAdd).at(-1).name,'快速分类');
+  assert(!store.lists.some(x=>x.id==='quick-list'));
+  await store.createList('快速分类',listAdd.taskId);
+  assert(store.lists.some(x=>x.id==='quick-list'));
+  const listDelete={kind:'list-remove',taskId:'work',time:'2026-12-22T08:00:05Z',fields:{}};
+  assert.equal(store.visible(listDelete).find(x=>x.id==='old').listId,null);
+  assert.equal(store.visibleLists(listDelete).some(x=>x.id==='work'),false);
+  assert.equal(store.visible().find(x=>x.id==='old').listId,'work');
+  console.log('PASS: add, edit, move, priority, completion render before storage; stale snapshot overlay, disk rollback, exact list IDs, optimistic list deletion.');
 }

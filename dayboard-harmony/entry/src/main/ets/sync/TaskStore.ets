@@ -93,11 +93,13 @@ export class TaskStore {
     }
   }
 
-  get lists(): TodoList[] {
+  get lists(): TodoList[] { return this.visibleLists(); }
+
+  visibleLists(preview?: PendingChange): TodoList[] {
     const lists = new Map<string, TodoList>();
     (this.document.lists ?? []).forEach((list: TodoList) => { lists.set(list.id, list); });
     const rejectedLists = new Set<string>();
-    for (const change of this.document.pending) {
+    for (const change of (preview ? this.document.pending.concat(preview) : this.document.pending)) {
       if (change.kind === 'list-add' && change.rejectionStatus !== undefined) { rejectedLists.add(change.taskId); }
       if (change.kind === 'list-add' && !lists.has(change.taskId)) {
         const label = change.fields.title ?? '';
@@ -308,9 +310,9 @@ export class TaskStore {
     return title;
   }
 
-  async createList(name: string): Promise<void> {
+  async createList(name: string, id: string = util.generateRandomUUID()): Promise<void> {
     const title = this.validateListName('', name);
-    await this.enqueueAsync({ kind: 'list-add', taskId: util.generateRandomUUID(),
+    await this.enqueueAsync({ kind: 'list-add', taskId: id,
       time: new Date().toISOString(), fields: { title: title } });
   }
 
@@ -543,13 +545,13 @@ export class TaskStore {
       deleted, undefined, undefined, undefined, snapshot.tagsSupported === true);
   }
 
-  visible(): Todo[] {
+  visible(preview?: PendingChange): Todo[] {
     const tasks = new Map<string, Todo>();
     for (const task of this.document.tasks) {
       tasks.set(task.id, task);
     }
     const rejectedLists = new Set<string>();
-    for (const change of this.document.pending) {
+    for (const change of (preview ? this.document.pending.concat(preview) : this.document.pending)) {
       if (change.kind === 'list-add' && change.rejectionStatus !== undefined) { rejectedLists.add(change.taskId); }
       if (change.kind === 'list-add' || change.kind === 'list-rename') { continue; }
       if (change.kind === 'list-remove') {

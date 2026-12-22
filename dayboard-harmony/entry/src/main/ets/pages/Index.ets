@@ -9,7 +9,7 @@ import { CalendarDelivery, BrowseDay, SharedCalendarEvent, calendarUploadConfirm
 import { TodoWidget } from '../widget/TodoWidget';
 import { WidgetSettings } from './WidgetSettings';
 import { BulkMovePanel } from './BulkMovePanel';
-import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
+import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, PendingChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, describeSyncProblem, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
@@ -18,6 +18,7 @@ import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planB
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
 import { TaskRowsSource } from './TaskRowsSource';
+import { AgendaRow, AgendaRowsSource, dayAgenda } from './DayAgenda';
 import { SmartTaskPanel } from './SmartTaskPanel';
 import { SmartTaskDraft } from './SmartTaskDrafts';
 import { TaskTemplatePanel } from './TaskTemplatePanel';
@@ -53,7 +54,7 @@ class LocalEditFrame extends FrameCallback {
 @Entry
 @Component
 struct Index {
-  @State @Watch('refreshTaskRows') private tasks: Todo[] = [];
+  @State private tasks: Todo[] = [];
   @State private backupMessage: string = '';
   @State private backupPlan: BackupPlan | null = null;
   @State private backupRows: BackupReceiptRow[] = [];
@@ -94,7 +95,7 @@ struct Index {
   @State private focusPanelTask: Todo | null = null;
   @State private focusStatus: string = 'idle';
   @State private focusSeconds: number = 25 * 60;
-  @State private calendarEvents: SharedCalendarEvent[] = [];
+  @State @Watch('refreshTaskRows') private calendarEvents: SharedCalendarEvent[] = [];
   @State private calendarLocalPhase: CalendarLocalPhase = 'unread';
   @State private calendarLocalReadAt: number = 0;
   @State private calendarRecurringIncomplete: boolean = false;
@@ -103,7 +104,7 @@ struct Index {
   @State private calendarChoices: CalendarSource[] = [];
   @State private calendarChoice: number = -1;
   @State private calendarSharing: boolean = false;
-  @State private calendarDisplay: boolean = false;
+  @State @Watch('refreshTaskRows') private calendarDisplay: boolean = false;
   @State private calendarPendingClear: boolean = false;
   @State private calendarBusy: boolean = false;
   @State private calendarConfirmClear: boolean = false;
@@ -137,6 +138,8 @@ struct Index {
   @State private browseQuery: string = '';
   private viewCache: TaskViewCache = new TaskViewCache();
   private taskRowsSource: TaskRowsSource = new TaskRowsSource();
+  private agendaRowsSource: AgendaRowsSource = new AgendaRowsSource();
+  @State private agendaRowCount: number = 0;
   @State private visibleRowCount: number = 0;
   private listScroller: Scroller = new Scroller();
   private calendarScroller: Scroller = new Scroller();
@@ -202,13 +205,16 @@ struct Index {
   @State private message: string = '';
   private cloud: Cloud | null = null;
   private clock: number = -1;
+  private retryClock: number = -1;
   private store: TaskStore | null = null;
   private localFollowup: TaskStore | null = null;
   private quickDatePreview: Todo | null = null;
+  private localChangePreview: PendingChange | null = null;
   private reminders: LocalReminders | null = null;
   private reminderApplying: boolean = false;
   private original: Todo | null = null;
   private loading: Promise<void> | null = null;
+  private syncAgain: boolean = false;
   private holidays: HolidayCalendar | null = null;
 
   async aboutToAppear(): Promise<void> {
@@ -276,6 +282,14 @@ struct Index {
         if (this.screen === AppSection.CalendarShare && !this.calendarReceiptPending) { this.checkCalendarDelivery(); }
       }, 15000);
     }
+    if (this.retryClock < 0) {
+      // A short foreground retry for newly queued offline edits, then the normal
+      // 15-second refresh interval; no extra permission or background service.
+      this.retryClock = setInterval(() => {
+        if (this.pending > this.failed && !this.loading && !this.busy &&
+          this.consecutiveSyncFailures > 0 && this.consecutiveSyncFailures < 4) { this.refresh(); }
+      }, 5000);
+    }
     if (this.calendarReceiptClock < 0) {
       this.calendarReceiptClock = setInterval(() => {
         if (this.screen === AppSection.CalendarShare && this.calendarReceiptPending) { this.checkCalendarDelivery(); }
@@ -294,6 +308,8 @@ struct Index {
   private stopPageTimers(): void {
     clearInterval(this.clock);
     this.clock = -1;
+    clearInterval(this.retryClock);
+    this.retryClock = -1;
     clearInterval(this.calendarReceiptClock);
     this.calendarReceiptClock = -1;
   }
@@ -312,7 +328,6 @@ struct Index {
     this.cloud = new Cloud(session.token);
     this.calendarShare = new SystemCalendar(context, session.accountId);
     this.updateCalendarSettings();
-    this.refreshCalendar(false);
     this.loading = null;
     this.username = session.username;
     this.signedIn = true;
@@ -325,13 +340,16 @@ struct Index {
     this.lastSyncDiagnostic = '';
     this.showSyncDiagnostic = false;
     this.display(store);
+    this.afterLocalFrame().then(() => {
+      if (this.store === store) { this.refreshCalendar(false); }
+    }).catch(() => {});
   }
 
   private display(store: TaskStore, localEdit: boolean = false): void {
-    const nextTasks = this.previewDates(store.visible());
+    const nextTasks = this.previewDates(store.visible(this.localChangePreview ?? undefined));
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
     if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
-    const nextLists = store.lists;
+    const nextLists = store.visibleLists(this.localChangePreview ?? undefined);
     if (this.lists.length !== nextLists.length ||
       !this.lists.every((list: TodoList, index: number) => list.id === nextLists[index].id && list.name === nextLists[index].name)) {
       this.lists = nextLists;
@@ -352,7 +370,7 @@ struct Index {
     if (this.screen === AppSection.Backup) { this.loadBackupHistory(store); }
     const wasReady = this.ready;
     this.ready = true;
-    if (this.quickDatePreview) { return; }
+    if (this.quickDatePreview || this.localChangePreview) { return; }
     if (localEdit) {
       this.scheduleLocalFollowup(store);
     } else if (this.localFollowup !== store) {
@@ -381,7 +399,8 @@ struct Index {
       if (this.localFollowup !== store) { return; }
       this.localFollowup = null;
       if (this.store !== store) { return; }
-      this.refresh();
+      if (this.loading) { this.syncAgain = true; }
+      else { this.refresh(); }
       this.updateWidget();
       this.reconcileReminders();
     }).catch(() => {});
@@ -512,7 +531,13 @@ struct Index {
       }
       if (!this.loading) {
         this.loading = this.sync(cloud, store).finally(() => {
-          if (this.cloud === cloud) { this.loading = null; }
+          if (this.cloud === cloud) {
+            this.loading = null;
+            if (this.syncAgain) {
+              this.syncAgain = false;
+              this.refresh();
+            }
+          }
         });
       }
       await this.loading;
@@ -586,11 +611,14 @@ struct Index {
     this.reminderMessage = '';
     this.reminderTimes = {};
     this.loading = null;
+    this.syncAgain = false;
     this.signedIn = false;
     this.ready = false;
     this.drawerOpen = false;
     this.quickDatePreview = null;
+    this.localChangePreview = null;
     this.tasks = [];
+    this.refreshTaskRows();
     this.lists = [];
     this.listSupport = false;
     this.tagsSupport = false;
@@ -707,19 +735,49 @@ struct Index {
     return id;
   }
 
-  private saveQuick(): void {
+  private async saveQuick(): Promise<void> {
     const store = this.store;
     const title = this.quickTitle.trim();
-    if (!store || !title) { return; }
-    try {
-      this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
-        listId: this.newTaskList() || undefined, tags: this.tagsSupport && this.filter.startsWith('tag:') ? [this.filter.slice(4)] : undefined });
-      this.display(store, true);
-      this.quickOpen = false;
-      this.quickTitle = '';
-    } catch (_) {
+    if (!store || !title || this.busy) { return; }
+    const change: PendingChange = { kind: 'add', taskId: util.generateRandomUUID(), time: new Date().toISOString(),
+      fields: { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
+        listId: this.newTaskList() || undefined, tags: this.tagsSupport && this.filter.startsWith('tag:') ? [this.filter.slice(4)] : undefined } };
+    this.busy = true;
+    this.quickOpen = false;
+    this.quickTitle = '';
+    const saved = await this.commitLocalChange(store, change);
+    if (this.store !== store) { return; }
+    this.busy = false;
+    if (saved) { this.scheduleLocalFollowup(store); }
+    else {
+      this.quickOpen = true;
+      this.quickTitle = title;
       this.quickError = '无法写入手机存储，已保留输入。';
     }
+  }
+
+  // The durable queue remains authoritative. Overlay one in-flight edit on any
+  // arriving snapshot, render before I/O, then reconcile or rollback after fsync.
+  private async commitLocalChange(store: TaskStore, change: PendingChange): Promise<boolean> {
+    this.localChangePreview = change;
+    this.display(store);
+    let saved = false;
+    try {
+      await this.afterLocalFrame();
+      if (this.store !== store) { return false; }
+      await store.waitForLocalWrite();
+      if (this.store !== store) { return false; }
+      await store.enqueueAsync(change);
+      saved = true;
+    } catch (_) {
+      // The caller restores input or reports failure; display rolls back to disk.
+    } finally {
+      if (this.store === store) {
+        this.localChangePreview = null;
+        this.display(store, saved);
+      }
+    }
+    return saved;
   }
 
   private expandQuick(): void {
@@ -846,14 +904,21 @@ struct Index {
           store.retryFailed(this.editingFailure, fields);
           this.editingFailure = null;
         } else if (Object.keys(changes).length) {
-          await store.enqueueAsync({ kind: 'edit', taskId: original.id, time: time, fields: changes });
+          this.editorOpen = false;
+          if (!await this.commitLocalChange(store, { kind: 'edit', taskId: original.id, time: time, fields: changes })) {
+            throw new Error('本机保存失败');
+          }
           if (changes.dueDate !== undefined) {
             this.undoExpectedDate = changes.dueDate;
             this.offerUndo(original, 'date');
           }
         }
       } else {
-        taskId = this.addLocal(store, fields);
+        taskId = util.generateRandomUUID();
+        this.editorOpen = false;
+        if (!await this.commitLocalChange(store, { kind: 'add', taskId: taskId, time: time, fields: fields })) {
+          throw new Error('本机保存失败');
+        }
         this.quickTitle = '';
       }
       this.display(store, true);
@@ -873,6 +938,7 @@ struct Index {
         }
       }
     } catch (_) {
+      if (this.store === store) { this.editorOpen = true; }
       this.editorError = '未能写入手机存储，待办仍在编辑框中，请重试。';
     } finally {
       this.reminderApplying = false;
@@ -881,23 +947,25 @@ struct Index {
     }
   }
 
-  private setDone(task: Todo): void {
+  private async setDone(task: Todo): Promise<void> {
     const store = this.store;
     if (!store || this.busy) {
       return;
     }
-    try {
-      const current = this.tasks.find((row: Todo) => row.id === task.id);
-      if (!current || !!current.completedAt !== !!task.completedAt) { return; }
-      const completed = !current.completedAt;
-      store.enqueue({ kind: 'complete', taskId: current.id, time: new Date().toISOString(),
-        fields: {}, completed: completed });
+    const current = this.tasks.find((row: Todo) => row.id === task.id);
+    if (!current || !!current.completedAt !== !!task.completedAt) { return; }
+    const completed = !current.completedAt;
+    this.busy = true;
+    const saved = await this.commitLocalChange(store, { kind: 'complete', taskId: current.id,
+      time: new Date().toISOString(), fields: {}, completed: completed });
+    if (this.store !== store) { return; }
+    this.busy = false;
+    if (saved) {
       this.undoExpectedDone = completed;
       this.offerUndo(current, 'completion');
-      this.display(store, true);
-    } catch (_) {
-      this.display(store);
-      this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，请重试。' });
+      this.scheduleLocalFollowup(store);
+    } else {
+      this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，已恢复，请重试。' });
     }
   }
 
@@ -1002,14 +1070,30 @@ struct Index {
       catch (error) { return (error as Error).message; }
     }
     this.busy = true;
+    const selected = this.selectedList;
+    const newId = id || util.generateRandomUUID();
+    this.localChangePreview = { kind: removing ? 'list-remove' : id ? 'list-rename' : 'list-add',
+      taskId: newId, time: new Date().toISOString(), fields: { title: name } };
+    this.display(store);
+    let saved = false;
     try {
+      await this.afterLocalFrame();
+      if (this.store !== store) { return '账号已变更，请重试。'; }
+      await store.waitForLocalWrite();
       if (removing) { await store.removeList(id); }
       else if (id) { await store.renameList(id, name); }
-      else { await store.createList(name); }
-      this.display(store, true);
+      else { await store.createList(name, newId); }
+      saved = true;
       return '';
     } catch (error) { return (error as Error).message || '无法保存清单，请重试。'; }
-    finally { this.busy = false; }
+    finally {
+      if (this.store === store) {
+        this.localChangePreview = null;
+        this.busy = false;
+        this.display(store, saved);
+        if (!saved && selected && this.lists.some((list: TodoList) => list.id === selected)) { this.selectedList = selected; }
+      }
+    }
   }
 
   private removeTask(task: Todo): void {
@@ -1288,9 +1372,20 @@ struct Index {
 
   private refreshTaskRows(property: string = ''): void {
     // Explicitly rebuild the filtered projection (ArkUI proxies can retain identity).
-    this.viewCache.invalidateList();
+    if (!property || property === 'tasks') { this.viewCache.invalidateTasks(); }
+    if (property === 'calendarEvents') { this.calendarView.invalidateEvents(); }
+    if (property === 'upcomingNow' && (this.page !== '清单' || this.filter !== '即将提醒')) { return; }
+    if ((property === 'calendarEvents' || property === 'calendarDisplay') && this.page !== '日历') { return; }
+    if (property === 'selectedDay' && this.page !== '日历') { return; }
+    if (this.page === '浏览') { return; }
     const rows = this.visibleTasks();
-    this.taskRowsSource.replace(rows, property === 'today' || property === 'lists');
+    if (this.page === '日历') {
+      const agenda = dayAgenda(rows, this.calendarDisplay ? this.calendarView.day(this.calendarEvents, this.selectedDay) : [], this.selectedDay, this.reminderTimes);
+      this.agendaRowsSource.replace(agenda, property === 'today' || property === 'lists');
+      this.agendaRowCount = agenda.length;
+    } else {
+      this.taskRowsSource.replace(rows, property === 'today' || property === 'lists');
+    }
     this.visibleRowCount = rows.length;
   }
 
@@ -1398,7 +1493,7 @@ struct Index {
     this.editorRepeat = 'none';
   }
 
-  private moveTask(task: Todo, listId: string | null): void {
+  private async moveTask(task: Todo, listId: string | null): Promise<void> {
     const store = this.store;
     if (!store || this.busy || !this.listSupport) { return; }
     const current = this.tasks.find((row: Todo) => row.id === task.id);
@@ -1407,12 +1502,23 @@ struct Index {
       this.getUIContext().getPromptAction().showToast({ message: '这份清单已不存在，请重新选择。' });
       return;
     }
-    try {
-      store.enqueue({ kind: 'edit', taskId: current.id, time: new Date().toISOString(), fields: { listId: listId } });
-      this.display(store, true);
-    } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '移动未保存，请重试。' });
-    }
+    await this.quickEdit(store, current, { listId: listId }, '移动');
+  }
+
+  private async quickEdit(store: TaskStore, task: Todo, fields: TaskFields, label: string): Promise<void> {
+    this.busy = true;
+    const saved = await this.commitLocalChange(store, { kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: fields });
+    if (this.store !== store) { return; }
+    this.busy = false;
+    if (saved) { this.scheduleLocalFollowup(store); }
+    else { this.getUIContext().getPromptAction().showToast({ message: label + '未保存，已恢复，请重试。' }); }
+  }
+
+  private changePriority(task: Todo, priority: number): void {
+    const store = this.store;
+    const current = this.tasks.find((row: Todo) => row.id === task.id);
+    if (!store || this.busy || !current || current.completedAt || current.priority === priority) { return; }
+    this.quickEdit(store, current, { priority: priority }, '优先级');
   }
 
   private moveIntoSelectedList(ids: string[]): string {
@@ -1470,8 +1576,7 @@ struct Index {
       }.width('100%').height(36).padding({ left: 10, right: 10 }).borderRadius(8).backgroundColor('#F5F7F5')
         .enabled(!this.busy).onClick(() => {
           this.quickRescheduleTask = null;
-          const current = this.tasks.find((row: Todo) => row.id === task.id);
-          if (current && !current.completedAt) { this.openEditor(current); this.showDatePicker = true; }
+          this.chooseQuickDate(task);
         });
     }.width('100%').constraintSize({ maxWidth: 420 }).padding(16).borderRadius(18).backgroundColor('#FFFFFF')
   }
@@ -1482,9 +1587,29 @@ struct Index {
       MenuItem({ content: '今天' }).onClick(() => { this.reschedule(task, 0); })
       MenuItem({ content: '明天' }).onClick(() => { this.reschedule(task, 1); })
       MenuItem({ content: '下周一' }).onClick(() => { this.reschedule(task, 2); })
-      MenuItem({ content: '选其他日期' }).onClick(() => {
-        if (!this.busy && !task.completedAt) { this.openEditor(task); this.showDatePicker = true; }
-      })
+      MenuItem({ content: '选其他日期' }).onClick(() => { this.chooseQuickDate(task); })
+    }
+  }
+
+  private chooseQuickDate(task: Todo): void {
+    if (this.busy || task.completedAt) { return; }
+    this.getUIContext().showDatePickerDialog({
+      selected: fromDateKey(task.dueDate ?? this.today),
+      onAccept: (value: DatePickerResult) => {
+        if (value.year !== undefined && value.month !== undefined && value.day !== undefined) {
+          this.rescheduleTo(task, dateKey(new Date(value.year, value.month, value.day)));
+        }
+      }
+    });
+  }
+
+  @Builder
+  private priorityChoices(task: Todo) {
+    Menu() {
+      ForEach(['普通', '重要', '紧急'], (label: string, index: number) => {
+        MenuItem({ content: label }).selected(task.priority === index)
+          .onClick(() => { this.changePriority(task, index); })
+      }, (label: string) => label)
     }
   }
 
@@ -1505,6 +1630,7 @@ struct Index {
     Menu() {
       if (!task.completedAt) {
         MenuItem({ content: '改期', builder: () => { this.dateChoices(task); } }).enabled(!this.busy)
+        MenuItem({ content: '设置优先级', builder: () => { this.priorityChoices(task); } }).enabled(!this.busy)
       }
       if (this.listSupport) {
         MenuItem({ content: '移动清单', builder: () => { this.listChoices(task); } }).enabled(!this.busy)
@@ -1716,6 +1842,10 @@ struct Index {
         Text(this.dayDescription(this.selectedDay)).fontSize(12).fontColor('#73511F').width('100%')
       }
     }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
+      .gesture(PanGesture({ direction: PanDirection.Horizontal, distance: 24 })
+        .onActionEnd((event: GestureEvent) => {
+          if (Math.abs(event.offsetX) >= 50) { this.selectedDay = moveMonth(this.selectedDay, event.offsetX < 0 ? 1 : -1); }
+        }))
   }
 
   private rememberOffset(scroller: Scroller, destination: string): void {
@@ -1776,11 +1906,11 @@ struct Index {
         }
         ListItem() {
           Row() {
-            Text(section === '日历' ? dayTitle(this.selectedDay) + ' · 我的待办' : this.query.trim() ? '搜索结果' :
+            Text(section === '日历' ? dayTitle(this.selectedDay) + ' · 日程与待办' : this.query.trim() ? '搜索结果' :
               this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' :
                  this.filter.startsWith('tag:') ? '#' + this.filter.slice(4) : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
-            Text(this.visibleRowCount.toString() + ' 项').fontSize(13).fontColor('#526F60')
+            Text((section === '日历' ? this.agendaRowCount : this.visibleRowCount).toString() + ' 项').fontSize(13).fontColor('#526F60')
             if (section === '清单' && this.selectedList && this.listSupport) {
               Button('批量加入', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
                 .margin({ left: 8 }).fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
@@ -1792,28 +1922,33 @@ struct Index {
             }
           }.width('100%').padding({ top: 8, bottom: 3 })
         }
-        if (this.visibleRowCount === 0) {
+        if ((section === '日历' ? this.agendaRowCount : this.visibleRowCount) === 0) {
           ListItem() {
-            Text(this.ready ? (section === '日历' ? '当天没有待办' : '这里暂无待办') : '下拉从云端加载待办')
+            Text(this.ready ? (section === '日历' ? '当天没有日程或待办' : '这里暂无待办') : '下拉从云端加载待办')
               .fontSize(14).fontColor('#526F60').width('100%').padding(14)
               .backgroundColor('#FFFFFF').borderRadius(12)
           }
+        } else if (section === '日历') {
+          LazyForEach(this.agendaRowsSource, (item: AgendaRow) => {
+            if (item.task) {
+              ListItem() {
+                Column({ space: 0 }) {
+                  Text('● 我的待办' + (item.timeLabel ? ' · 提醒 ' + item.timeLabel : ' · 未设时间'))
+                    .fontSize(11).fontColor('#21614E').width('100%').padding({ left: 13, top: 10 })
+                  this.taskRow(item.task)
+                }.width('100%').borderRadius(12).backgroundColor('#FFFFFF')
+              }.swipeAction({ end: () => { this.deleteAction(item.task as Todo); }, edgeEffect: SwipeEdgeEffect.None })
+            } else if (item.event) {
+              ListItem() { this.calendarEventRow(item.event, this.selectedDay) }
+            }
+          }, (item: AgendaRow) => item.key)
         } else {
           LazyForEach(this.taskRowsSource, (task: Todo) => {
             ListItem() { this.taskRow(task) }
               .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
           }, (task: Todo) => this.taskRowKey(task))
         }
-        if (section === '日历' && this.systemCalendarCount(this.selectedDay) > 0) {
-          ListItem() {
-            Text('系统日程 · 只读').fontSize(16).fontColor('#17392D').width('100%').padding({ top: 5, bottom: 3 })
-          }
-          ForEach(this.calendarView.day(this.calendarEvents, this.selectedDay), (event: SharedCalendarEvent) => {
-            ListItem() {
-              this.calendarEventRow(event, this.selectedDay)
-            }
-          }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
-        }
+
       }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
         .onAppear(() => { this.restoreOffset(scroller, section); })
         .onScrollStop(() => { this.rememberOffset(scroller, section); })
@@ -1823,13 +1958,13 @@ struct Index {
   @Builder
   private calendarEventRow(event: SharedCalendarEvent, date: string) {
     Row({ space: 10 }) {
-      Blank().width(3).height(37).borderRadius(2).backgroundColor('#5A8071')
+      Blank().width(3).height(37).borderRadius(2).backgroundColor('#25658A')
       Column({ space: 4 }) {
-        Text(eventTimeLabel(event, date)).fontSize(12).fontColor('#496A5C').width('100%')
+        Text('系统日程 · 只读 · ' + eventTimeLabel(event, date)).fontSize(12).fontColor('#25658A').width('100%')
         Text(event.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-    }.width('100%').padding(9).borderRadius(9).backgroundColor('#F6FAF7')
+    }.width('100%').padding(9).borderRadius(9).backgroundColor('#EEF6FC')
   }
 
   @Builder

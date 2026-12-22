@@ -26,6 +26,11 @@ export class CalendarReadView {
   private browseKey: string = '';
   private grouped: BrowseDay[] = [];
 
+  invalidateEvents(): void {
+    this.source = null;
+    this.browseSource = null;
+  }
+
   private ensureSource(events: SharedCalendarEvent[]): void {
     if (events === this.source) { return; }
     this.source = events;

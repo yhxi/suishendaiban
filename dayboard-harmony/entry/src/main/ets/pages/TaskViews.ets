@@ -262,6 +262,13 @@ export class TaskViewCache {
 
   invalidateList(): void { this.listSource = null; }
 
+  invalidateTasks(): void {
+    this.listSource = null;
+    this.browseSource = null;
+    this.countSource = null;
+    this.tagSource = null;
+  }
+
   list(tasks: Todo[], day: string, filter: string, query: string, today: string, listId: string): Todo[] {
     const key = JSON.stringify([day, filter, query, today, listId]);
     if (this.listSource !== tasks || this.listKey !== key) {
