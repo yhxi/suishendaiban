@@ -40,3 +40,10 @@ assert.equal(holidays.mark(today),'休');
 assert.equal(holidays.mark('2027-02-14'),'班');
 assert.equal(holidays.mark('2027-02-15'),'');
 console.log('PASS: copy draft isolation, quiet/error sync priority, calendar completed-only dots and holiday/rest markers.');
+
+// The IME must resize the viewport rather than offset only the focused field;
+// the quick composer and bottom navigation remain siblings after the flexible body.
+const indexSource = fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/Index.ets'),'utf8');
+assert.match(indexSource, /aboutToAppear\(\)[\s\S]*?setKeyboardAvoidMode\(KeyboardAvoidMode\.RESIZE\)/);
+assert.match(indexSource, /\.layoutWeight\(1\)\.constraintSize\(\{ minHeight: 0 \}\)\.clip\(true\)[\s\S]*?if \(this\.quickOpen\) \{\s*this\.quickEntry\(\)\s*\}\s*this\.navigation\(\)/);
+console.log('PASS: keyboard viewport resizing and bottom composer/navigation layout contract.');

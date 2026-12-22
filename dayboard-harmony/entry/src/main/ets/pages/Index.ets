@@ -1,6 +1,6 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
-import { FrameCallback } from '@kit.ArkUI';
+import { FrameCallback, KeyboardAvoidMode } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
@@ -228,6 +228,9 @@ struct Index {
   @State private holidays: HolidayCalendar | null = null;
 
   async aboutToAppear(): Promise<void> {
+    // Resize the whole usable page with the IME; OFFSET only moves the focused
+    // input and can leave the controls below it hidden behind the keyboard.
+    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
     TodoWidget.onQuickEntry = () => { this.openWidgetQuick(); };
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const session = await loadSession();
@@ -3818,7 +3821,9 @@ struct Index {
                 .margin({ right: 4, bottom: 8 }).accessibilityText('快速新建待办')
                 .enabled(!this.busy && !this.quickSaving).onClick(() => { this.quickError = ''; this.quickOpen = true; })
             }
-          }.width('100%').layoutWeight(1)
+          }.width('100%').layoutWeight(1).constraintSize({ minHeight: 0 }).clip(true)
+          // Keep both composer rows and navigation in the resized viewport.
+          // Only the scrollable task area gives up height as the IME opens.
           if (this.quickOpen) {
             this.quickEntry()
           }
