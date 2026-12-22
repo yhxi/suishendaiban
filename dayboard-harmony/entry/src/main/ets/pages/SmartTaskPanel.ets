@@ -1,5 +1,5 @@
 import { dateKey, fromDateKey } from './TaskViews';
-import { organizeTaskDrafts, SmartDraftDefaults, SmartTaskDraft } from './SmartTaskDrafts';
+import { organizeTaskDrafts, SmartDraftDefaults, SmartTaskDraft, usableReminder } from './SmartTaskDrafts';
 
 @Observed
 class EditableTaskDraft {
@@ -8,6 +8,7 @@ class EditableTaskDraft {
   dueDate: string | null;
   notes: string;
   priority: number;
+  reminderTime: string;
 
   constructor(key: string, draft: SmartTaskDraft) {
     this.key = key;
@@ -15,6 +16,7 @@ class EditableTaskDraft {
     this.dueDate = draft.dueDate;
     this.notes = draft.notes;
     this.priority = draft.priority;
+    this.reminderTime = draft.reminderTime ?? '';
   }
 }
 
@@ -22,6 +24,7 @@ class EditableTaskDraft {
 struct SmartDraftCard {
   @ObjectLink draft: EditableTaskDraft;
   @State private calendarOpen: boolean = false;
+  @State private reminderOpen: boolean = false;
   onRemove: () => void = () => {};
 
   build() {
@@ -41,6 +44,7 @@ struct SmartDraftCard {
           Button('清除日期', { type: ButtonType.Normal }).height(34).fontSize(12)
             .fontColor('#526F60').backgroundColor('#FFFFFF').onClick(() => {
               this.draft.dueDate = null;
+              this.draft.reminderTime = '';
               this.calendarOpen = false;
             })
         }
@@ -57,6 +61,21 @@ struct SmartDraftCard {
             this.draft.dueDate = this.draft.dueDate ?? dateKey(new Date());
             this.calendarOpen = false;
           })
+      }
+      if (this.draft.dueDate) {
+        Row({ space: 8 }) {
+          Button(this.draft.reminderTime ? '提醒 ' + this.draft.reminderTime : '设置提醒', { type: ButtonType.Normal })
+            .height(33).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+            .onClick(() => { this.reminderOpen = !this.reminderOpen; })
+          if (this.draft.reminderTime) {
+            Button('取消提醒', { type: ButtonType.Normal }).height(33).fontSize(12).fontColor('#526F60')
+              .backgroundColor('#F2F5EF').onClick(() => { this.draft.reminderTime = ''; this.reminderOpen = false; })
+          }
+        }.width('100%')
+        if (this.reminderOpen) {
+          TextInput({ text: this.draft.reminderTime, placeholder: '24小时制，如15:00' }).maxLength(5).height(40).width('100%')
+            .onChange((value: string) => { this.draft.reminderTime = value.trim(); })
+        }
       }
       TextArea({ text: this.draft.notes, placeholder: '备注（可选）' }).height(62).width('100%')
         .maxLength(1000).fontSize(14).accessibilityText('待办备注')
@@ -110,10 +129,14 @@ export struct SmartTaskPanel {
   private confirm(): void {
     if (!this.drafts.length || this.draftSource !== this.transcript) { return; }
     const drafts = this.drafts.map((draft: EditableTaskDraft): SmartTaskDraft => ({
-      title: draft.title.trim(), dueDate: draft.dueDate, notes: draft.notes.trim(), priority: draft.priority
+      title: draft.title.trim(), dueDate: draft.dueDate, notes: draft.notes.trim(), priority: draft.priority, reminderTime: draft.reminderTime || undefined
     }));
     if (drafts.some((draft: SmartTaskDraft) => !draft.title || draft.title.length > 160 || draft.notes.length > 1000)) {
       this.error = '请检查草稿。标题须为 1–160 个字符，备注最多 1000 个字符。';
+      return;
+    }
+    if (drafts.some((draft: SmartTaskDraft) => !!draft.reminderTime && !usableReminder(draft.dueDate, draft.reminderTime))) {
+      this.error = '提醒时间须为有效的未来时间；可调整日期或取消提醒。';
       return;
     }
     this.error = this.onSave(drafts);
@@ -148,7 +171,7 @@ export struct SmartTaskPanel {
         Text(this.error).fontSize(13).fontColor('#9A3C2A').width('100%')
       }
       if (this.showScheduleHint) {
-        Text('重复和到点提醒可在保存后逐条设置。').fontSize(12).fontColor('#526F60').width('100%')
+        Text('重复设置需在保存后逐条确认，智能识别的提醒可在草稿中核对。').fontSize(12).fontColor('#526F60').width('100%')
       }
       Button('确认保存', { type: ButtonType.Normal }).width('100%').height(46).borderRadius(12)
         .backgroundColor('#21614E').enabled(this.drafts.length > 0 && this.draftSource === this.transcript)

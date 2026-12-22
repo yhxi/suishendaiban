@@ -339,5 +339,15 @@ async function immediateOperations() {
   assert.equal(store.visible(listDelete).find(x=>x.id==='old').listId,null);
   assert.equal(store.visibleLists(listDelete).some(x=>x.id==='work'),false);
   assert.equal(store.visible().find(x=>x.id==='old').listId,'work');
+  const workdays=new TaskStore('/workdays',account);
+  workdays.accept({...snap(1,[{...base,repeat:'daily',repeatWorkdays:true}]),lists:[],repeatWorkdaysSupported:true});
+  assert.equal(workdays.repeatWorkdaysSupport,true);
+  workdays.enqueue({kind:'edit',taskId:base.id,time:'2026-12-22T12:00:00Z',fields:{title:'改标题'}});
+  assert.equal(workdays.visible()[0].repeatWorkdays,true);
+  workdays.enqueue({kind:'edit',taskId:base.id,time:'2026-12-22T12:01:00Z',fields:{repeatWorkdays:false}});
+  assert.equal(workdays.visible()[0].repeatWorkdays,false);
+  assert.equal(new TaskStore('/workdays',account).repeatWorkdaysSupport,true);
+  workdays.enqueue({kind:'edit',taskId:base.id,time:'2026-12-22T12:02:00Z',fields:{repeat:'weekly'}});
+  assert.equal(workdays.visible()[0].repeatWorkdays,undefined);
   console.log('PASS: add, edit, move, priority, completion render before storage; stale snapshot overlay, disk rollback, exact list IDs, optimistic list deletion.');
 }

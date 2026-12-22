@@ -115,5 +115,15 @@ assert.equal(forms.filter(x=>x.isDefault).length,1);
     assert(updates.has(failedId), 'failed form should retry the same snapshot');
     provider.updateForm = original;
     }
+  // A rejected form update retries independently of a second app edit/reopen.
+  const provider = modules['@kit.FormKit'].formProvider;
+  const original = provider.updateForm;
+  let failedOnce = false;
+  provider.updateForm = async (id,value)=>{ if (!failedOnce) { failedOnce = true; throw Error('once'); } return original(id,value); };
+  updates.clear();
+  await TodoWidget.update(ability.context,['auto-retry']);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  assert.equal(updates.get('77').lines,'• auto-retry');
+  provider.updateForm = original;
   console.log('PASS: widget sizes, legacy migration, privacy, empty display and retry');
 })().catch(err => { console.error(err); process.exitCode = 1; });

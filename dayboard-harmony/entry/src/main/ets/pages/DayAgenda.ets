@@ -4,6 +4,7 @@ import { dateKey, fromDateKey } from './TaskViews';
 
 export interface AgendaRow {
   id: string;
+  date: string;
   key: string;
   stamp: number;
   timeLabel: string;
@@ -16,7 +17,7 @@ export function dayAgenda(tasks: Todo[], events: SharedCalendarEvent[], date: st
   const rows: AgendaRow[] = [];
   const start = fromDateKey(date).getTime();
   for (const event of events) {
-    rows.push({ id: 'event:' + event.id, key: JSON.stringify([event, date]),
+    rows.push({ id: 'event:' + date + ':' + event.id, date: date, key: JSON.stringify([event, date]),
       stamp: event.allDay ? -2 : Math.max(start, event.startMs), timeLabel: '', event: event });
   }
   for (const task of tasks) {
@@ -25,7 +26,7 @@ export function dayAgenda(tasks: Todo[], events: SharedCalendarEvent[], date: st
     const dateTime = new Date(reminder);
     const timeLabel = timed ? dateTime.getHours().toString().padStart(2, '0') + ':' +
       dateTime.getMinutes().toString().padStart(2, '0') : '';
-    rows.push({ id: 'task:' + task.id, key: JSON.stringify([task, timeLabel]),
+    rows.push({ id: 'task:' + date + ':' + task.id, date: date, key: JSON.stringify([task, timeLabel]),
       stamp: timed ? reminder : -1, timeLabel: timeLabel, task: task });
   }
   return rows.sort((a: AgendaRow, b: AgendaRow) => a.stamp - b.stamp);

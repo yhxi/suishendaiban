@@ -60,6 +60,37 @@ export function moveMonth(key: string, direction: number): string {
   return dateKey(new Date(month.getFullYear(), month.getMonth() + direction, 1));
 }
 
+export function shiftDay(key: string, direction: number): string {
+  const date = fromDateKey(key);
+  date.setDate(date.getDate() + direction);
+  return dateKey(date);
+}
+
+export function nextRepeatWeekday(key: string, weekday: number): string {
+  const date = fromDateKey(key);
+  return shiftDay(key, (weekday - date.getDay() + 7) % 7);
+}
+
+export function nextRepeatMonthDay(key: string, day: number, forceFuture: boolean = false): string {
+  const base = fromDateKey(key);
+  for (let offset = 0; offset < 12; offset++) {
+    const candidate = new Date(base.getFullYear(), base.getMonth() + offset, day);
+    if (candidate.getDate() === day && (forceFuture ? dateKey(candidate) > key : dateKey(candidate) >= key)) {
+      return dateKey(candidate);
+    }
+  }
+  return key;
+}
+
+export function rollingWeek(key: string): CalendarDay[] {
+  const days: CalendarDay[] = [];
+  for (let i = 0; i < 7; i++) {
+    const day = fromDateKey(shiftDay(key, i));
+    days.push({ date: dateKey(day), number: day.getDate(), thisMonth: true });
+  }
+  return days;
+}
+
 export function calendarWeeks(key: string): CalendarDay[][] {
   const month = fromDateKey(key);
   const first = new Date(month.getFullYear(), month.getMonth(), 1);
@@ -195,7 +226,7 @@ export function sameVisibleTasks(left: Todo[], right: Todo[]): boolean {
   return left.every((a: Todo, index: number) => {
     const b = right[index];
     return a.id === b.id && a.title === b.title && a.dueDate === b.dueDate &&
-      a.notes === b.notes && a.priority === b.priority && a.listId === b.listId && a.repeat === b.repeat &&
+      a.notes === b.notes && a.priority === b.priority && a.listId === b.listId && a.repeat === b.repeat && !!a.repeatWorkdays === !!b.repeatWorkdays && a.repeatAnchor === b.repeatAnchor &&
       a.completedAt === b.completedAt && a.createdAt === b.createdAt && sameTags(a.tags, b.tags);
   });
 }

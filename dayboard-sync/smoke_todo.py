@@ -109,6 +109,24 @@ def verify(base, key, legacy_key, legacy_task):
              "tags": [str(index) + "签" * 19 for index in range(8)]}
     sent = request("/v1/tasks", "POST", large, platform="windows")
     assert next(task for task in sent["tasks"] if task["id"] == large["id"])["tags"] == large["tags"]
+    # Workday recurrence remains interoperable with legacy Windows payloads.
+    assert health["repeatWorkdaysSupported"] and initial["repeatWorkdaysSupported"]
+    weekday = {"id": str(uuid.uuid4()), "title": "Workday recurrence", "dueDate": "2026-12-25",
+               "repeat": "daily", "repeatWorkdays": True}
+    result = request("/v1/tasks", "POST", weekday, platform="harmony")
+    assert next(t for t in result["tasks"] if t["id"] == weekday["id"])["repeatWorkdays"] is True
+    path = "/v1/tasks/" + weekday["id"]
+    request(path, "PATCH", {"repeat": "daily", "notes": "Edited by legacy Windows"})
+    result = request(path, "PATCH", {"completed": True})
+    next_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + weekday["id"]))
+    following = next(t for t in result["tasks"] if t["id"] == next_id)
+    assert (following["dueDate"], following["repeatWorkdays"]) == ("2026-12-28", True)
+    assert request(path, "PATCH", {"completed": True}) == result
+    request("/v1/tasks/" + next_id, "PATCH", {"repeatWorkdays": False}, platform="harmony")
+    result = request("/v1/tasks/" + next_id, "PATCH", {"completed": True})
+    future_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + next_id))
+    assert next(t for t in result["tasks"] if t["id"] == future_id)["repeatWorkdays"] is False
+
 
 
 

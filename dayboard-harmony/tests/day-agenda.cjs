@@ -15,7 +15,7 @@ const events=[{id:'meeting',title:'会议',startMs:t(10),endMs:t(11),allDay:fals
  {id:'all-day',title:'全天事件',startMs:t(0),endMs:t(23),allDay:true},
  {id:'early',title:'跨日事件',startMs:t(0)-3600000,endMs:t(1),allDay:false}];
 const rows=dayAgenda([task('ordinary'),task('timed'),task('late')],events,date,{timed:t(9,30),late:t(12)});
-assert.deepEqual(rows.map(r=>r.id),['event:all-day','task:ordinary','event:early','task:timed','event:meeting','task:late']);
+assert.deepEqual(rows.map(r=>r.id),['event:2026-12-22:all-day','task:2026-12-22:ordinary','event:2026-12-22:early','task:2026-12-22:timed','event:2026-12-22:meeting','task:2026-12-22:late']);
 assert.equal(rows[3].timeLabel,'09:30');
 assert.equal(rows[0].task,undefined);
 assert.equal(rows[1].event,undefined);
@@ -28,4 +28,10 @@ source.replace(dayAgenda([task('ordinary'),{...task('timed'),priority:2},task('l
 assert.deepEqual(signals,[3]);signals.length=0;
 source.replace(dayAgenda([task('ordinary'),task('timed'),task('late')],events,date,{timed:t(11),late:t(12)}));
 assert.deepEqual(signals,['reload']);
+assert.deepEqual(views.rollingWeek('2026-12-29').map(d=>d.date), ['2026-12-29','2026-12-30','2026-12-31','2027-01-01','2027-01-02','2027-01-03','2027-01-04']);
+assert.equal(views.shiftDay('2026-12-29',7),'2027-01-05');
+assert.equal(views.nextRepeatWeekday('2026-12-22',1),'2026-12-28');
+assert.equal(views.nextRepeatMonthDay('2027-02-28',31),'2027-03-31');
+assert.equal(views.nextRepeatMonthDay('2027-02-28',28,true),'2027-03-28');
+assert.notEqual(dayAgenda([],events,'2026-12-23',{})[0].id,dayAgenda([],events,date,{})[0].id);
 console.log('PASS: all-day and untimed groups, time-ordered events/reminders, read-only separation, lazy row changes/reorders without switching.');

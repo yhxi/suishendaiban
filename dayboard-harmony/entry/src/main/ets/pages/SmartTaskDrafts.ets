@@ -6,6 +6,7 @@ export interface SmartTaskDraft {
   dueDate: string | null;
   notes: string;
   priority: number;
+  reminderTime?: string;
 }
 
 export interface SmartDraftDefaults {
@@ -74,6 +75,14 @@ function clockNote(raw: string): string {
   return '时间：' + hours.toString().padStart(2, '0') + ':' + minutes.toString().padStart(2, '0');
 }
 
+export function usableReminder(date: string | null, time: string | undefined, now: Date = new Date()): boolean {
+  if (!date || !time || !/^\d{2}:\d{2}$/.test(time) || !validBulkDate(date)) { return false; }
+  const parts = time.split(':').map((part: string) => Number(part));
+  if (parts[0] > 23 || parts[1] > 59) { return false; }
+  const day = date.split('-').map((part: string) => Number(part));
+  return new Date(day[0], day[1] - 1, day[2], parts[0], parts[1]).getTime() > now.getTime();
+}
+
 export function organizeTaskDrafts(transcript: string, today: Date = new Date(),
   defaults?: SmartDraftDefaults): SmartTaskDraft[] {
   const drafts: SmartTaskDraft[] = [];
@@ -116,5 +125,12 @@ export function organizeTaskDrafts(transcript: string, today: Date = new Date(),
       drafts[0].notes = drafts[0].notes ? editorNotes + '\n' + drafts[0].notes : editorNotes;
     }
   }
+  drafts.forEach((draft: SmartTaskDraft) => {
+    const identified = /^时间：(\d{2}:\d{2})$/m.exec(draft.notes);
+    if (identified && usableReminder(draft.dueDate ?? dateKey(today), identified[1], today)) {
+      draft.dueDate = draft.dueDate ?? dateKey(today);
+      draft.reminderTime = identified[1];
+    }
+  });
   return drafts;
 }

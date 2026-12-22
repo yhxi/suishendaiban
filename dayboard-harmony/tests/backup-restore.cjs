@@ -37,6 +37,11 @@ const task = {
   createdAt: timestamp, updatedAt: timestamp, completedAt: timestamp
 };
 const backup = JSON.parse(JSON.stringify(makeBackup([task], [list])));
+const workday = {...task,repeat:'daily',repeatWorkdays:true};
+const workdayBackup = JSON.parse(JSON.stringify(makeBackup([workday],[list])));
+assert.equal(workdayBackup.tasks[0].repeatWorkdays,true);
+assert.equal(planBackup(workdayBackup,[],[]).tasks[0].repeatWorkdays,true);
+assert.equal(planBackup(workdayBackup,[{...workday, repeatWorkdays:false}],[list]).conflicts.length,1);
 assert.equal(planBackup(backup, [task], [list]).duplicates, 1);
 assert.deepEqual(planBackup(backup, [{ ...task, title: 'Changed' }], [list]).conflicts, ['Finish']);
 const plan = planBackup(backup, [], []);

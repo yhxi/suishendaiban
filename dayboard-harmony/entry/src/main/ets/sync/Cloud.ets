@@ -13,8 +13,10 @@ interface ListMutation {
   name: string;
 }
 export interface Todo {
+  repeatAnchor?: number;
   listId?: string | null;
   repeat?: RepeatRule;
+  repeatWorkdays?: boolean;
   tags?: string[];
   id: string;
   title: string;
@@ -41,11 +43,13 @@ export interface Snapshot extends SyncState {
   tasks: Todo[];
   lists?: TodoList[];
   tagsSupported?: boolean;
+  repeatWorkdaysSupported?: boolean;
 }
 
 export interface TaskFields {
   listId?: string | null;
   repeat?: RepeatRule;
+  repeatWorkdays?: boolean;
   tags?: string[];
   title?: string;
   dueDate?: string | null;
@@ -240,14 +244,14 @@ export class Cloud {
   async add(id: string, fields: TaskFields): Promise<Snapshot> {
     const body: NewTodo = {
       id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority,
-      listId: fields.listId, repeat: fields.repeat, tags: fields.tags
+      listId: fields.listId, repeat: fields.repeat, repeatWorkdays: fields.repeatWorkdays, tags: fields.tags
     };
     return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
   }
 
   async edit(id: string, changes: TaskFields, base?: EditBasis): Promise<Snapshot> {
     const body: EditRequest = { title: changes.title, notes: changes.notes, dueDate: changes.dueDate,
-      listId: changes.listId, repeat: changes.repeat, priority: changes.priority, tags: changes.tags, base: base };
+      listId: changes.listId, repeat: changes.repeat, repeatWorkdays: changes.repeatWorkdays, priority: changes.priority, tags: changes.tags, base: base };
     return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
   }
 

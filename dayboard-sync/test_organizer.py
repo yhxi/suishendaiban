@@ -212,14 +212,138 @@ class OrganizerTest(unittest.TestCase):
         rev = self.workspace.get()["revision"]
         self.assertEqual(self.workspace.merge(payload)["revision"], rev)
 
+    def test_workdays_migration_and_legacy_completion(self):
+        # Build the exact metadata schema shipped before workday recurrence.
+        old_path = Path(self.root.name) / "legacy-workdays.sqlite3"
+        item = uid()
+        with closing(sqlite3.connect(old_path)) as db, db:
+            db.execute("""CREATE TABLE task_organization (
+                id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER
+            )""")
+            db.execute("INSERT INTO task_organization VALUES (?,NULL,'daily',NULL)", (item,))
+            db.execute("""CREATE TABLE tasks (id TEXT PRIMARY KEY,title TEXT NOT NULL,dueDate TEXT,
+                completedAt TEXT,createdAt TEXT NOT NULL,updatedAt TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',priority INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("INSERT INTO tasks VALUES (?,?,?,NULL,?,?,?,?)",
+                       (item, "Legacy daily", "2026-12-25", "2026-12-20", "2026-12-20", "keep", 1))
+        legacy = Workspace(old_path)
+        initial = legacy.get()
+        self.assertTrue(initial["repeatWorkdaysSupported"])
+        self.assertIs(initial["tasks"][0]["repeatWorkdays"], False)
+        legacy.patch(item, {"completed": True})
+        following = next(t for t in legacy.get()["tasks"] if t["id"] != item)
+        self.assertEqual(following["dueDate"], "2026-12-26")
+        self.assertEqual(Workspace(old_path).get(), legacy.get())
+
+        folder = uid()
+        self.workspace.mutate_list(folder, "POST", {"name": "Work"})
+        friday = self.add(repeat="daily", repeatWorkdays=True, dueDate="2026-12-25",
+                          listId=folder, notes="keep", priority=2, tags=["office"])
+        # A full edit from old Windows still includes the base daily rule, not the new flag.
+        self.workspace.patch(friday, {"notes": "legacy", "repeat": "daily"})
+        self.assertIs(self.tasks()[friday]["repeatWorkdays"], True)
+        before = self.workspace.get()["revision"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.workspace.patch(friday, {"completed": True}), range(8)))
+        self.assertEqual({r["revision"] for r in results}, {before + 1})
+        successor, = [t for t in self.tasks().values() if t["id"] != friday]
+        self.assertEqual((successor["dueDate"], successor["repeat"], successor["repeatWorkdays"],
+                          successor["listId"], successor["notes"], successor["priority"], successor["tags"]),
+                         ("2026-12-28", "daily", True, folder, "legacy", 2, ["office"]))
+        self.workspace.set_deleted(successor["id"], True)
+        self.workspace.set_deleted(successor["id"], False)
+        self.assertIs(self.tasks()[successor["id"]]["repeatWorkdays"], True)
+        self.assertEqual(Workspace(self.file).get(), self.workspace.get())
+
+    def test_workdays_weekend_and_explicit_reset(self):
+        for due, following in (("2026-12-24", "2026-12-25"), ("2026-12-25", "2026-12-28"),
+                               ("2026-12-26", "2026-12-28"), ("2026-12-27", "2026-12-28")):
+            item = self.add(repeat="daily", repeatWorkdays=True, dueDate=due)
+            result = self.workspace.patch(item, {"completed": True})
+            expected_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + item))
+            next_one = self.tasks()[expected_id]
+            self.assertEqual(next_one["dueDate"], following)
+            self.assertIs(next_one["repeatWorkdays"], True)
+            self.assertEqual(self.workspace.patch(item, {"completed": True}), result)
+
+        item = self.add(repeat="daily", repeatWorkdays=True, dueDate="2026-12-25")
+        before = self.workspace.get()["revision"]
+        reset = self.workspace.patch(item, {"repeatWorkdays": False})
+        self.assertEqual(reset["revision"], before + 1)
+        self.assertIs(self.tasks()[item]["repeatWorkdays"], False)
+        self.assertEqual(self.workspace.patch(item, {"repeatWorkdays": False}), reset)
+        self.workspace.patch(item, {"completed": True})
+        next_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + item))
+        self.assertEqual(self.tasks()[next_id]["dueDate"], "2026-12-26")
+        self.assertIs(self.tasks()[next_id]["repeatWorkdays"], False)
+
+        item = self.add(repeat="daily", repeatWorkdays=True, dueDate="2026-12-25")
+        self.workspace.patch(item, {"repeat": "weekly"})
+        self.assertIs(self.tasks()[item]["repeatWorkdays"], False)
+        self.workspace.patch(item, {"repeat": "daily"})
+        self.assertIs(self.tasks()[item]["repeatWorkdays"], False)
+        self.workspace.patch(item, {"repeatWorkdays": True})
+        self.workspace.patch(item, {"dueDate": None})
+        self.assertEqual(self.tasks()[item]["repeat"], "none")
+        self.assertIs(self.tasks()[item]["repeatWorkdays"], False)
+
+    def test_workdays_backup_and_invalid_payloads(self):
+        item = self.add(repeat="daily", repeatWorkdays=True, dueDate="2026-12-25")
+        exported = self.tasks()[item]
+        copy = Workspace(Path(self.root.name) / "restore.sqlite3")
+        merged = copy.merge({"tasks": [exported]})
+        self.assertIs(merged["tasks"][0]["repeatWorkdays"], True)
+        old_export = dict(exported)
+        old_export.pop("repeatWorkdays")
+        self.assertEqual(copy.merge({"tasks": [old_export]}), merged)
+        copy.patch(item, {"completed": True})
+        self.assertEqual(next(t["dueDate"] for t in copy.get()["tasks"] if t["id"] != item), "2026-12-28")
+
+        for invalid in (None, 0, 1, "true", [], {}):
+            before = self.workspace.get()
+            with self.assertRaises(ApiError):
+                self.workspace.patch(item, {"repeatWorkdays": invalid, "notes": "must not change"})
+            self.assertEqual(self.workspace.get(), before)
+        for rule in ("none", "weekly", "monthly"):
+            before = self.workspace.get()
+            with self.assertRaises(ApiError):
+                self.workspace.patch(item, {"repeat": rule, "repeatWorkdays": True})
+            with self.assertRaises(ApiError):
+                self.add(repeat=rule, repeatWorkdays=True, dueDate="2026-12-25")
+            self.assertEqual(self.workspace.get(), before)
+
     def test_month_clamp_and_anchor_restore(self):
         item = self.add(repeat="monthly", dueDate="2027-01-31")
         self.workspace.patch(item, {"completed":True})
         next_one, = [t for t in self.tasks().values() if not t["completedAt"]]
         self.assertEqual(next_one["dueDate"], "2027-02-28")
+        self.assertEqual(next_one["repeatAnchor"], 31)
+        restored = Workspace(Path(self.root.name) / "monthly-backup.sqlite3")
+        restored.merge({"tasks": [next_one]})
+        self.assertEqual(restored.get()["tasks"][0]["repeatAnchor"], 31)
+        restored.patch(next_one["id"], {"completed":True})
+        self.assertEqual(next(t["dueDate"] for t in restored.get()["tasks"] if not t["completedAt"]), "2027-03-31")
+        for invalid in (0, 32, "31", True):
+            before = restored.get()
+            with self.assertRaises(ApiError):
+                restored.merge({"tasks": [{**next_one, "id": uid(), "repeatAnchor": invalid}]})
+            self.assertEqual(restored.get(), before)
+        # Old backups without an anchor still use their stored due date as before.
+        copy = dict(next_one)
+        copy.pop("repeatAnchor")
+        copy["id"] = uid()
+        restored.merge({"tasks": [copy]})
+        self.assertEqual(next(t["repeatAnchor"] for t in restored.get()["tasks"] if t["id"] == copy["id"]), 28)
+        with self.assertRaises(ApiError):
+            restored.merge({"tasks": [{**next_one, "repeat": "daily", "id": uid()}]})
         self.workspace.patch(next_one["id"], {"completed":True})
         next_one, = [t for t in self.tasks().values() if not t["completedAt"]]
         self.assertEqual(next_one["dueDate"], "2027-03-31")
+        self.assertEqual(next_one["repeatAnchor"], 31)
+        self.workspace.patch(next_one["id"], {"dueDate":"2027-04-15"})
+        self.assertEqual(self.tasks()[next_one["id"]]["repeatAnchor"], 15)
+        self.workspace.patch(next_one["id"], {"repeat":"daily"})
+        self.assertIsNone(self.tasks()[next_one["id"]]["repeatAnchor"])
 
     def test_bad_dates_do_not_change_revision(self):
         before = self.workspace.get()["revision"]

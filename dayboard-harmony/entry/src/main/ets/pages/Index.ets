@@ -20,7 +20,7 @@ import { TodoDrawer } from './TodoDrawer';
 import { TaskRowsSource } from './TaskRowsSource';
 import { AgendaRow, AgendaRowsSource, dayAgenda } from './DayAgenda';
 import { SmartTaskPanel } from './SmartTaskPanel';
-import { SmartTaskDraft } from './SmartTaskDrafts';
+import { organizeTaskDrafts, SmartTaskDraft } from './SmartTaskDrafts';
 import { TaskTemplatePanel } from './TaskTemplatePanel';
 import { TaskTemplate } from '../sync/TaskTemplates';
 import { LocalJournal } from './LocalJournal';
@@ -31,7 +31,7 @@ import { FocusStorage } from './FocusStorage';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
-import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
+import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey, rollingWeek, shiftDay, nextRepeatWeekday, nextRepeatMonthDay,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, quickRescheduleDays, RescheduleDay,
   canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow, parseTags, sameTags, reuseTaskRows } from './TaskViews';
@@ -126,6 +126,9 @@ struct Index {
   @State @Watch('refreshTaskRows') private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
   @State private tagsSupport: boolean = false;
+  @State private repeatWorkdaysSupport: boolean = false;
+  @State private editorWorkdays: boolean = false;
+  @State private editorMonthAnchor: number = 1;
   @State private editorTags: string = '';
   @State private bulkMoveTarget: string = '';
   @State @Watch('refreshTaskRows') private selectedList: string = '';
@@ -150,6 +153,8 @@ struct Index {
   private cardOffsets: Map<string, number> = new Map<string, number>();
   @State @Watch('refreshTaskRows') private today: string = dateKey(new Date());
   @State @Watch('refreshTaskRows') private selectedDay: string = dateKey(new Date());
+  @State @Watch('refreshTaskRows') private calendarWeek: boolean = false;
+  @State @Watch('refreshTaskRows') private calendarWeekStart: string = dateKey(new Date());
   @State private browseCards: boolean = true;
   @State private browseKey: string = dateKey(new Date());
   @State private quickOpen: boolean = false;
@@ -254,6 +259,7 @@ struct Index {
     this.drawerOpen = false;
     this.page = '日历';
     this.selectedDay = dateKey(new Date());
+    this.calendarWeekStart = this.selectedDay;
     this.quickError = '';
     this.quickOpen = true;
   }
@@ -356,6 +362,7 @@ struct Index {
     }
     this.listSupport = store.listSupport;
     this.tagsSupport = store.tagsSupport;
+    this.repeatWorkdaysSupport = store.repeatWorkdaysSupport;
     if (this.selectedList && !this.lists.some((list: TodoList) => list.id === this.selectedList)) {
       this.selectedList = '';
     }
@@ -372,6 +379,8 @@ struct Index {
     this.ready = true;
     if (this.quickDatePreview || this.localChangePreview) { return; }
     if (localEdit) {
+      // Persisted local data drives every registered widget, independent of network or page lifecycle.
+      this.updateWidget();
       this.scheduleLocalFollowup(store);
     } else if (this.localFollowup !== store) {
       if (changed || !wasReady) { this.updateWidget(); this.reconcileReminders(); }
@@ -622,6 +631,7 @@ struct Index {
     this.lists = [];
     this.listSupport = false;
     this.tagsSupport = false;
+    this.repeatWorkdaysSupport = false;
     this.bulkMoveTarget = '';
     this.selectedList = '';
     this.syncState = null;
@@ -650,6 +660,7 @@ struct Index {
     this.cardOffsets.clear();
     this.browseKey = this.today;
     this.selectedDay = this.today;
+    this.calendarWeekStart = this.today;
     this.viewCache = new TaskViewCache();
     this.filter = '全部';
     this.page = '清单';
@@ -704,6 +715,8 @@ struct Index {
     this.editorDate = task ? task.dueDate ?? '' : this.newTaskDate() ?? '';
     this.editorList = task ? task.listId ?? '' : this.newTaskList();
     this.editorRepeat = task?.repeat ?? 'none';
+    this.editorWorkdays = task?.repeatWorkdays === true;
+    this.editorMonthAnchor = task?.repeatAnchor ?? fromDateKey(this.editorDate || this.today).getDate();
     this.showDatePicker = false;
     this.pickerReminder = false;
     this.editingFailure = null;
@@ -739,6 +752,11 @@ struct Index {
     const store = this.store;
     const title = this.quickTitle.trim();
     if (!store || !title || this.busy) { return; }
+    const drafts = organizeTaskDrafts(title, new Date());
+    if (drafts.some((draft: SmartTaskDraft) => !!draft.dueDate && draft.title !== title || !!draft.reminderTime)) {
+      this.smartOpen = true;
+      return;
+    }
     const change: PendingChange = { kind: 'add', taskId: util.generateRandomUUID(), time: new Date().toISOString(),
       fields: { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
         listId: this.newTaskList() || undefined, tags: this.tagsSupport && this.filter.startsWith('tag:') ? [this.filter.slice(4)] : undefined } };
@@ -791,8 +809,9 @@ struct Index {
     const store = this.store;
     if (!store || !this.smartOpen || this.busy || !drafts.length) { return '暂时无法保存，请重试。'; }
     const listId = (this.editorOpen ? this.editorList : this.newTaskList()) || undefined;
+    let ids: string[] = [];
     try {
-      store.addTasks(drafts.map((draft: SmartTaskDraft): TaskFields => ({
+      ids = store.addTasks(drafts.map((draft: SmartTaskDraft): TaskFields => ({
         title: draft.title, dueDate: draft.dueDate, notes: draft.notes, priority: draft.priority, listId: listId
       })));
     } catch (error) {
@@ -803,7 +822,27 @@ struct Index {
     this.quickOpen = false;
     this.quickTitle = '';
     this.display(store, true);
+    const reminders = this.reminders;
+    if (reminders && drafts.some((draft: SmartTaskDraft) => !!draft.reminderTime)) {
+      this.installSmartReminders(store, reminders, drafts, ids);
+    }
     return '';
+  }
+
+  private async installSmartReminders(store: TaskStore, reminders: LocalReminders, drafts: SmartTaskDraft[], ids: string[]): Promise<void> {
+    let failed = 0;
+    for (let i = 0; i < drafts.length; i++) {
+      if (this.store !== store || this.reminders !== reminders) { return; }
+      const draft = drafts[i];
+      if (!draft.reminderTime) { continue; }
+      try { await reminders.set(ids[i], draft.title, draft.dueDate, draft.reminderTime); }
+      catch (_) { failed++; }
+    }
+    if (this.store !== store) { return; }
+    this.updateReminderTimes(reminders);
+    if (failed) {
+      this.getUIContext().getPromptAction().showToast({ message: '待办已保存，有 ' + failed.toString() + ' 个提醒未能创建，请在任务详情重试。' });
+    }
   }
 
   private openTaskTemplates(): void {
@@ -855,6 +894,10 @@ struct Index {
     const original = this.original;
     const reminders = this.reminders;
     const dueDate = this.editorDate || null;
+    if (this.editorWorkdays && dueDate && this.firstWorkday(dueDate) !== dueDate && dueDate !== original?.dueDate) {
+      this.editorError = '请选择周一至周五作为工作日重复的首次到期日。';
+      return;
+    }
     if (this.editorRepeat !== 'none' && !dueDate) {
       this.editorError = '重复待办需要到期日期。';
       return;
@@ -875,12 +918,14 @@ struct Index {
     const fields: TaskFields = {
       title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority, tags: tags,
       listId: this.listSupport ? this.editorList || null : undefined,
-      repeat: this.listSupport ? this.editorRepeat : undefined
+      repeat: this.listSupport ? this.editorRepeat : undefined,
+      repeatWorkdays: this.repeatWorkdaysSupport && this.editorRepeat === 'daily' ? this.editorWorkdays : undefined
     };
     if (original && dueDate && dueDate !== original.dueDate && !this.editingFailure &&
       original.title === fields.title && (original.notes ?? '') === fields.notes &&
       original.priority === fields.priority && (fields.listId === undefined || (original.listId ?? null) === fields.listId) &&
       (fields.repeat === undefined || (original.repeat ?? 'none') === fields.repeat) &&
+      (fields.repeatWorkdays === undefined || !!original.repeatWorkdays === fields.repeatWorkdays) &&
       (fields.tags === undefined || sameTags(original.tags, fields.tags)) && reminder === previousReminder) {
       if (this.rescheduleTo(original, dueDate)) { this.editorOpen = false; }
       return;
@@ -899,6 +944,7 @@ struct Index {
         if (original.priority !== fields.priority) { changes.priority = fields.priority; }
         if (fields.listId !== undefined && (original.listId ?? null) !== fields.listId) { changes.listId = fields.listId; }
         if (fields.repeat !== undefined && (original.repeat ?? 'none') !== fields.repeat) { changes.repeat = fields.repeat; }
+        if (fields.repeatWorkdays !== undefined && !!original.repeatWorkdays !== fields.repeatWorkdays) { changes.repeatWorkdays = fields.repeatWorkdays; }
         if (fields.tags !== undefined && !sameTags(original.tags, fields.tags)) { changes.tags = fields.tags; }
         if (this.editingFailure) {
           store.retryFailed(this.editingFailure, fields);
@@ -993,7 +1039,7 @@ struct Index {
   private withQuickDate(task: Todo, due: string | null, time: string): Todo {
     return { id: task.id, title: task.title, notes: task.notes, priority: task.priority,
       dueDate: due, completedAt: task.completedAt, createdAt: task.createdAt, updatedAt: time,
-      listId: task.listId, repeat: task.repeat, tags: task.tags };
+      listId: task.listId, repeat: task.repeat, repeatWorkdays: task.repeatWorkdays, repeatAnchor: due === task.dueDate ? task.repeatAnchor : undefined, tags: task.tags };
   }
 
   private previewDates(rows: Todo[]): Todo[] {
@@ -1380,7 +1426,12 @@ struct Index {
     if (this.page === '浏览') { return; }
     const rows = this.visibleTasks();
     if (this.page === '日历') {
-      const agenda = dayAgenda(rows, this.calendarDisplay ? this.calendarView.day(this.calendarEvents, this.selectedDay) : [], this.selectedDay, this.reminderTimes);
+      const agenda: AgendaRow[] = [];
+      const dates = this.calendarWeek ? rollingWeek(this.calendarWeekStart).map((day: CalendarDay) => day.date) : [this.selectedDay];
+      for (const date of dates) {
+        const tasks = this.calendarWeek ? this.tasks.filter((task: Todo) => task.dueDate === date).sort(compareTasks) : rows;
+        agenda.push(...dayAgenda(tasks, this.calendarDisplay ? this.calendarView.day(this.calendarEvents, date) : [], date, this.reminderTimes));
+      }
       this.agendaRowsSource.replace(agenda, property === 'today' || property === 'lists');
       this.agendaRowCount = agenda.length;
     } else {
@@ -1390,7 +1441,7 @@ struct Index {
   }
 
   private taskRowKey(task: Todo): string {
-    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId, task.tags ?? [], task.title, task.notes, task.priority, task.completedAt, task.repeat]);
+    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId, task.tags ?? [], task.title, task.notes, task.priority, task.completedAt, task.repeat, task.repeatWorkdays, task.repeatAnchor]);
   }
 
   private selectDay(day: CalendarDay): void {
@@ -1491,6 +1542,7 @@ struct Index {
     this.editorDate = draft.dueDate ?? '';
     this.editorList = draft.listId ?? '';
     this.editorRepeat = 'none';
+    this.editorWorkdays = false;
   }
 
   private async moveTask(task: Todo, listId: string | null): Promise<void> {
@@ -1691,7 +1743,7 @@ struct Index {
             }.width('100%')
           }
           if (task.repeat && task.repeat !== 'none') {
-            Text('重复待办').fontSize(11).fontColor('#526F60').maxLines(1)
+            Text(task.repeatWorkdays ? '工作日重复' : task.repeat === 'weekly' ? '每周重复' : task.repeat === 'monthly' ? '每月重复' : '每天重复').fontSize(11).fontColor('#526F60').maxLines(1)
           }
           if (task.notes) {
             Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
@@ -1768,28 +1820,43 @@ struct Index {
     }.width('100%').padding(13).borderRadius(12).backgroundColor('#FFFFFF')
   }
 
+  private moveCalendar(direction: number): void {
+    if (this.calendarWeek) {
+      this.calendarWeekStart = shiftDay(this.calendarWeekStart, direction * 7);
+      this.selectedDay = this.calendarWeekStart;
+    } else { this.selectedDay = moveMonth(this.selectedDay, direction); }
+  }
+
   @Builder
   private calendar() {
     Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Button('月视图', { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(13)
+          .fontColor(this.calendarWeek ? '#21614E' : '#FFFFFF').backgroundColor(this.calendarWeek ? '#EAF1E9' : '#21614E')
+          .onClick(() => { this.calendarWeek = false; })
+        Button('周视图', { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(13)
+          .fontColor(this.calendarWeek ? '#FFFFFF' : '#21614E').backgroundColor(this.calendarWeek ? '#21614E' : '#EAF1E9')
+          .onClick(() => { this.calendarWeekStart = this.selectedDay; this.calendarWeek = true; })
+      }.width('100%')
       Row({ space: 6 }) {
-        Text(monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor('#17392D')
+        Text(this.calendarWeek ? dayTitle(this.calendarWeekStart) + '–' + dayTitle(shiftDay(this.calendarWeekStart, 6)) : monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor('#17392D')
           .layoutWeight(1)
         Button('‹', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText('上个月')
-          .onClick(() => { this.selectedDay = moveMonth(this.selectedDay, -1); })
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText(this.calendarWeek ? '上七天' : '上个月')
+          .onClick(() => { this.moveCalendar(-1); })
         Button('今天', { type: ButtonType.Normal }).height(39).fontSize(12)
           .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10)
-          .onClick(() => { this.selectedDay = this.today; })
+          .onClick(() => { this.selectedDay = this.today; this.calendarWeekStart = this.today; })
         Button('›', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText('下个月')
-          .onClick(() => { this.selectedDay = moveMonth(this.selectedDay, 1); })
+          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText(this.calendarWeek ? '下七天' : '下个月')
+          .onClick(() => { this.moveCalendar(1); })
       }.width('100%')
       Row() {
-        ForEach(['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
+        ForEach(this.calendarWeek ? rollingWeek(this.calendarWeekStart).map((day: CalendarDay) => '日一二三四五六'.charAt(fromDateKey(day.date).getDay())) : ['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
           Text(label).fontSize(12).fontColor('#526F60').textAlign(TextAlign.Center).layoutWeight(1)
         }, (label: string) => label)
       }.width('100%')
-      ForEach(this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
+      ForEach(this.calendarWeek ? [rollingWeek(this.calendarWeekStart)] : this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
         Row() {
           ForEach(week, (day: CalendarDay) => {
             Column({ space: 3 }) {
@@ -1844,7 +1911,7 @@ struct Index {
     }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
       .gesture(PanGesture({ direction: PanDirection.Horizontal, distance: 24 })
         .onActionEnd((event: GestureEvent) => {
-          if (Math.abs(event.offsetX) >= 50) { this.selectedDay = moveMonth(this.selectedDay, event.offsetX < 0 ? 1 : -1); }
+          if (Math.abs(event.offsetX) >= 50) { this.moveCalendar(event.offsetX < 0 ? 1 : -1); }
         }))
   }
 
@@ -1906,7 +1973,7 @@ struct Index {
         }
         ListItem() {
           Row() {
-            Text(section === '日历' ? dayTitle(this.selectedDay) + ' · 日程与待办' : this.query.trim() ? '搜索结果' :
+            Text(section === '日历' ? (this.calendarWeek ? '未来7天 · 日程与待办' : dayTitle(this.selectedDay) + ' · 日程与待办') : this.query.trim() ? '搜索结果' :
               this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' :
                  this.filter.startsWith('tag:') ? '#' + this.filter.slice(4) : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
@@ -1924,7 +1991,7 @@ struct Index {
         }
         if ((section === '日历' ? this.agendaRowCount : this.visibleRowCount) === 0) {
           ListItem() {
-            Text(this.ready ? (section === '日历' ? '当天没有日程或待办' : '这里暂无待办') : '下拉从云端加载待办')
+            Text(this.ready ? (section === '日历' ? (this.calendarWeek ? '这7天没有日程或待办' : '当天没有日程或待办') : '这里暂无待办') : '下拉从云端加载待办')
               .fontSize(14).fontColor('#526F60').width('100%').padding(14)
               .backgroundColor('#FFFFFF').borderRadius(12)
           }
@@ -1933,13 +2000,18 @@ struct Index {
             if (item.task) {
               ListItem() {
                 Column({ space: 0 }) {
-                  Text('● 我的待办' + (item.timeLabel ? ' · 提醒 ' + item.timeLabel : ' · 未设时间'))
+                  Text((this.calendarWeek ? dayTitle(item.date) + ' · ' : '') + '● 我的待办' + (item.timeLabel ? ' · 提醒 ' + item.timeLabel : ' · 未设时间'))
                     .fontSize(11).fontColor('#21614E').width('100%').padding({ left: 13, top: 10 })
                   this.taskRow(item.task)
                 }.width('100%').borderRadius(12).backgroundColor('#FFFFFF')
               }.swipeAction({ end: () => { this.deleteAction(item.task as Todo); }, edgeEffect: SwipeEdgeEffect.None })
             } else if (item.event) {
-              ListItem() { this.calendarEventRow(item.event, this.selectedDay) }
+              ListItem() {
+                Column({ space: 2 }) {
+                  if (this.calendarWeek) { Text(dayTitle(item.date)).fontSize(12).fontColor('#25658A').width('100%').padding({ left: 13, top: 6 }) }
+                  this.calendarEventRow(item.event, item.date)
+                }.width('100%').backgroundColor('#FFFFFF').borderRadius(12)
+              }
             }
           }, (item: AgendaRow) => item.key)
         } else {
@@ -2794,11 +2866,25 @@ struct Index {
     }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
   }
 
+  private monthDays(): SelectOption[] {
+    const items: SelectOption[] = [];
+    for (let day = 1; day <= 31; day++) { items.push({ value: day.toString() + ' 日' }); }
+    return items;
+  }
+
+  private firstWorkday(key: string): string {
+    const date = fromDateKey(key);
+    if (date.getDay() === 6) { date.setDate(date.getDate() + 2); }
+    else if (date.getDay() === 0) { date.setDate(date.getDate() + 1); }
+    return dateKey(date);
+  }
+
   private repeatAt(index: number): RepeatRule {
     switch (index) {
       case 1: return 'daily';
       case 2: return 'weekly';
       case 3: return 'monthly';
+      case 4: return 'daily';
       default: return 'none';
     }
   }
@@ -2976,13 +3062,45 @@ struct Index {
         if (this.listSupport) {
           Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
           Row({ space: 5 }) {
-            ForEach(['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
+            ForEach(this.repeatWorkdaysSupport ? ['不重复', '每天', '每周', '每月', '工作日'] : ['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
               Button(label, { type: ButtonType.Normal }).id(index === 0 ? 'repair-repeat' : 'repeat-' + index).height(34).layoutWeight(1).fontSize(12)
-                .backgroundColor(this.editorRepeat === this.repeatAt(index) ? '#21614E' : '#EAF1E9')
-                .fontColor(this.editorRepeat === this.repeatAt(index) ? '#FFFFFF' : '#21614E')
-                .onClick(() => { this.editorRepeat = this.repeatAt(index); })
+                .backgroundColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? '#21614E' : '#EAF1E9')
+                .fontColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? '#FFFFFF' : '#21614E')
+                .onClick(() => {
+                  if (this.editorRepeat !== 'monthly' && index === 3) { this.editorMonthAnchor = fromDateKey(this.editorDate || this.today).getDate(); }
+                  this.editorRepeat = this.repeatAt(index);
+                  this.editorWorkdays = index === 4;
+                  if (this.editorRepeat !== 'none' && !this.editorDate) { this.editorDate = this.today; }
+                  if (this.editorWorkdays && this.editorDate) { this.editorDate = this.firstWorkday(this.editorDate); }
+                })
             }, (label: string) => label)
           }.width('100%')
+          if (this.editorRepeat === 'weekly') {
+            Text('指定星期 · 首次到期 ' + (this.editorDate || this.today)).fontSize(12).fontColor('#526F60').width('100%')
+            Row({ space: 4 }) {
+              ForEach([1, 2, 3, 4, 5, 6, 0], (weekday: number) => {
+                Button('日一二三四五六'.charAt(weekday), { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(12)
+                  .fontColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? '#FFFFFF' : '#21614E')
+                  .backgroundColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? '#21614E' : '#EAF1E9')
+                  .onClick(() => { this.editorDate = nextRepeatWeekday(this.editorDate || this.today, weekday); })
+              }, (weekday: number) => weekday.toString())
+            }.width('100%')
+          } else if (this.editorRepeat === 'monthly') {
+            Row({ space: 8 }) {
+              Text('指定每月日期').layoutWeight(1).fontSize(12).fontColor('#526F60')
+              Select(this.monthDays()).selected(this.editorMonthAnchor - 1)
+                .value(this.editorMonthAnchor.toString() + ' 日')
+                .onSelect((index: number) => {
+                  const old = this.editorMonthAnchor;
+                  this.editorMonthAnchor = index + 1;
+                  const base = this.editorDate || this.today;
+                  this.editorDate = nextRepeatMonthDay(base, index + 1, old !== index + 1 && this.original?.repeat === 'monthly' && this.original?.dueDate === base);
+                })
+            }.width('100%')
+            Text('首次到期 ' + (this.editorDate || this.today) + ' · 短月取月底').fontSize(12).fontColor('#526F60').width('100%')
+          } else if (this.editorWorkdays) {
+            Text('每周一至周五；不按法定节假日调休。').fontSize(12).fontColor('#526F60').width('100%')
+          }
         }
         Text('优先级').fontSize(13).fontColor('#526F60').width('100%')
         Row({ space: 7 }) {
@@ -3008,7 +3126,7 @@ struct Index {
         }.width('100%')
         if (this.showDatePicker) {
           DatePicker({ selected: fromDateKey(this.editorDate || this.today) })
-            .onDateChange((date: Date) => { this.editorDate = dateKey(date); })
+            .onDateChange((date: Date) => { this.editorDate = dateKey(date); this.editorMonthAnchor = date.getDate(); })
         }
         if (!this.original?.completedAt) {
           Row({ space: 8 }) {
@@ -3562,7 +3680,7 @@ struct Index {
           onApply: (id: string, due: string | null) => { this.applyTaskTemplate(id, due); } })
       } else if (this.smartOpen && this.signedIn) {
         SmartTaskPanel({ initialText: this.editorOpen ? this.editorTitle : this.quickTitle,
-          initialDate: this.editorOpen ? this.editorDate : '', initialNotes: this.editorOpen ? this.editorNotes : '',
+          initialDate: this.editorOpen ? this.editorDate : this.newTaskDate() ?? '', initialNotes: this.editorOpen ? this.editorNotes : '',
           initialPriority: this.editorOpen ? this.editorPriority : 0,
           showScheduleHint: this.editorOpen && (this.editorRepeat !== 'none' || !!this.editorReminder),
           onClose: () => { this.smartOpen = false; },

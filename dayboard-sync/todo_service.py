@@ -96,6 +96,11 @@ def fields(body, creating=False):
         if value not in ("none", "daily", "weekly", "monthly"):
             raise ApiError("400 Bad Request", "重复频率无效。")
         result["repeat"] = value
+    if creating or "repeatWorkdays" in body:
+        workdays = body.get("repeatWorkdays", False)
+        if type(workdays) is not bool or (workdays and result.get("repeat", "daily") != "daily"):
+            raise ApiError("400 Bad Request", "工作日重复仅适用于每日重复。")
+        result["repeatWorkdays"] = workdays
     if creating or "tags" in body:
         result["tags"] = task_tags(body.get("tags", []))
     return result
@@ -108,14 +113,18 @@ def list_name(body):
     return name.strip()
 
 
-def next_due_date(due, interval, anchor):
+def next_due_date(due, interval, anchor, workdays=False):
     current = date.fromisoformat(due)
     try:
         if interval == "monthly":
             year, month0 = divmod(current.year * 12 + current.month, 12)
             month = month0 + 1
             return date(year, month, min(anchor, calendar.monthrange(year, month)[1])).isoformat()
-        return (current + timedelta(days=1 if interval == "daily" else 7)).isoformat()
+        following = current + timedelta(days=1 if interval == "daily" else 7)
+        if interval == "daily" and workdays:
+            while following.weekday() >= 5:
+                following += timedelta(days=1)
+        return following.isoformat()
     except (OverflowError, ValueError):
         raise ApiError("400 Bad Request", "无法生成下一次日期。") from None
 
@@ -211,7 +220,8 @@ class Workspace:
                 );
                 CREATE TABLE IF NOT EXISTS deleted_lists (id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS task_organization (
-                    id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER
+                    id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER,
+                    repeatWorkdays INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS task_organization_list ON task_organization (listId);
                 CREATE TABLE IF NOT EXISTS task_tags (
@@ -236,7 +246,16 @@ class Workspace:
                 db.execute("ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
             # Keep the old tasks schema intact: an older service can still read and write it.
 
+        self.setup_repeat_workdays()
         self.setup_calendar_receipt()
+
+    def setup_repeat_workdays(self):
+        # Preserve positional inserts in the legacy tasks table. The metadata migration
+        # is additive, serialized across concurrent account initialization, and defaults off.
+        with self.transaction(write=True) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(task_organization)")}
+            if "repeatWorkdays" not in columns:
+                db.execute("ALTER TABLE task_organization ADD COLUMN repeatWorkdays INTEGER NOT NULL DEFAULT 0")
 
     def setup_calendar_receipt(self):
         with self.transaction(write=True) as db:
@@ -275,13 +294,16 @@ class Workspace:
         return db.execute("SELECT revision FROM workspace WHERE singleton = 1").fetchone()[0]
 
     def snapshot(self, db, include_tasks=False):
-        snapshot = {"revision": self.revision(db), "windows": None, "harmony": None}
+        snapshot = {"revision": self.revision(db), "windows": None, "harmony": None,
+                    "repeatWorkdaysSupported": True}
         for row in db.execute("SELECT platform, revision, checkedAt FROM clients"):
             snapshot[row["platform"]] = {"revision": row["revision"], "checkedAt": row["checkedAt"]}
         if include_tasks:
             tasks = []
             for row in db.execute(
                 """SELECT t.*, o.listId, COALESCE(o.repeat, 'none') AS repeat,
+                          COALESCE(o.repeatWorkdays, 0) AS repeatWorkdays,
+                          CASE WHEN o.repeat = 'monthly' THEN o.repeatAnchor ELSE NULL END AS repeatAnchor,
                           COALESCE(g.tags, '[]') AS tags
                    FROM tasks t LEFT JOIN task_organization o ON t.id=o.id
                    LEFT JOIN task_tags g ON t.id=g.id
@@ -289,6 +311,7 @@ class Workspace:
                    ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id"""
             ):
                 task = dict(row)
+                task["repeatWorkdays"] = task["repeat"] == "daily" and bool(task["repeatWorkdays"])
                 task["tags"] = json.loads(task["tags"])
                 tasks.append(task)
             snapshot["tasks"] = tasks
@@ -366,14 +389,16 @@ class Workspace:
             raise ApiError("409 Conflict", "测试工作区已达到任务数量上限。")
 
     @staticmethod
-    def organize(db, identifier, list_id, repeat, anchor):
+    def organize(db, identifier, list_id, repeat, anchor, workdays=False):
         if list_id is None and repeat == "none":
             db.execute("DELETE FROM task_organization WHERE id=?", (identifier,))
         else:
-            db.execute("""INSERT INTO task_organization (id,listId,repeat,repeatAnchor) VALUES (?,?,?,?)
+            db.execute("""INSERT INTO task_organization (id,listId,repeat,repeatAnchor,repeatWorkdays)
+                          VALUES (?,?,?,?,?)
                           ON CONFLICT(id) DO UPDATE SET listId=excluded.listId,
-                            repeat=excluded.repeat, repeatAnchor=excluded.repeatAnchor""",
-                       (identifier, list_id, repeat, anchor))
+                            repeat=excluded.repeat, repeatAnchor=excluded.repeatAnchor,
+                            repeatWorkdays=excluded.repeatWorkdays""",
+                       (identifier, list_id, repeat, anchor, int(workdays and repeat == "daily")))
 
     @staticmethod
     def tags_for(db, identifier):
@@ -447,7 +472,8 @@ class Workspace:
                 db.execute("""INSERT INTO tasks (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
                               VALUES (?,?,?,NULL,?,?,?,?)""",
                            (identifier, data["title"], due, timestamp, timestamp, data["notes"], data["priority"]))
-                self.organize(db, identifier, self.valid_list(db, data["listId"]), repeat, anchor)
+                self.organize(db, identifier, self.valid_list(db, data["listId"]), repeat, anchor,
+                              data["repeatWorkdays"])
                 self.save_tags(db, identifier, data["tags"])
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
@@ -483,6 +509,7 @@ class Workspace:
             metadata = db.execute("SELECT * FROM task_organization WHERE id=?", (identifier,)).fetchone()
             current_list = metadata["listId"] if metadata else None
             current_repeat = metadata["repeat"] if metadata else "none"
+            current_workdays = bool(metadata["repeatWorkdays"]) if metadata and current_repeat == "daily" else False
             list_id = self.valid_list(db, data["listId"]) if "listId" in data else current_list
             repeat = data.get("repeat", current_repeat)
             # Old clients can still remove dates. Clearing the date disables recurrence if no rule was sent.
@@ -490,14 +517,17 @@ class Workspace:
                 repeat = "none"
             if repeat != "none" and not due_date:
                 raise ApiError("400 Bad Request", "重复待办须设置日期。")
+            workdays = data.get("repeatWorkdays", current_workdays if repeat == "daily" else False)
+            if workdays and repeat != "daily":
+                raise ApiError("400 Bad Request", "工作日重复仅适用于每日重复。")
             anchor = None
             if repeat == "monthly":
                 anchor = metadata["repeatAnchor"] if metadata and due_date == current["dueDate"] else None
                 anchor = anchor or date.fromisoformat(due_date).day
             was_done = current["completedAt"] is not None
-            if (title, due_date, done, notes, priority, list_id, repeat, tags) != (
+            if (title, due_date, done, notes, priority, list_id, repeat, tags, workdays) != (
                 current["title"], current["dueDate"], was_done, current["notes"], current["priority"],
-                current_list, current_repeat, current_tags
+                current_list, current_repeat, current_tags, current_workdays
             ):
                 timestamp = now()
                 completed = (current["completedAt"] or timestamp) if done else None
@@ -507,15 +537,15 @@ class Workspace:
                     next_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "suishendaiban-repeat/" + identifier))
                     if not db.execute("SELECT 1 FROM tasks WHERE id=?", (next_id,)).fetchone():
                         self.ensure_capacity(db)
-                        following = next_due_date(due_date, repeat, anchor)
+                        following = next_due_date(due_date, repeat, anchor, workdays)
                         db.execute("""INSERT INTO tasks (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
                                       VALUES (?,?,?,NULL,?,?,?,?)""",
                                    (next_id, title, following, timestamp, timestamp, notes, priority))
-                        self.organize(db, next_id, list_id, repeat, anchor)
+                        self.organize(db, next_id, list_id, repeat, anchor, workdays)
                         self.save_tags(db, next_id, tags)
                 db.execute("""UPDATE tasks SET title=?, dueDate=?, completedAt=?, updatedAt=?, notes=?, priority=? WHERE id=?""",
                            (title, due_date, completed, timestamp, notes, priority, identifier))
-                self.organize(db, identifier, list_id, repeat, anchor)
+                self.organize(db, identifier, list_id, repeat, anchor, workdays)
                 if tags != current_tags:
                     self.save_tags(db, identifier, tags)
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
@@ -548,25 +578,31 @@ class Workspace:
             if not isinstance(entry, dict):
                 raise ApiError("400 Bad Request", "待办导入内容无效。")
             data = fields(entry, creating=True)
+            imported_anchor = entry.get("repeatAnchor")
+            if imported_anchor is not None and (
+                data["repeat"] != "monthly" or type(imported_anchor) is not int or not 1 <= imported_anchor <= 31
+            ):
+                raise ApiError("400 Bad Request", "备份中的每月重复日期无效。")
             rows.append((
                 task_id(entry.get("id")), data["title"], data["dueDate"],
                 imported_timestamp(entry.get("completedAt"), required=False),
                 imported_timestamp(entry.get("createdAt"), required=True),
                 imported_timestamp(entry.get("updatedAt"), required=True),
                 data["notes"], data["priority"], data["listId"], data["repeat"], data["tags"],
+                data["repeatWorkdays"], imported_anchor,
             ))
         with self.transaction(write=True) as db:
             changes = db.total_changes
             for row in rows:
-                identifier, _, due, _, _, _, _, _, list_id, repeat, tags = row
+                identifier, _, due, _, _, _, _, _, list_id, repeat, tags, workdays, imported_anchor = row
                 if repeat != "none" and not due:
                     raise ApiError("400 Bad Request", "重复待办须设置日期。")
                 inserted = db.execute("""INSERT OR IGNORE INTO tasks
                                       (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
                                       VALUES (?,?,?,?,?,?,?,?)""", row[:8])
                 if inserted.rowcount:
-                    anchor = date.fromisoformat(due).day if repeat == "monthly" else None
-                    self.organize(db, identifier, self.valid_list(db, list_id), repeat, anchor)
+                    anchor = (imported_anchor or date.fromisoformat(due).day) if repeat == "monthly" else None
+                    self.organize(db, identifier, self.valid_list(db, list_id), repeat, anchor, workdays)
                     self.save_tags(db, identifier, tags)
             if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] > 3000:
                 raise ApiError("409 Conflict", "合并后待办数量超出工作区上限。")
@@ -701,7 +737,7 @@ def create_application(path=None, token_hash=None):
             if path == "/healthz" and method == "GET":
                 result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True,
                           "systemCalendar": True, "systemCalendarMerge": True, "systemCalendarReceipts": True,
-                          "tagsSupported": True, "uniqueListNames": True}
+                          "tagsSupported": True, "uniqueListNames": True, "repeatWorkdaysSupported": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:

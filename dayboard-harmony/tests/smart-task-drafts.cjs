@@ -43,11 +43,11 @@ const { TaskStore } = load('sync/TaskStore');
 const today = new Date(2026, 11, 21, 10);
 const drafts = organizeTaskDrafts('明天下午三点给小林发报价，周五之前把合同再过一遍', today);
 assert.deepEqual(drafts, [
-  { title: '给小林发报价', dueDate: '2026-12-22', notes: '时间：15:00', priority: 0 },
+  { title: '给小林发报价', dueDate: '2026-12-22', notes: '时间：15:00', priority: 0, reminderTime:'15:00' },
   { title: '把合同再过一遍', dueDate: '2026-12-25', notes: '', priority: 0 }
 ]);
 assert.deepEqual(organizeTaskDrafts('给客户回电话，明天下午三点半', today), [
-  { title: '给客户回电话', dueDate: '2026-12-22', notes: '时间：15:30', priority: 0 }
+  { title: '给客户回电话', dueDate: '2026-12-22', notes: '时间：15:30', priority: 0, reminderTime:'15:30' }
 ]);
 assert.deepEqual(organizeTaskDrafts('十二月二十四号核对账单，优先级：重要，备注：带合同；买牛奶', today), [
   { title: '核对账单', dueDate: '2026-12-24', notes: '带合同', priority: 1 },
@@ -78,6 +78,10 @@ assert.equal(commits, 1);
 const reloaded = new TaskStore('/mock', account);
 assert.equal(reloaded.pendingCount, 2);
 assert.equal(reloaded.next().kind, 'add');
-assert.deepEqual(reloaded.visible().map(({ title, dueDate, notes, priority }) => ({ title, dueDate, notes, priority })), drafts);
+assert.deepEqual(reloaded.visible().map(({ title, dueDate, notes, priority }) => ({ title, dueDate, notes, priority })), drafts.map(({reminderTime,...task})=>task));
+assert.deepEqual(organizeTaskDrafts('明天下午3点开会',today)[0], {title:'开会',dueDate:'2026-12-22',notes:'时间：15:00',priority:0,reminderTime:'15:00'});
+assert.equal(organizeTaskDrafts('今天上午8点开会',today)[0].reminderTime,undefined);
+assert.equal(organizeTaskDrafts('明天3点开会',today)[0].reminderTime,undefined);
+assert.equal(organizeTaskDrafts('下午3点开会',today)[0].dueDate,'2026-12-21');
 assert.equal(new Set(reloaded.visible().map(task => task.id)).size, 2);
 console.log('PASS: spoken-date drafts, editable fields, empty/invalid dates, atomic confirmation and queue recovery');

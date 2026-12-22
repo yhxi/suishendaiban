@@ -88,7 +88,7 @@ assert.deepEqual(view.list(moved,'','全部','',date,project.id).map(row=>row.id
 assert.deepEqual(view.list(moved,'','未分类','',date,'').map(row=>row.id), ['untouched']);
 for (const original of moving.filter(row => ['unclassified','completed'].includes(row.id))) {
   const current = moved.find(row=>row.id===original.id);
-  assert.deepEqual({...current, listId:original.listId, updatedAt:original.updatedAt}, original);
+  assert.deepEqual(JSON.parse(JSON.stringify({...current, listId:original.listId, updatedAt:original.updatedAt})), original);
 }
 assert.deepEqual(moveStore.next().fields,{listId:project.id});
 console.log('PASS: bulk move respects destination, is atomic, preserves task fields, and retains tasks in All.');

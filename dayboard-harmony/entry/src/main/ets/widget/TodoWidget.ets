@@ -21,6 +21,9 @@ export class TodoWidget {
   private static overdue: boolean = false;
   private static last: string = '';
   private static updates: Promise<boolean> = Promise.resolve(true);
+  private static retryTimer: number = -1;
+  private static retryCount: number = 0;
+  private static generation: number = 0;
 
   static requestQuickEntry(): void {
     TodoWidget.quick = true;
@@ -141,6 +144,21 @@ export class TodoWidget {
     if (!/^\d+$/.test(id)) { return; }
     try { fs.unlinkSync(TodoWidget.dir(context) + '/f-' + id); } catch (_) {}
   }
+  private static retryLatest(context: common.Context, data: string, generation: number): void {
+    if (TodoWidget.generation !== generation || TodoWidget.retryCount >= 3) { return; }
+    TodoWidget.retryCount++;
+    TodoWidget.retryTimer = setTimeout(async () => {
+      // A new local edit may have superseded this snapshot; never restore stale data.
+      try {
+        if (TodoWidget.generation !== generation || fs.readTextSync(TodoWidget.dir(context) + '/snapshot.json') !== data) { return; }
+        const sent = await TodoWidget.refreshForms(context);
+        if (TodoWidget.generation !== generation) { return; }
+        if (sent) { TodoWidget.last = data; }
+        else { TodoWidget.retryLatest(context, data, generation); }
+      } catch (_) { TodoWidget.retryLatest(context, data, generation); }
+    }, 800 * TodoWidget.retryCount);
+  }
+
   static async update(context: common.Context, titles: string[], pendingDates: string[] = []): Promise<void> {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
@@ -149,10 +167,16 @@ export class TodoWidget {
     snapshot.lines = titles.slice(0, 4).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
     const data = JSON.stringify(snapshot);
     if (TodoWidget.last === data) { return; }
+    clearTimeout(TodoWidget.retryTimer);
+    TodoWidget.retryCount = 0;
+    const generation = ++TodoWidget.generation;
     try {
       TodoWidget.writeJson(TodoWidget.ensure(context), 'snapshot', data);
       TodoWidget.last = data;
-      if (!await TodoWidget.refreshForms(context) && TodoWidget.last === data) { TodoWidget.last = ''; }
+      if (!await TodoWidget.refreshForms(context) && TodoWidget.generation === generation && TodoWidget.last === data) {
+        TodoWidget.last = '';
+        TodoWidget.retryLatest(context, data, generation);
+      }
     } catch (_) { if (TodoWidget.last === data) { TodoWidget.last = ''; } }
   }
 }
