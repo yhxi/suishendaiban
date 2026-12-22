@@ -17,6 +17,7 @@ import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
+import { TaskRowsSource } from './TaskRowsSource';
 import { SmartTaskPanel } from './SmartTaskPanel';
 import { SmartTaskDraft } from './SmartTaskDrafts';
 import { TaskTemplatePanel } from './TaskTemplatePanel';
@@ -52,7 +53,7 @@ class LocalEditFrame extends FrameCallback {
 @Entry
 @Component
 struct Index {
-  @State private tasks: Todo[] = [];
+  @State @Watch('refreshTaskRows') private tasks: Todo[] = [];
   @State private backupMessage: string = '';
   @State private backupPlan: BackupPlan | null = null;
   @State private backupRows: BackupReceiptRow[] = [];
@@ -74,7 +75,7 @@ struct Index {
   private bulkFilter: string = '';
   @State private snoozeMessage: string = '';
   private bulkVisible: Todo[] = [];
-  @State private upcomingNow: number = Date.now();
+  @State @Watch('refreshTaskRows') private upcomingNow: number = Date.now();
   @State private journalOpen: boolean = false;
   @State private journalText: string = '';
   @State private journalStatus: string = '';
@@ -121,20 +122,22 @@ struct Index {
   private calendarStatusBusy: boolean = false;
   private calendarReceiptPending: boolean = false;
   private calendarReceiptClock: number = -1;
-  @State private lists: TodoList[] = [];
+  @State @Watch('refreshTaskRows') private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
   @State private tagsSupport: boolean = false;
   @State private editorTags: string = '';
   @State private bulkMoveTarget: string = '';
-  @State private selectedList: string = '';
+  @State @Watch('refreshTaskRows') private selectedList: string = '';
   @State private editorList: string = '';
   @State private editorRepeat: RepeatRule = 'none';
-  @State private page: string = '清单';
+  @State @Watch('refreshTaskRows') private page: string = '清单';
   @State private drawerOpen: boolean = false;
-  @State private filter: string = '全部';
-  @State private query: string = '';
+  @State @Watch('refreshTaskRows') private filter: string = '全部';
+  @State @Watch('refreshTaskRows') private query: string = '';
   @State private browseQuery: string = '';
   private viewCache: TaskViewCache = new TaskViewCache();
+  private taskRowsSource: TaskRowsSource = new TaskRowsSource();
+  @State private visibleRowCount: number = 0;
   private listScroller: Scroller = new Scroller();
   private calendarScroller: Scroller = new Scroller();
   private timelineScroller: Scroller = new Scroller();
@@ -142,8 +145,8 @@ struct Index {
   private calendarOffset: number = 0;
   private timelineOffset: number = 0;
   private cardOffsets: Map<string, number> = new Map<string, number>();
-  @State private today: string = dateKey(new Date());
-  @State private selectedDay: string = dateKey(new Date());
+  @State @Watch('refreshTaskRows') private today: string = dateKey(new Date());
+  @State @Watch('refreshTaskRows') private selectedDay: string = dateKey(new Date());
   @State private browseCards: boolean = true;
   @State private browseKey: string = dateKey(new Date());
   @State private quickOpen: boolean = false;
@@ -165,7 +168,7 @@ struct Index {
   @State private editorReminder: string = '';
   @State private pickerReminder: boolean = false;
   @State private reminderMessage: string = '';
-  @State private reminderTimes: Record<string, number> = {};
+  @State @Watch('refreshTaskRows') private reminderTimes: Record<string, number> = {};
   @State private username: string = '';
   @State private password: string = '';
   @State private signedIn: boolean = false;
@@ -327,7 +330,7 @@ struct Index {
   private display(store: TaskStore, localEdit: boolean = false): void {
     const nextTasks = this.previewDates(store.visible());
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
-    if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); }
+    if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
     const nextLists = store.lists;
     if (this.lists.length !== nextLists.length ||
       !this.lists.every((list: TodoList, index: number) => list.id === nextLists[index].id && list.name === nextLists[index].name)) {
@@ -946,6 +949,7 @@ struct Index {
     this.quickDatePreview = this.withQuickDate(current, due, time);
     // Render the chosen date in the same click, before any file I/O or network work.
     this.tasks = this.previewDates(this.tasks);
+    this.refreshTaskRows();
     this.finishQuickDate(store, current, due, time);
     return true;
   }
@@ -1282,8 +1286,16 @@ struct Index {
       this.filter, this.query, this.today, this.selectedList);
   }
 
+  private refreshTaskRows(property: string = ''): void {
+    // Explicitly rebuild the filtered projection (ArkUI proxies can retain identity).
+    this.viewCache.invalidateList();
+    const rows = this.visibleTasks();
+    this.taskRowsSource.replace(rows, property === 'today' || property === 'lists');
+    this.visibleRowCount = rows.length;
+  }
+
   private taskRowKey(task: Todo): string {
-    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId, task.tags ?? []]);
+    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId, task.tags ?? [], task.title, task.notes, task.priority, task.completedAt, task.repeat]);
   }
 
   private selectDay(day: CalendarDay): void {
@@ -1768,7 +1780,7 @@ struct Index {
               this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' :
                  this.filter.startsWith('tag:') ? '#' + this.filter.slice(4) : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
-            Text(this.visibleTasks().length.toString() + ' 项').fontSize(13).fontColor('#526F60')
+            Text(this.visibleRowCount.toString() + ' 项').fontSize(13).fontColor('#526F60')
             if (section === '清单' && this.selectedList && this.listSupport) {
               Button('批量加入', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
                 .margin({ left: 8 }).fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
@@ -1780,20 +1792,17 @@ struct Index {
             }
           }.width('100%').padding({ top: 8, bottom: 3 })
         }
-        if (this.visibleTasks().length === 0) {
+        if (this.visibleRowCount === 0) {
           ListItem() {
             Text(this.ready ? (section === '日历' ? '当天没有待办' : '这里暂无待办') : '下拉从云端加载待办')
               .fontSize(14).fontColor('#526F60').width('100%').padding(14)
               .backgroundColor('#FFFFFF').borderRadius(12)
           }
         } else {
-          Repeat<Todo>(this.visibleTasks())
-            .each((entry: RepeatItem<Todo>) => {
-              ListItem() { this.taskRow(entry.item) }
-                .swipeAction({ end: () => { this.deleteAction(entry.item); }, edgeEffect: SwipeEdgeEffect.None })
-            })
-            .key((task: Todo) => this.taskRowKey(task))
-            .virtualScroll()
+          LazyForEach(this.taskRowsSource, (task: Todo) => {
+            ListItem() { this.taskRow(task) }
+              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
+          }, (task: Todo) => this.taskRowKey(task))
         }
         if (section === '日历' && this.systemCalendarCount(this.selectedDay) > 0) {
           ListItem() {

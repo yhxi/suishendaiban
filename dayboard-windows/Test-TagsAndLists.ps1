@@ -76,11 +76,46 @@ $choice=$move.Items | Where-Object Header -eq 'WORK'
 Assert ($null -ne $choice) 'Missing live list choice'
 $choice.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
 Assert ($script:tasks[0].listId -eq $id2 -and $script:tasks[0].tags[0] -eq '轮换') 'Quick assignment failed or lost tags'
+# Verify explicit templates, selected-state indicator, and action routing without showing a window.
+Assert ($menu.ContextMenu.Style -eq $main.FindResource('TaskContextMenu')) 'Task menu not styled'
+[void]$menu.ContextMenu.ApplyTemplate()
+Assert ($null -ne $menu.ContextMenu.Template) 'Menu template absent'
+Assert ($move.Style -eq $main.FindResource('TaskMenuItem') -and $choice.Style -eq $main.FindResource('TaskMenuItem')) 'Submenu styling absent'
+[void]$move.ApplyTemplate(); [void]$choice.ApplyTemplate()
+Assert ($move.Template.FindName('PART_Popup',$move) -is [Windows.Controls.Primitives.Popup]) 'Submenu popup template missing'
+$move.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::SubmenuOpenedEvent))
+$checked=@($move.Items | Where-Object IsChecked)
+Assert ($checked.Count -eq 1 -and $checked[0].Tag.listId -eq $id2) 'Current category indicator absent'
 $script:tasks[0].tags=@('新标签');Add-TaskRows $panel @($script:tasks[0]) $false
 Assert (-not [object]::ReferenceEquals($old,$panel.Children[0])) 'Tag row did not refresh'
 [void]([Windows.Interop.WindowInteropHelper]::new($main).EnsureHandle())
 $d=Open-CustomListManager $main
 Assert ($d.FindName('Create') -and $d.FindName('Rename') -and $d.FindName('Remove') -and -not $d.IsVisible) 'List manager markup'
+$listsUi=$d.FindName('Lists')
+Assert ($listsUi.Items.Count -eq 2 -and $d.FindName('Count').Text -eq '2 个清单') 'List count missing'
+Assert ($listsUi.ItemContainerStyle -eq $d.FindResource('DialogListChoice')) 'Default listbox item style leaked'
+Assert ($d.FindName('SelectedActions').Visibility -eq 'Collapsed') 'Unselected actions not hidden'
+$listsUi.SelectedItem=$listsUi.Items | Where-Object id -eq $id2
+Assert ($d.FindName('RenameInput').Text -eq 'WORK' -and $d.FindName('SelectedActions').Visibility -eq 'Visible') 'Selected list edit state'
+$d.FindName('NameInput').Text=' work '
+$d.FindName('Create').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+Assert ($script:lists.Count -eq 2 -and $d.FindName('Hint').Text -match '同名') 'Duplicate manager input not rejected'
+$d.FindName('NameInput').Text='临时'
+$d.FindName('Create').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+Assert ($script:lists.Count -eq 3 -and $d.FindName('Count').Text -eq '3 个清单') 'Create manager action failed'
+$tempId=$listsUi.SelectedItem.id
+$d.FindName('RenameInput').Text='临时改名'
+$d.FindName('Rename').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+Assert (($script:lists | Where-Object id -eq $tempId).name -eq '临时改名') 'Rename manager action failed'
+$visual=$d.Content
+$visual.Measure([Windows.Size]::new(480,900)); $visual.Arrange([Windows.Rect]::new(0,0,480,$visual.DesiredSize.Height));$visual.UpdateLayout()
+Assert ($visual.ActualHeight -gt 300 -and $d.FindName('NameInput').ActualWidth -gt 150) 'Manager layout not measured'
+if($env:SUISHEN_UI_PREVIEW){
+    $bmp=[Windows.Media.Imaging.RenderTargetBitmap]::new(480,[int][Math]::Ceiling($visual.ActualHeight),96,96,[Windows.Media.PixelFormats]::Pbgra32)
+    $bmp.Render($visual);$enc=[Windows.Media.Imaging.PngBitmapEncoder]::new();$enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+    $out=[IO.File]::Create($env:SUISHEN_UI_PREVIEW);try{$enc.Save($out)}finally{$out.Dispose()}
+}
+Remove-CustomList $tempId
 $d.Close()
 Remove-CustomList $id
 Assert ($script:lists.Count -eq 1 -and @($script:tasks | Where-Object listId -eq $id).Count -eq 0 -and $script:tasks.Count -eq 2) 'Deleting list deleted tasks'

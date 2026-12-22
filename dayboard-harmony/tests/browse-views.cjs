@@ -79,7 +79,7 @@ Object.assign(quickIndex, {
   },
   afterLocalFrame: () => pendingFrame,
   getUIContext: () => ({ getPromptAction: () => ({showToast: ({message}) => messages.push(message)}) }),
-  offerUndo: () => {},
+  offerUndo: () => {}, refreshTaskRows: () => {},
   display: (store, localEdit) => {
     assert.equal(quickIndex.quickDatePreview,null);
     quickIndex.tasks=quickIndex.previewDates(store.visible());
@@ -175,3 +175,20 @@ for(const n of [50,500]){
   console.log(n+' tasks (JS model only, ms per render-like cycle): previous '+run(cold,300).toFixed(4)+
     ', unchanged '+run(warm,300).toFixed(4)+', one task changed '+run(changed,300).toFixed(4));
 }
+
+// Native LazyForEach notification contract: changed row gets an explicit update.
+const dsPath=path.join(__dirname,'../entry/src/main/ets/pages/TaskRowsSource.ets');
+const dsCode=ts.transpileModule(fs.readFileSync(dsPath,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2021}}).outputText;
+const dsExports={};
+new Function('require','exports',dsCode)(id=>id==='./TaskViews'?m.exports:{},dsExports);
+const {TaskRowsSource}=dsExports;
+const ds=new TaskRowsSource(), signals=[];
+ds.registerDataChangeListener({onDataReloaded:()=>signals.push('reload'),onDataChange:index=>signals.push(index)});
+ds.replace(tasks);
+assert.deepEqual(signals,['reload']);
+signals.length=0;
+ds.replace(tasks.map((task,index)=>index===1?{...task,dueDate:'2026-12-25'}:task));
+assert.deepEqual(signals,[1]);
+assert.equal(ds.getData(1).dueDate,'2026-12-25');
+signals.length=0; ds.replace(tasks.slice().reverse()); assert.deepEqual(signals,['reload']);
+console.log('PASS: LazyForEach explicitly notified of changed date and reordering without switching views.');

@@ -165,6 +165,37 @@
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
+            <TabItem Header="同步状态">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="14,12">
+                    <StackPanel>
+                        <TextBlock x:Name="SettingsSyncHeading" FontSize="17" FontWeight="Medium" Foreground="#17604E"
+                                   TextWrapping="Wrap" Margin="0,0,0,7"/>
+                        <TextBlock x:Name="SettingsSyncLast" FontSize="12" Foreground="#586F65" Margin="0,0,0,12"
+                                   TextWrapping="Wrap" AutomationProperties.Name="最近成功同步时间"/>
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Background="#EFF4F0" CornerRadius="8" Padding="12,8" Margin="0,0,5,0">
+                                <StackPanel>
+                                    <TextBlock x:Name="SettingsSyncPending" FontSize="23" Foreground="#172C27" Text="0"/>
+                                    <TextBlock Text="待上传" Foreground="#586F65" FontSize="12"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Grid.Column="1" Background="#EFF4F0" CornerRadius="8" Padding="12,8" Margin="5,0,0,0">
+                                <StackPanel>
+                                    <TextBlock x:Name="SettingsSyncFailed" FontSize="23" Foreground="#172C27" Text="0"/>
+                                    <TextBlock Text="上传失败" Foreground="#586F65" FontSize="12"/>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                        <WrapPanel>
+                            <Button x:Name="SettingsSyncNow" Content="立即同步" Margin="0,0,8,6" Padding="12,6"
+                                    Style="{DynamicResource PrimaryButton}"/>
+                            <Button x:Name="SettingsSyncDetails" Content="失败详情" Margin="0,0,8,6" Padding="12,6"/>
+                        </WrapPanel>
+                        <TextBlock Text="待办先保存在本机，连接恢复后后台同步。" FontSize="12" Foreground="#586F65" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
         </TabControl>
         <DockPanel Grid.Row="1" Margin="0,10,0,0">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">

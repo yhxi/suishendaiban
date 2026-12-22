@@ -260,6 +260,8 @@ export class TaskViewCache {
   private counts: Map<string, number> = new Map<string, number>();
   private allCounts: Map<string, number> = new Map<string, number>();
 
+  invalidateList(): void { this.listSource = null; }
+
   list(tasks: Todo[], day: string, filter: string, query: string, today: string, listId: string): Todo[] {
     const key = JSON.stringify([day, filter, query, today, listId]);
     if (this.listSource !== tasks || this.listKey !== key) {

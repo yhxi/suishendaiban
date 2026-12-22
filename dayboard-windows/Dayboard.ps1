@@ -570,6 +570,65 @@ function Update-McpAccessControls($dialog) {
     }
 }
 
+function Update-SettingsSyncControls($window) {
+    $pending = @($script:syncState.pending | Where-Object { $_ })
+    $failed = @($pending | Where-Object { $_.failedStatus }).Count
+    $statusControl = $main.FindName('MainSyncStatus')
+    $expired = $statusControl.Text -match '过期|重新登录'
+    $heading = if (-not $script:account) { '未登录 · 待办保存在本机' }
+        elseif ($script:syncWorker) { '正在后台同步…' }
+        elseif ($statusControl.Text) { $statusControl.Text }
+        else { '尚未确认同步状态' }
+    $last = if ($script:lastCloudSyncAt) { '最近成功同步 · ' + $script:lastCloudSyncAt.ToString('yyyy-MM-dd HH:mm:ss') }
+        else { '最近成功同步 · 暂无本次启动记录' }
+    $labels = @{ SettingsSyncHeading=$heading; SettingsSyncLast=$last;
+        SettingsSyncPending=[string][Math]::Max(0,$pending.Count-$failed); SettingsSyncFailed=[string]$failed }
+    foreach($key in $labels.Keys) {
+        $control=$window.FindName($key)
+        if ($control.Text -cne $labels[$key]) { $control.Text=$labels[$key] }
+    }
+    $now=$window.FindName('SettingsSyncNow')
+    $now.Content = if (-not $script:account -or $expired) { '登录后同步' }
+        elseif ($script:syncWorker) { '同步中…' } else { '立即同步' }
+    $now.IsEnabled = -not [bool]$script:syncWorker
+    $window.FindName('SettingsSyncDetails').IsEnabled = $failed -gt 0 -and -not [bool]$script:syncWorker
+    $window.FindName('SettingsSyncFailed').Foreground = New-Brush $(if($failed){'#9A3C2A'}else{'#172C27'})
+}
+
+function Initialize-SettingsSyncControls($window) {
+    Update-SettingsSyncControls $window
+    $window.FindName('SettingsSyncNow').Add_Click({
+        param($sender,$e)
+        $dialog=[Windows.Window]::GetWindow($sender)
+        if ($script:syncWorker) { return }
+        if (-not $script:account -or $main.FindName('MainSyncStatus').Text -match '过期|重新登录' -or -not (Get-CloudSession)) {
+            $dialog.Close()
+            Invoke-ManualSync 'Download'
+            return
+        }
+        Invoke-ManualSync 'Download'
+        Update-SettingsSyncControls $dialog
+    })
+    $window.FindName('SettingsSyncDetails').Add_Click({
+        param($sender,$e)
+        if ($script:syncWorker) { return }
+        Open-SyncFailures ([Windows.Window]::GetWindow($sender))
+    })
+    $timer=[Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval=[TimeSpan]::FromMilliseconds(600)
+    $timer.Tag=$window
+    $timer.Add_Tick({param($sender,$e) if($sender.Tag){Update-SettingsSyncControls $sender.Tag}})
+    $window.Add_Closed({param($sender,$e)
+        if($sender.FindName('SettingsSyncHeading').Tag){
+            $sender.FindName('SettingsSyncHeading').Tag.Stop()
+            $sender.FindName('SettingsSyncHeading').Tag.Tag=$null
+            $sender.FindName('SettingsSyncHeading').Tag=$null
+        }
+    })
+    $window.FindName('SettingsSyncHeading').Tag=$timer
+    $timer.Start()
+}
+
 function Open-Preferences {
     $window = Open-Window 'Settings.xaml'
     $window.Owner = $main
@@ -602,6 +661,7 @@ function Open-Preferences {
         }
     })
     Initialize-UpdateControls $window $DayboardVersion
+    Initialize-SettingsSyncControls $window
     $status = $window.FindName('SettingsAccountStatus')
     $signInButton = $window.FindName('SettingsSignIn')
     $bindEmailButton = $window.FindName('SettingsBindEmail')
@@ -870,33 +930,75 @@ function Remove-CustomList([string]$id) {
 }
 function Open-CustomListManager($owner) {
     if (-not (Can-UseLists)) { Set-Status '云端尚未支持自定义清单，请同步后再试。';return }
-    $markup=@'
+    $markup=@"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="管理自定义清单" Width="390" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" Background="White">
- <StackPanel Margin="20">
-  <TextBlock Text="自定义清单" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
-  <TextBlock Text="输入新名称创建，或选中清单后重命名。" TextWrapping="Wrap" Foreground="#536B60"/>
-  <ListBox x:Name="Lists" DisplayMemberPath="name" Height="160" Margin="0,10,0,10"/>
-  <TextBox x:Name="NameInput" MaxLength="40" Height="32" AutomationProperties.Name="清单名称"/>
-  <TextBlock x:Name="Hint" Foreground="#A4293E" TextWrapping="Wrap" Margin="0,6,0,6"/>
-  <WrapPanel HorizontalAlignment="Right">
-   <Button x:Name="Create" Content="新建" Margin="3" Padding="8,5" Style="{DynamicResource PrimaryButton}"/>
-   <Button x:Name="Rename" Content="重命名" Margin="3" Padding="8,5"/>
-   <Button x:Name="Remove" Content="删除" Margin="3" Padding="8,5"/>
-   <Button x:Name="Close" Content="关闭" Margin="3" Padding="8,5"/>
-  </WrapPanel>
- </StackPanel>
+ Title="管理自定义清单" Width="480" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" Background="#F5F7F6" Foreground="#172C27" ShowInTaskbar="False">
+ <Grid Background="#F5F7F6"><StackPanel Margin="24">
+  <TextBlock Text="自定义清单" Style="{DynamicResource DialogTitle}" Margin="0,0,0,5"/>
+  <TextBlock Text="按工作、生活或项目整理待办。删除清单不会删除任何待办。" FontSize="12" Foreground="#536B60" TextWrapping="Wrap" Margin="0,0,0,17"/>
+  <TextBlock Text="新建清单" Style="{DynamicResource DialogLabel}" Margin="0,0,0,6"/>
+  <Grid Margin="0,0,0,18"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+   <TextBox x:Name="NameInput" Style="{DynamicResource ListManagerInput}" MaxLength="40" Height="38" AutomationProperties.Name="新清单名称" ToolTip="输入清单名称，最多40个字符"/>
+   <Button Grid.Column="1" x:Name="Create" Content="新建清单" Style="{DynamicResource PrimaryButton}" Margin="8,0,0,0" IsDefault="True"/>
+  </Grid>
+  <DockPanel Margin="0,0,0,8">
+   <TextBlock x:Name="Count" DockPanel.Dock="Right" Foreground="#536B60" FontSize="12" VerticalAlignment="Center"/>
+   <TextBlock Text="我的清单" Style="{DynamicResource DialogLabel}"/>
+  </DockPanel>
+  <Border Background="#FFFFFF" BorderBrush="#DCE7DF" BorderThickness="1" CornerRadius="10" Padding="7">
+   <Grid Height="190">
+    <ListBox x:Name="Lists" Style="{DynamicResource DialogList}" ItemContainerStyle="{DynamicResource DialogListChoice}" AutomationProperties.Name="我的清单">
+     <ListBox.ItemTemplate><DataTemplate>
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="28"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+       <TextBlock Text="&#xE8FD;" FontFamily="Segoe MDL2 Assets" Foreground="#3F8068" FontSize="14" VerticalAlignment="Center"/>
+       <TextBlock Grid.Column="1" Text="{Binding name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding name}"/>
+       <TextBlock Grid.Column="2" Text="{Binding summary}" Foreground="#536B60" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"/>
+      </Grid>
+     </DataTemplate></ListBox.ItemTemplate>
+    </ListBox>
+    <TextBlock x:Name="Empty" Text="还没有自定义清单。先在上方创建一个吧。" Foreground="#536B60" TextAlignment="Center" TextWrapping="Wrap" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"/>
+   </Grid>
+  </Border>
+  <StackPanel x:Name="SelectedActions" Margin="0,14,0,0" Visibility="Collapsed">
+   <TextBlock Text="重命名所选清单" Style="{DynamicResource DialogLabel}" Margin="0,0,0,6"/>
+   <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <TextBox x:Name="RenameInput" Style="{DynamicResource ListManagerInput}" MaxLength="40" Height="34" AutomationProperties.Name="所选清单新名称"/>
+    <Button Grid.Column="1" x:Name="Rename" Content="保存名称" Margin="8,0,0,0"/>
+   </Grid>
+   <Button x:Name="Remove" Content="删除所选清单…" Foreground="#A4293E" Background="Transparent" HorizontalAlignment="Left" Margin="0,5,0,0"/>
+  </StackPanel>
+  <TextBlock x:Name="Hint" Foreground="#A4293E" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite"/>
+  <Border BorderBrush="#DCE7DF" BorderThickness="0,1,0,0" Padding="0,12,0,0" Margin="0,10,0,0">
+   <Button x:Name="Close" Content="完成" HorizontalAlignment="Right" MinWidth="80" IsCancel="True"/>
+  </Border>
+ </StackPanel></Grid>
 </Window>
-'@
+"@
     $dialog=[Windows.Markup.XamlReader]::Parse($markup)
     [void]$dialog.Resources.MergedDictionaries.Add((Read-Markup 'Theme.xaml'))
     $dialog.Owner=$owner
     $listBox=$dialog.FindName('Lists')
-    $listBox.ItemsSource=@($script:lists | Sort-Object name)
+    $refresh={
+        param($view,[string]$id)
+        $box=$view.FindName('Lists')
+        $counts=@{}
+        foreach($task in $script:tasks){$key=[string]$task.listId;if($key){$counts[$key]=1+[int]$counts[$key]}}
+        $box.ItemsSource=@(foreach($list in ($script:lists | Sort-Object name)){
+            [pscustomobject]@{id=$list.id;name=$list.name;summary=("{0} 项" -f [int]$counts[[string]$list.id])}
+        })
+        $view.FindName('Count').Text=("{0} 个清单" -f $box.Items.Count)
+        $view.FindName('Empty').Visibility=if($box.Items.Count){'Collapsed'}else{'Visible'}
+        if($id){$box.SelectedItem=$box.Items | Where-Object id -eq $id | Select-Object -First 1}
+    }
+    $dialog.Tag=$refresh
     $listBox.Add_SelectionChanged({
         param($sender,$e)
-        if($sender.SelectedItem){ [Windows.Window]::GetWindow($sender).FindName('NameInput').Text=$sender.SelectedItem.name }
+        $view=[Windows.Window]::GetWindow($sender)
+        $selected=$sender.SelectedItem
+        $view.FindName('SelectedActions').Visibility=if($selected){'Visible'}else{'Collapsed'}
+        $view.FindName('RenameInput').Text=if($selected){$selected.name}else{''}
     })
+    & $refresh $dialog ''
     $handler={
         param($sender,$e)
         $view=[Windows.Window]::GetWindow($sender)
@@ -908,19 +1010,23 @@ function Open-CustomListManager($owner) {
                 $id=$box.SelectedItem.id
             }
             if($sender.Name -eq 'Remove'){
-                if([Windows.MessageBox]::Show($view,'删除清单后，其中的待办会保留并归为未分类。','确认删除','YesNo','Question') -ne 'Yes'){return}
-                Remove-CustomList $id; $id=''; $input.Clear()
-            } else { $id=Save-CustomList $id $input.Text }
-            $box.ItemsSource=@($script:lists | Sort-Object name)
-            if($id){$box.SelectedItem=$script:lists | Where-Object id -eq $id | Select-Object -First 1}
+                $name=$box.SelectedItem.name
+                if([Windows.MessageBox]::Show($view,"删除「$name」？其中的待办将全部保留，归为未分类。",'确认删除','YesNo','Question','No') -ne 'Yes'){return}
+                Remove-CustomList $id; $id=''
+            } elseif($sender.Name -eq 'Create') {
+                $id=Save-CustomList '' $input.Text
+                $input.Clear()
+            } else { $id=Save-CustomList $id $view.FindName('RenameInput').Text }
+            & $view.Tag $view $id
+            $hint.Foreground=New-Brush '#17604E'
             $hint.Text='清单已保存到本机。'; Refresh-Views
-        } catch { $hint.Text=$_.Exception.Message }
+        } catch { $hint.Foreground=New-Brush '#A4293E'; $hint.Text=$_.Exception.Message }
     }
     foreach($key in @('Create','Rename','Remove')){$dialog.FindName($key).Add_Click($handler)}
     $dialog.FindName('Close').Add_Click({param($sender,$e) [Windows.Window]::GetWindow($sender).Close()})
+    $dialog.Add_ContentRendered({param($sender,$e) [void]$sender.FindName('NameInput').Focus()})
     [void]$dialog.ShowDialog()
 }
-
 function Set-ListControls {
     $choices = @([pscustomobject]@{ id = ''; name = '未分类' }) + @($script:lists | Sort-Object name)
     $editorList = $main.FindName('TaskList')
@@ -1298,7 +1404,7 @@ function Open-TaskSyncConflict($op, $owner) {
     [bool]$dialog.ShowDialog()
 }
 
-function Open-SyncFailures {
+function Open-SyncFailures($owner = $main) {
     $rows = @(
         foreach ($op in $script:syncState.pending) {
             if (-not $op.failedStatus) { continue }
@@ -1320,7 +1426,7 @@ function Open-SyncFailures {
             @{ id=$op; label=("$action · $title · $reason") }
         }
     )
-    $dialog = New-TaskBatchDialog '同步失败' '选择某项后，可修改这次同步操作或单独重试。' $rows $false $main
+    $dialog = New-TaskBatchDialog '同步失败' '选择某项后，可修改这次同步操作或单独重试。' $rows $false $owner
     $edit = Add-TaskBatchButton $dialog '修改待办' 'edit'
     $retry = Add-TaskBatchButton $dialog '重试此项' 'retry'
     $all = Add-TaskBatchButton $dialog '全部重试' 'all'
@@ -1370,6 +1476,7 @@ function Open-SyncFailures {
         $op = $dialog.Tag.operation
         $task = Find-Task (Get-FailedTaskOperation $op)
         if ($task) {
+            if ($owner -ne $main -and $owner.IsVisible) { $owner.Close() }
             Set-Editor $task
             $script:editingFailedOperation = $op
             $field = if (Test-FailedTaskListMissing $op) { 'missing-list' } else { [string]$op.failedField }
@@ -1887,13 +1994,18 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $actions.SetResourceReference([Windows.FrameworkElement]::StyleProperty, 'TaskRowAction')
             $actions.ContextMenu = [Windows.Controls.ContextMenu]::new()
             $actions.ContextMenu.Placement = 'Bottom'
+            $actions.ContextMenu.Style = $main.FindResource('TaskContextMenu')
             $actions.Add_Click({ param($sender, $e) Open-ButtonMenu $sender })
             $edit = [Windows.Controls.MenuItem]::new()
+            $edit.Style=$main.FindResource('TaskMenuItem')
+            $edit.Icon=[Windows.Controls.TextBlock]::new(); $edit.Icon.FontFamily=[Windows.Media.FontFamily]::new('Segoe MDL2 Assets'); $edit.Icon.FontSize=13; $edit.Icon.Text=[char]0xE70F
             $edit.Header = '编辑待办'
             $edit.Tag = $task.id
             $edit.Add_Click($editTask)
             [void]$actions.ContextMenu.Items.Add($edit)
             $move=[Windows.Controls.MenuItem]::new()
+            $move.Style=$main.FindResource('TaskMenuItem')
+            $move.Icon=[Windows.Controls.TextBlock]::new(); $move.Icon.FontFamily=[Windows.Media.FontFamily]::new('Segoe MDL2 Assets'); $move.Icon.FontSize=13; $move.Icon.Text=[char]0xE8FD
             $move.Header='移到清单'
             $move.Tag=$task.id
             $move.IsEnabled=Can-UseLists
@@ -1907,7 +2019,7 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                 if(-not $item){return}
                 foreach($choice in @([pscustomobject]@{id=$null;name='未分类'})+@($script:lists | Sort-Object name)){
                     $mi=[Windows.Controls.MenuItem]::new()
-                    $mi.Header=$choice.name; $mi.Tag=@{taskId=$item.id;listId=$choice.id}
+                    $mi.Style=$main.FindResource('TaskMenuItem');$mi.Header=$choice.name; $mi.Tag=@{taskId=$item.id;listId=$choice.id}
                     $mi.IsCheckable=$true;$mi.IsChecked=([string]$item.listId -eq [string]$choice.id)
                     $mi.Add_Click({
                         param($source,$eventArgs)
@@ -1922,6 +2034,9 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                 }
             })
             $delete = [Windows.Controls.MenuItem]::new()
+            $delete.Style=$main.FindResource('TaskMenuItem')
+            $delete.Icon=[Windows.Controls.TextBlock]::new(); $delete.Icon.FontFamily=[Windows.Media.FontFamily]::new('Segoe MDL2 Assets'); $delete.Icon.FontSize=13; $delete.Icon.Text=[char]0xE74D
+            $delete.Foreground=New-Brush '#A4293E'
             $delete.Header = '删除待办…'
             $delete.Tag = $task.id
             $delete.Add_Click({ param($sender, $e) Confirm-TaskDeletion $sender.Tag })
@@ -1938,9 +2053,11 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                 [Windows.Automation.AutomationProperties]::SetName($reschedule, "改期：$($task.title) · $dateText")
                 $reschedule.ContextMenu = [Windows.Controls.ContextMenu]::new()
                 $reschedule.ContextMenu.Placement = 'Bottom'
+                $reschedule.ContextMenu.Style = $main.FindResource('TaskContextMenu')
                 $reschedule.Add_Click({ param($sender,$e) Open-ButtonMenu $sender })
                 foreach ($labelText in @('今天','明天','下周一')) {
                     $mi = [Windows.Controls.MenuItem]::new()
+                    $mi.Style=$main.FindResource('TaskMenuItem')
                     $mi.Header = $labelText
                     $mi.Tag = $task.id
                     $mi.Add_Click({
@@ -1964,6 +2081,7 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                     [void]$reschedule.ContextMenu.Items.Add($mi)
                 }
                 $otherDate = [Windows.Controls.MenuItem]::new()
+                $otherDate.Style=$main.FindResource('TaskMenuItem')
                 $otherDate.Header = '选择其他日期…'
                 $otherDate.Tag = $task.id
                 $otherDate.Add_Click({
@@ -3582,8 +3700,8 @@ try {
         [void]$main.Dispatcher.InvokeAsync([Action]{
             $dialog = $main.OwnedWindows | Where-Object Title -eq '设置' | Select-Object -First 1
             $tabs = $dialog.FindName('SettingsTabs')
-            $script:settingsLayoutSmoke = $tabs.Items.Count -eq 5 -and $dialog.ActualHeight -le 358
-            $names = @('CardLayer','SettingsAccountStatus','ViewTasksBackupReceipt','McpAccountStatus','CheckUpdate')
+            $script:settingsLayoutSmoke = $tabs.Items.Count -eq 6 -and $dialog.ActualHeight -le 358
+            $names = @('CardLayer','SettingsAccountStatus','ViewTasksBackupReceipt','McpAccountStatus','CheckUpdate','SettingsSyncHeading')
             for ($index=0; $index -lt $names.Count; $index++) {
                 $tabs.SelectedIndex = $index
                 $dialog.UpdateLayout()
