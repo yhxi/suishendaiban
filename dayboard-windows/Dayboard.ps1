@@ -976,17 +976,34 @@ function Add-TaskBatchButton($window,[string]$label,[string]$choice) {
 
 function Open-BulkReschedule {
     $rows=@(foreach ($task in $script:tasks) {
-        if (-not $task.completedAt) { @{id=$task.id;label=([string]$task.title+' · '+$(if ($task.dueDate){$task.dueDate}else{'未设日期'}))} }
+        if (-not $task.completedAt) {
+            $due = if ($task.dueDate) { [string]$task.dueDate } else { '未设日期' }
+            [Tuple[string,string,string]]::new([string]$task.id, [string]$task.title, $due)
+        }
     })
-    $dialog=New-TaskBatchDialog '批量改期' '点击可选择多项。这里只列出未完成待办，不含手机只读日程。' $rows $true $main
-    foreach ($label in @('改到明天','改到下周一')) {
-        $button=Add-TaskBatchButton $dialog $label $label
-        $button.IsEnabled=[bool]$rows.Count
+    $dialog = Open-Window 'BulkReschedule.xaml'
+    $dialog.Owner = $main
+    $choices = $dialog.FindName('Choices')
+    $choices.ItemsSource = $rows
+    if (-not $rows.Count) { $dialog.FindName('Description').Text = '暂无待完成的事项可改期。' }
+    $dialog.FindName('Tomorrow').ToolTip = [datetime]::Today.AddDays(1).ToString('yyyy-MM-dd')
+    $dialog.FindName('NextMonday').ToolTip = (Get-NextMonday ([datetime]::Today)).ToString('yyyy-MM-dd')
+    $choices.Add_SelectionChanged({
+        param($sender, $eventArgs)
+        $window = [Windows.Window]::GetWindow($sender)
+        $count = $sender.SelectedItems.Count
+        $window.FindName('SelectedSummary').Text = "已选 $count 项"
+        $window.FindName('Tomorrow').IsEnabled = $count -gt 0
+        $window.FindName('NextMonday').IsEnabled = $count -gt 0
+        $window.FindName('Description').Text = '勾选要改期的待办，再选择新的到期日。'
+    })
+    foreach ($buttonName in @('Tomorrow','NextMonday')) {
+        $button = $dialog.FindName($buttonName)
         $button.Add_Click({
             param($sender,$eventArgs)
             $window=[Windows.Window]::GetWindow($sender)
-            $ids=@($window.FindName('Choices').SelectedItems | ForEach-Object Tag)
-            $date=if ($sender.Tag -eq '改到明天') { [datetime]::Today.AddDays(1) } else { Get-NextMonday ([datetime]::Today) }
+            $ids=@($window.FindName('Choices').SelectedItems | ForEach-Object Item1)
+            $date=if ($sender.Tag -eq 'tomorrow') { [datetime]::Today.AddDays(1) } else { Get-NextMonday ([datetime]::Today) }
             $count=@(Get-BulkRescheduleTasks $ids ($date.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture))).Count
             if (-not $count) { $window.FindName('Description').Text='请选择需要更改日期的待办。'; return }
             if ([Windows.MessageBox]::Show($window,"将 $count 项待办改到 $($date.ToString('yyyy-MM-dd'))？",'批量改期','YesNo','Question') -ne 'Yes') { return }
@@ -3189,6 +3206,9 @@ try {
 
     if ($SmokeDirectory) {
         $main.Show()
+        if ($env:SUISHEN_PREVIEW_DIR) {
+            [void][IO.Directory]::CreateDirectory($env:SUISHEN_PREVIEW_DIR)
+        }
         $main.UpdateLayout()
         if ($main.FindName('Overview').ActualHeight -gt 36 -or
             $main.FindName('TaskTemplates').Parent -ne $submit.Parent) {
@@ -3211,14 +3231,29 @@ try {
             try {
                 $list = $dialog.FindName('TemplateList')
                 $preview = $dialog.FindName('TemplatePreview')
-                $expectedTitles = @('确认出差行程、会面时间和地点', '回顾本周目标和已完成事项')
-                if ($list.Items.Count -lt $expectedTitles.Count) { return }
+                $expectedTitles = @(
+                    '确认出差行程、会面时间和地点'
+                    '回顾本周目标和已完成事项'
+                    '查看今天的日程和到期待办'
+                    '明确会议目标和需要作出的决定'
+                    '写下项目目标、范围和交付物'
+                    '汇总本月账单和各自的缴费日期'
+                    '写下这次要掌握的知识点'
+                    '确认面试时间、形式和联系方式'
+                    '确认搬家日期并预约车辆或搬家公司'
+                    '检查冰箱、食品柜和日用品库存'
+                )
+                if ($list.Items.Count -ne $expectedTitles.Count) { return }
                 for ($index = 0; $index -lt $expectedTitles.Count; $index++) {
                     $list.SelectedIndex = $index
                     if ($preview.Items.Count -ne 4) { return }
                     if ($preview.Items[0].Content.Text -cne $expectedTitles[$index]) { return }
                 }
                 $script:templateSmokePassed = $true
+                if ($env:SUISHEN_PREVIEW_DIR) {
+                    $list.SelectedIndex = 0
+                    Export-WindowPreview $dialog (Join-Path $env:SUISHEN_PREVIEW_DIR 'templates.png')
+                }
             } finally { $dialog.Close() }
         })
         $templateSmokeTimer.Start()
@@ -3240,6 +3275,25 @@ try {
         if ($task.title -ne '验收待办' -or (Read-TaskDueDate $task) -ne [DateTime]::Today) {
             throw '添加待办或保存到期日期失败。'
         }
+        $script:bulkDialogSmokePassed = $false
+        [void]$main.Dispatcher.InvokeAsync([Action]{
+            $dialog = $main.OwnedWindows | Where-Object Title -eq '批量改期' | Select-Object -First 1
+            if (-not $dialog) { return }
+            try {
+                $choices = $dialog.FindName('Choices')
+                $tomorrow = $dialog.FindName('Tomorrow')
+                if ($tomorrow.IsEnabled -or $choices.Items.Count -ne 1 -or
+                    $choices.Items[0].Item2 -cne '验收待办') { return }
+                $choices.SelectedIndex = 0
+                $script:bulkDialogSmokePassed = $tomorrow.IsEnabled -and
+                    $dialog.FindName('NextMonday').IsEnabled -and $dialog.FindName('SelectedSummary').Text -eq '已选 1 项'
+                if ($env:SUISHEN_PREVIEW_DIR) {
+                    Export-WindowPreview $dialog (Join-Path $env:SUISHEN_PREVIEW_DIR 'bulk-reschedule.png')
+                }
+            } finally { $dialog.Close() }
+        })
+        $main.FindName('BulkRescheduleTasks').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not $script:bulkDialogSmokePassed) { throw '批量改期未显示待办，或勾选后没有更新操作状态。' }
         $main.FindName('TodayFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $row = $main.FindName('TaskRows').Children[0]
         if ($row.Child.Children[$main.FindName('TaskRows').Children[0].Child.Children.Count - 1].Tag -ne $task.id) { throw '今天到期视图未找到对应待办。' }

@@ -1,61 +1,134 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="待办模板" Width="620" Height="470" MinWidth="470" MinHeight="360"
+        Title="待办模板" Width="740" Height="560" MinWidth="565" MinHeight="445"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
-        FontFamily="Microsoft YaHei UI" Foreground="#172C27" Background="#F5F7F6">
-    <TabControl x:Name="TemplateTabs" Margin="16" Padding="12">
-        <TabItem Header="使用模板">
-            <DockPanel Margin="12">
-                <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
-                    <WrapPanel VerticalAlignment="Center">
-                        <Label Content="统一到期日（可选）" Target="{Binding ElementName=TemplateDueDate}" VerticalAlignment="Center" Padding="0,0,8,0"/>
-                        <DatePicker x:Name="TemplateDueDate" Width="130"/>
-                    </WrapPanel>
-                    <TextBlock x:Name="UseFeedback" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" Margin="0,8,0,0"/>
-                    <Button x:Name="ApplyTemplate" Content="添加待办" Style="{DynamicResource PrimaryButton}"
-                            IsEnabled="False" HorizontalAlignment="Right" Margin="0,8,0,0"/>
-                </StackPanel>
+        FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="#172C27" Background="#F4F8F5">
+    <Border Background="#F4F8F5" Padding="23,18,23,18">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <TextBlock Text="待办模板" Style="{DynamicResource DialogTitle}" Margin="0,0,0,11"/>
+        <TabControl x:Name="TemplateTabs" Grid.Row="1" SelectedIndex="0"
+                    ItemContainerStyle="{DynamicResource DialogTab}">
+            <TabControl.Template>
+                <ControlTemplate TargetType="TabControl">
+                    <Grid KeyboardNavigation.TabNavigation="Local">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <TabPanel IsItemsHost="True" Margin="0,0,0,12"/>
+                        <ContentPresenter x:Name="PART_SelectedContentHost" Grid.Row="1" ContentSource="SelectedContent"/>
+                    </Grid>
+                </ControlTemplate>
+            </TabControl.Template>
+            <TabItem Header="使用模板">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="2*"/>
-                        <ColumnDefinition Width="12"/>
-                        <ColumnDefinition Width="3*"/>
+                        <ColumnDefinition Width="14"/>
+                        <ColumnDefinition Width="4*"/>
                     </Grid.ColumnDefinitions>
-                    <DockPanel>
-                        <Label DockPanel.Dock="Top" Content="模板" Target="{Binding ElementName=TemplateList}" Padding="0,0,0,5"/>
-                        <ListBox x:Name="TemplateList" DisplayMemberPath="name" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
-                    </DockPanel>
-                    <DockPanel Grid.Column="2">
-                        <Label DockPanel.Dock="Top" Content="待办预览" Padding="0,0,0,5"/>
-                        <ListBox x:Name="TemplatePreview" AutomationProperties.Name="待办预览"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
-                    </DockPanel>
+                    <Border Background="#ECF3EE" BorderBrush="#DFEAE2" BorderThickness="1" CornerRadius="12" Padding="10,12">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="模板" Style="{DynamicResource DialogLabel}" Margin="7,0,0,9"/>
+                            <ListBox x:Name="TemplateList" DisplayMemberPath="name" AutomationProperties.Name="可用模板"
+                                     Style="{DynamicResource DialogList}" ItemContainerStyle="{DynamicResource DialogListChoice}"/>
+                        </DockPanel>
+                    </Border>
+                    <Border Grid.Column="2" Background="#FFFFFF" BorderBrush="#DFEAE2" BorderThickness="1" CornerRadius="12">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <Border Background="#1C5547" CornerRadius="11,11,0,0" Padding="15,12">
+                                <StackPanel>
+                                    <TextBlock Text="待办预览" Foreground="#D3E8DD" FontSize="11"/>
+                                    <TextBlock x:Name="TemplatePreviewName" FontSize="19" FontWeight="SemiBold"
+                                               Foreground="#FFFFFF" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                                </StackPanel>
+                            </Border>
+                            <ListBox x:Name="TemplatePreview" Grid.Row="1" Margin="10,8,10,5" IsTabStop="False"
+                                     AutomationProperties.Name="待办预览" Style="{DynamicResource DialogList}">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="Focusable" Value="False"/>
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListBoxItem">
+                                                    <Border BorderBrush="#E8EFEA" BorderThickness="0,0,0,1" Padding="6,9">
+                                                        <DockPanel>
+                                                            <Ellipse DockPanel.Dock="Left" Width="6" Height="6" Fill="#75A18A"
+                                                                     VerticalAlignment="Top" Margin="0,6,10,0"/>
+                                                            <ContentPresenter/>
+                                                        </DockPanel>
+                                                    </Border>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                            </ListBox>
+                            <Border Grid.Row="2" BorderBrush="#E5EEE8" BorderThickness="0,1,0,0" Padding="14,10">
+                                <StackPanel>
+                                    <TextBlock x:Name="UseFeedback" Foreground="#526C60" TextWrapping="Wrap"
+                                               AutomationProperties.LiveSetting="Polite"/>
+                                    <DockPanel>
+                                        <Button x:Name="ApplyTemplate" DockPanel.Dock="Right" Content="添加待办" Style="{DynamicResource PrimaryButton}"
+                                                IsEnabled="False" VerticalAlignment="Bottom" Margin="8,0,0,0"/>
+                                        <StackPanel>
+                                            <Label Content="统一到期日（可选）" Target="{Binding ElementName=TemplateDueDate}"
+                                                   Foreground="#526C60" FontSize="11" Padding="0,0,0,4"/>
+                                            <DatePicker x:Name="TemplateDueDate" Width="140" HorizontalAlignment="Left" Language="zh-CN"
+                                                        Style="{DynamicResource TaskDuePicker}"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </Border>
                 </Grid>
-            </DockPanel>
-        </TabItem>
-        <TabItem Header="保存自己的模板">
-            <DockPanel Margin="12">
-                <StackPanel DockPanel.Dock="Top">
-                    <Label Content="模板名称" Target="{Binding ElementName=TemplateName}" Padding="0,0,0,5"/>
-                    <TextBox x:Name="TemplateName" MaxLength="80" Margin="0,0,0,10" Padding="5"/>
-                    <Label Content="选择要保存的待办（可多选）" Target="{Binding ElementName=SourceTasks}" Padding="0,0,0,5"/>
-                </StackPanel>
-                <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-                    <TextBlock x:Name="SaveFeedback" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                    <Button x:Name="SaveTemplate" Content="保存模板" Style="{DynamicResource PrimaryButton}"
-                            IsEnabled="False" HorizontalAlignment="Right" Margin="0,8,0,0"/>
-                </StackPanel>
-                <ListBox x:Name="SourceTasks" SelectionMode="Multiple" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <StackPanel Margin="0,2">
-                                <TextBlock Text="{Binding title}" TextWrapping="Wrap"/>
-                                <TextBlock Text="{Binding detail}" Foreground="#536B60" FontSize="11"/>
-                            </StackPanel>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </DockPanel>
-        </TabItem>
-    </TabControl>
+            </TabItem>
+            <TabItem Header="保存为模板">
+                <Border Background="#FFFFFF" BorderBrush="#DFEAE2" BorderThickness="1" CornerRadius="12" Padding="15">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,7">
+                            <Label Content="模板名称" Target="{Binding ElementName=TemplateName}"
+                                   Foreground="#526C60" Padding="0,0,0,6"/>
+                            <Border BorderBrush="#CFDFD4" BorderThickness="1" CornerRadius="7" Background="#F9FCFA"
+                                    HorizontalAlignment="Left" Width="300">
+                                <TextBox x:Name="TemplateName" MaxLength="80" Padding="9,6" BorderThickness="0" Background="Transparent"/>
+                            </Border>
+                            <Label Content="选择要包含的待办" Target="{Binding ElementName=SourceTasks}"
+                                   Foreground="#526C60" Padding="0,12,0,0"/>
+                        </StackPanel>
+                        <Border DockPanel.Dock="Bottom" BorderBrush="#E5EEE8" BorderThickness="0,1,0,0" Padding="0,10,0,0" Margin="0,7,0,0">
+                            <DockPanel>
+                                <Button x:Name="SaveTemplate" DockPanel.Dock="Right" Content="保存模板" Style="{DynamicResource PrimaryButton}"
+                                        IsEnabled="False" Margin="10,0,0,0"/>
+                                <TextBlock x:Name="SaveFeedback" Foreground="#526C60" TextWrapping="Wrap"
+                                           VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                            </DockPanel>
+                        </Border>
+                        <ListBox x:Name="SourceTasks" SelectionMode="Multiple" Style="{DynamicResource DialogList}"
+                                 ItemContainerStyle="{DynamicResource DialogCheckChoice}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Item1}" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding Item2}" Foreground="#526C60" FontSize="11" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
+                </Border>
+            </TabItem>
+        </TabControl>
+    </Grid>
+    </Border>
 </Window>

@@ -48,6 +48,125 @@
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
         <Setter Property="VerticalAlignment" Value="Stretch"/>
     </Style>
+    <Style x:Key="DialogTitle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="25"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="#17372D"/>
+    </Style>
+    <Style x:Key="DialogLabel" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="#526C60"/>
+    </Style>
+    <Style x:Key="DialogList" TargetType="ListBox">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
+        <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+    </Style>
+    <Style x:Key="DialogTab" TargetType="TabItem">
+        <Setter Property="Foreground" Value="#526C60"/>
+        <Setter Property="Padding" Value="12,7"/>
+        <Setter Property="Margin" Value="0,0,4,0"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TabItem">
+                    <Border x:Name="TabSurface" CornerRadius="7" Background="Transparent" BorderThickness="1"
+                            BorderBrush="Transparent" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TabSurface" Property="Background" Value="#EDF3EF"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="TabSurface" Property="Background" Value="#DDECE4"/>
+                            <Setter Property="Foreground" Value="#164D3F"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="TabSurface" Property="BorderBrush" Value="#4D806B"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="DialogListChoice" TargetType="ListBoxItem">
+        <Setter Property="MinHeight" Value="33"/>
+        <Setter Property="Padding" Value="9,5"/>
+        <Setter Property="Margin" Value="0,0,0,3"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="ChoiceSurface" Background="Transparent" CornerRadius="7"
+                            BorderBrush="Transparent" BorderThickness="1">
+                        <Grid ClipToBounds="True">
+                            <Border x:Name="Accent" Background="#17604E" Width="3" HorizontalAlignment="Left"
+                                    Margin="0,7,0,7" CornerRadius="2" Visibility="Collapsed"/>
+                            <ContentPresenter Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="Background" Value="#E7F0EB"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="Background" Value="#DCECE3"/>
+                            <Setter TargetName="Accent" Property="Visibility" Value="Visible"/>
+                            <Setter Property="Foreground" Value="#164D3F"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="BorderBrush" Value="#4D806B"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="DialogCheckChoice" TargetType="ListBoxItem" BasedOn="{StaticResource DialogListChoice}">
+        <Setter Property="MinHeight" Value="38"/>
+        <Setter Property="Padding" Value="8,6"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="ChoiceSurface" Background="#FFFFFF" CornerRadius="7"
+                            BorderBrush="#E5EEE8" BorderThickness="1" Padding="{TemplateBinding Padding}">
+                        <DockPanel>
+                            <Border x:Name="Check" DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,10,0"
+                                    VerticalAlignment="Center" CornerRadius="4" BorderBrush="#8EA99A" BorderThickness="1">
+                                <TextBlock x:Name="Checkmark" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets" FontSize="9"
+                                           Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Hidden"/>
+                            </Border>
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="Background" Value="#EFF5F0"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="Background" Value="#E5F0E9"/>
+                            <Setter TargetName="ChoiceSurface" Property="BorderBrush" Value="#C8DED1"/>
+                            <Setter TargetName="Check" Property="Background" Value="#17604E"/>
+                            <Setter TargetName="Check" Property="BorderBrush" Value="#17604E"/>
+                            <Setter TargetName="Checkmark" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="ChoiceSurface" Property="BorderBrush" Value="#4D806B"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
     <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource RoundedButton}">
         <Setter Property="Background" Value="#17604E"/>
         <Setter Property="Foreground" Value="White"/>

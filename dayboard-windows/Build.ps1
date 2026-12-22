@@ -53,7 +53,7 @@ try {
             [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $scriptName),[ref]$tokens,[ref]$parseErrors)
             if ($parseErrors.Count) { throw ('Invalid ' + $scriptName + ': ' + $parseErrors[0].Message) }
         }
-        foreach ($xaml in @('Main.xaml','Settings.xaml','TaskTemplates.xaml')) {
+        foreach ($xaml in @('Main.xaml','Settings.xaml','TaskTemplates.xaml','BulkReschedule.xaml')) {
             [void][xml]([IO.File]::ReadAllText((Join-Path $PSScriptRoot $xaml)))
         }
     }
@@ -86,7 +86,7 @@ using System.Reflection;
         ('/reference:' + (Join-Path $framework 'WPF\WindowsBase.dll'))
         ('/reference:' + (Join-Path $framework 'System.Xaml.dll'))
     )
-    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'CalendarEvents.ps1', 'LunarCalendar.ps1', 'MonitorLayouts.ps1', 'TaskBackup.ps1', 'TaskTemplates.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'TaskTemplates.xaml', 'Holidays.json')) {
+    foreach ($name in @('Dayboard.ps1', 'CloudTasks.ps1', 'Updates.ps1', 'CalendarEvents.ps1', 'LunarCalendar.ps1', 'MonitorLayouts.ps1', 'TaskBackup.ps1', 'TaskTemplates.ps1', 'Theme.xaml', 'Main.xaml', 'Mini.xaml', 'Account.xaml', 'BindEmail.xaml', 'Settings.xaml', 'TaskTemplates.xaml', 'BulkReschedule.xaml', 'Holidays.json')) {
         $arguments += '/resource:' + (Join-Path $PSScriptRoot $name) + ',' + $name
     }
     & $compiler @arguments (Join-Path $PSScriptRoot 'Launcher.cs') (Join-Path $PSScriptRoot 'InstanceHandoff.cs') (Join-Path $PSScriptRoot 'CardStacking.cs') (Join-Path $PSScriptRoot 'LocalPhysicalMemory.cs') (Join-Path $PSScriptRoot 'QuickEntryHotkey.cs') $assemblyInfo
