@@ -29,7 +29,8 @@ import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
 import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
-  pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
+  pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, quickRescheduleDays, RescheduleDay,
+  canQuickReschedule, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
@@ -142,6 +143,8 @@ struct Index {
   @State private editorPriority: number = 0;
   @State private editorDate: string = '';
   @State private showDatePicker: boolean = false;
+  @State private quickRescheduleTaskId: string = '';
+  @State private quickRescheduleBase: string = '';
   @State private editorError: string = '';
   @State private editorReminder: string = '';
   @State private pickerReminder: boolean = false;
@@ -260,6 +263,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.quickRescheduleTaskId = '';
     this.flushJournal();
     this.stopFocusTicker();
     this.stopPageTimers();
@@ -844,10 +848,13 @@ struct Index {
   }
 
   private reschedule(task: Todo, choice: number): void {
+    this.rescheduleTo(task, quickRescheduleDate(dateKey(new Date()), choice));
+  }
+
+  private rescheduleTo(task: Todo, due: string): void {
     const store = this.store;
     const current = this.tasks.find((row: Todo) => row.id === task.id);
     if (!store || this.busy || !current || current.completedAt) { return; }
-    const due = quickRescheduleDate(this.today, choice);
     if (current.dueDate === due) { return; }
     try {
       store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
@@ -1281,6 +1288,47 @@ struct Index {
   }
 
   @Builder
+  private quickReschedulePanel(task: Todo) {
+    Column({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text('改期').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#17392D')
+        Text(task.title).fontSize(12).fontColor('#526F60').maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+      Row({ space: 6 }) {
+        ForEach(quickRescheduleDays(this.quickRescheduleBase || this.today), (day: RescheduleDay) => {
+          Button({ type: ButtonType.Normal }) {
+            Column({ space: 3 }) {
+              Text(day.caption).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#21614E')
+              Text(day.shortDate).fontSize(17).fontWeight(FontWeight.Bold).fontColor('#17392D')
+              Text(day.weekday).fontSize(10).fontColor('#526F60')
+            }.width('100%')
+          }.layoutWeight(1).height(68).padding(0).borderRadius(10)
+            .backgroundColor(task.dueDate === day.date ? '#F0F2EF' : '#EAF1EC')
+            .enabled(!this.busy && task.dueDate !== day.date)
+            .accessibilityText(day.caption + '，' + dayTitle(day.date) + '，' + day.weekday +
+              (task.dueDate === day.date ? '，当前到期日' : ''))
+            .onClick(() => {
+              this.quickRescheduleTaskId = '';
+              this.rescheduleTo(task, day.date);
+            });
+        }, (day: RescheduleDay) => day.date)
+      }.width('100%')
+      Button({ type: ButtonType.Normal }) {
+        Row() {
+          Text('选择其他日期').fontSize(13).fontColor('#21614E').layoutWeight(1)
+          Text('›').fontSize(20).fontColor('#658073')
+        }.width('100%')
+      }.width('100%').height(36).padding({ left: 10, right: 10 }).borderRadius(8).backgroundColor('#F5F7F5')
+        .enabled(!this.busy).onClick(() => {
+          this.quickRescheduleTaskId = '';
+          const current = this.tasks.find((row: Todo) => row.id === task.id);
+          if (current && !current.completedAt) { this.openEditor(current); this.showDatePicker = true; }
+        });
+    }.width(256).padding(12).borderRadius(14).backgroundColor('#FFFFFF')
+  }
+
+  @Builder
   private dateChoices(task: Todo) {
     Menu() {
       MenuItem({ content: '今天' }).onClick(() => { this.reschedule(task, 0); })
@@ -1365,10 +1413,22 @@ struct Index {
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         .padding({ top: 12, bottom: 12, right: 13 })
-      if (this.page === '清单' && !task.completedAt && task.dueDate && task.dueDate <= this.today) {
-        Button('改到明天', { type: ButtonType.Normal }).height(38).fontSize(11).margin({ right: 8 })
+      if (canQuickReschedule(task, this.today)) {
+        Button('改期', { type: ButtonType.Normal }).height(38).fontSize(11).margin({ right: 8 })
+          .constraintSize({ minWidth: 48 }).padding({ left: 8, right: 8 })
           .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
-          .accessibilityText('将 ' + task.title + ' 改到明天').onClick(() => { this.reschedule(task, 1); })
+          .accessibilityText('为 ' + task.title + ' 选择新的到期日')
+          .onClick(() => {
+            this.quickRescheduleBase = dateKey(new Date());
+            this.quickRescheduleTaskId = this.quickRescheduleTaskId === task.id ? '' : task.id;
+          })
+          .bindPopup(this.quickRescheduleTaskId === task.id, {
+            builder: () => { this.quickReschedulePanel(task); }, placement: Placement.Bottom,
+            popupColor: '#FFFFFF', enableArrow: false,
+            onStateChange: (event) => {
+              if (!event.isVisible && this.quickRescheduleTaskId === task.id) { this.quickRescheduleTaskId = ''; }
+            }
+          })
       }
     }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
   }
@@ -2690,6 +2750,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.quickRescheduleTaskId) { this.quickRescheduleTaskId = ''; return true; }
     if (this.bulkOpen) {
       if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; }
       else { this.closeBulkReschedule(); }

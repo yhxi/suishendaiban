@@ -7,7 +7,8 @@ const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages
 const compiled = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS,target: ts.ScriptTarget.ES2021}}).outputText;
 const m = {exports:{}};
 new Function('module','exports','require',compiled)(m,m.exports,require);
-const {browseCardHeight,cardDateLabel,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,TaskViewCache,sameVisibleTasks,compareTasks} = m.exports;
+const {browseCardHeight,cardDateLabel,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,quickRescheduleDays,
+  canQuickReschedule,TaskViewCache,sameVisibleTasks,compareTasks} = m.exports;
 const today = '2026-12-15';
 const t = (id, dueDate, priority, completedAt = null) => ({id,dueDate,priority,completedAt,title:id,notes:''});
 const tasks = [
@@ -30,6 +31,14 @@ assert.equal(quickRescheduleDate('2026-12-27', 2), '2026-12-28');
 assert.equal(quickRescheduleDate('2026-12-28', 2), '2027-01-04');
 assert.equal(quickRescheduleDate('2026-12-31', 1), '2027-01-01');
 assert.equal(quickRescheduleDate(today, 0), today);
+assert.deepEqual(quickRescheduleDays('2026-12-30').map(day => day.date),
+  ['2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02']);
+assert.equal(quickRescheduleDays('2026-12-30')[2].weekday, '周五');
+assert.equal(canQuickReschedule(t('last', '2027-01-02', 0), '2026-12-30'), true);
+assert.equal(canQuickReschedule(t('later', '2027-01-03', 0), '2026-12-30'), false);
+assert.equal(canQuickReschedule(t('past', '2026-12-29', 0), '2026-12-30'), true);
+assert.equal(canQuickReschedule(t('undated', null, 0), '2026-12-30'), false);
+assert.equal(canQuickReschedule(t('done', '2026-12-31', 0, '2026-12-30T12:00:00'), '2026-12-30'), false);
 const todayView = new TaskViewCache();
 assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['c', 'a', 'd']);
 assert.deepEqual(todayView.list(tasks, today, '全部', '', today, '').map(x => x.id), ['a', 'b']);

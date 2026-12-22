@@ -98,6 +98,33 @@ export function quickRescheduleDate(today: string, choice: number): string {
   return dateKey(day);
 }
 
+const QUICK_RESCHEDULE_DAYS = 3;
+
+function dateAfterDays(today: string, offset: number): Date {
+  const day = fromDateKey(today);
+  day.setDate(day.getDate() + offset);
+  return day;
+}
+
+export interface RescheduleDay {
+  date: string;
+  caption: string;
+  weekday: string;
+  shortDate: string;
+}
+
+export function quickRescheduleDays(today: string): RescheduleDay[] {
+  return ['今天', '明天', '后天', '大后天'].map((caption: string, offset: number): RescheduleDay => {
+    const day = dateAfterDays(today, offset);
+    return { date: dateKey(day), caption: caption, weekday: '周' + '日一二三四五六'.charAt(day.getDay()),
+      shortDate: (day.getMonth() + 1).toString() + '/' + day.getDate().toString() };
+  });
+}
+
+export function canQuickReschedule(task: Todo, today: string): boolean {
+  return !task.completedAt && !!task.dueDate && task.dueDate <= dateKey(dateAfterDays(today, QUICK_RESCHEDULE_DAYS));
+}
+
 export function matchingTasks(tasks: Todo[], filter: string, query: string, today: string): Todo[] {
   const keyword = query.trim().toLowerCase();
   return tasks.filter((task: Todo) => {
