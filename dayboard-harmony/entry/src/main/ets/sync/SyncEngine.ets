@@ -18,6 +18,7 @@ export class SyncEngine {
   static async run(cloud: Cloud, store: TaskStore, current: () => boolean,
     changed: (state: SyncState | null) => void): Promise<void> {
     for (let pass = 0; pass < 3 && current(); pass++) {
+      await store.waitForLocalWrite();
       let change = store.next();
       while (change && current()) {
         let snapshot: Snapshot;
@@ -30,11 +31,15 @@ export class SyncEngine {
             const failure = error as Error;
             throw failure instanceof Error ? failure : new Error('Sync request failed');
           }
+          await store.waitForLocalWrite();
+          if (!current()) { return; }
           store.reject(change, error.status, error.field, error.conflicts);
           changed(null);
           change = store.next();
           continue;
         }
+        if (!current()) { return; }
+        await store.waitForLocalWrite();
         if (!current()) { return; }
         store.accept(snapshot, change);
         changed(null);
@@ -42,6 +47,8 @@ export class SyncEngine {
       }
       if (!current()) { return; }
       const snapshot = await cloud.tasks();
+      if (!current()) { return; }
+      await store.waitForLocalWrite();
       if (!current()) { return; }
       store.accept(snapshot);
       changed(snapshot);

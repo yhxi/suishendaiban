@@ -66,6 +66,7 @@ interface TaskDocument {
 
 export class TaskStore {
   private path: string;
+  private localWrite: Promise<void> | null = null;
   private document: TaskDocument = { version: 1, tasks: [], pending: [] };
 
   constructor(directory: string, accountId: string) {
@@ -235,7 +236,7 @@ export class TaskStore {
     this.persist(this.document.tasks, pending);
   }
 
-  enqueue(change: PendingChange): void {
+  private prepareChange(change: PendingChange): void {
     if (change.kind === 'edit' && (change.fields.dueDate !== undefined || change.fields.notes !== undefined)) {
       const prior = this.visible().find((task: Todo) => task.id === change.taskId);
       if (prior) {
@@ -243,7 +244,59 @@ export class TaskStore {
           notes: change.fields.notes === undefined ? undefined : prior.notes ?? '' };
       }
     }
+  }
+
+  enqueue(change: PendingChange): void {
+    this.prepareChange(change);
     this.persist(this.document.tasks, this.document.pending.concat(change));
+  }
+
+  async waitForLocalWrite(): Promise<void> {
+    if (this.localWrite) { await this.localWrite.catch(() => {}); }
+  }
+
+  async enqueueAsync(change: PendingChange): Promise<void> {
+    if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
+    this.prepareChange(change);
+    const doc: TaskDocument = {
+      version: 1, tasks: this.document.tasks, pending: this.document.pending.concat(change),
+      lists: this.document.lists, lastSyncAt: this.lastSyncAt, revision: this.document.revision,
+      deleted: this.document.deleted, backupReceipt: this.document.backupReceipt,
+      backupHistory: this.document.backupHistory, templates: this.document.templates
+    };
+    const write = this.writeAsync(doc);
+    this.localWrite = write;
+    try { await write; } finally { this.localWrite = null; }
+  }
+
+  private async writeAsync(document: TaskDocument): Promise<void> {
+    const temporary = this.path + '.tmp';
+    const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
+    const file = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    try {
+      if (await fileIo.write(file.fd, bytes.buffer) !== bytes.byteLength) {
+        throw new Error('本机待办未能完整写入。');
+      }
+      await fileIo.fsync(file.fd);
+    } finally { await fileIo.close(file); }
+    await fileIo.rename(temporary, this.path);
+    this.document = document;
+  }
+
+  validateListName(id: string, name: string): string {
+    const title = name.trim();
+    if (!title || title.length > 40) { throw new Error('清单名称须为 1–40 个字符。'); }
+    if (this.lists.some((list: TodoList) => list.id !== id && list.name.trim().toLowerCase() === title.toLowerCase())) {
+      throw new Error('已有同名清单，请换一个名称。');
+    }
+    if (!id && this.lists.length >= 100) { throw new Error('自定义清单最多 100 份。'); }
+    return title;
+  }
+
+  async createList(name: string): Promise<void> {
+    const title = this.validateListName('', name);
+    await this.enqueueAsync({ kind: 'list-add', taskId: util.generateRandomUUID(),
+      time: new Date().toISOString(), fields: { title: title } });
   }
 
   addTasks(fields: TaskFields[]): void {
@@ -498,6 +551,7 @@ export class TaskStore {
     revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists,
     deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt,
     backupHistory: BackupBatch[] | undefined = this.document.backupHistory, templates: TaskTemplate[] | undefined = this.document.templates): void {
+    if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
       lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined,
       backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates };

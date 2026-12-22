@@ -6,13 +6,15 @@ const ts = require(path.resolve(process.argv[2]));
 const files = new Map();
 class ArkEncoder { encodeInto(s) { return new TextEncoder().encode(s); } }
 const modules = {
-  '@kit.ArkTS': { util: { TextEncoder: ArkEncoder } },
+  '@kit.ArkTS': { util: { TextEncoder: ArkEncoder, generateRandomUUID: () => require('node:crypto').randomUUID() } },
   '@kit.CoreFileKit': { fileIo: {
     accessSync: p => files.has(p), readTextSync: p => files.get(p),
     openSync: p => ({ fd: p }),
     writeSync: (p, bytes) => { files.set(p, Buffer.from(bytes).toString()); return bytes.byteLength; },
     fsyncSync: () => {}, closeSync: () => {},
     renameSync: (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+    open: async p => ({fd:p}), write: async (p, bytes) => {files.set(p, Buffer.from(bytes).toString());return bytes.byteLength;},
+    fsync: async () => {}, close: async () => {}, rename: async (from,to) => {files.set(to,files.get(from));files.delete(from);},
     OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 }
   } },
   '@kit.AssetStoreKit': {}, '@kit.RemoteCommunicationKit': {}
@@ -57,7 +59,7 @@ async function checkOfflineNotice() {
   let pulls = 0;
   Object.assign(index, {
     cloud: { tasks: async () => { pulls++; if (failure) throw failure; return state; }, seen: async () => state },
-    store: { next: () => undefined, accept: () => {}, revision: 2 },
+    store: { next: () => undefined, waitForLocalWrite: async () => {}, accept: () => {}, revision: 2 },
     display: () => {}, syncState: state, uploadError: '', consecutiveSyncFailures: 0
   });
   await Promise.all([index.refresh(), index.refresh(true), index.refresh()]);
@@ -128,7 +130,7 @@ async function checkLocalEditOrder() {
   assert.equal(localStore.visible()[0].dueDate, '2026-12-21');
   assert.deepEqual(inFlight, []);
   frameFinished();
-  await Promise.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(inFlight, ['2026-12-21']);
   edit('2026-12-22', '2026-12-20T00:00:02Z');
   edit('2026-12-23', '2026-12-20T00:00:03Z');
@@ -214,4 +216,28 @@ async function checkLocalEditOrder() {
   assert.equal(store.visible().find(t => t.id === 'z').listId, null);
   assert.equal(store.visible().find(t => t.id === 'z').repeat, 'none');
   console.log('PASS: v1 migration, retained optimistic changes, same-ID ordering, independent flush, restart, retry, ack race, transient errors, stale snapshot');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().then(localListAndAsyncDate).catch(error => { console.error(error); process.exitCode = 1; });
+
+async function localListAndAsyncDate() {
+  const store = new TaskStore('/async-list',account);
+  const source = {...row('local-test','test'),dueDate:'2026-12-22'};
+  store.accept({...snap(1,[source]),lists:[{id:'existing',name:'Work'}]});
+  await assert.rejects(()=>store.createList(' work '), /已有同名清单/);
+  assert.equal(store.pendingCount,0);
+  await store.createList('学习');
+  assert.equal(store.lists.at(-1).name,'学习');
+  await assert.rejects(()=>store.createList(' 学习 '),/已有同名清单/);
+  const restored = new TaskStore('/async-list',account);
+  assert.equal(restored.lists.at(-1).name,'学习');
+  let release; const gate=new Promise(r=>release=r);
+  const io=modules['@kit.CoreFileKit'].fileIo, original=io.fsync;
+  io.fsync=()=>gate;
+  const write=store.enqueueAsync({kind:'edit',taskId:source.id,time:'2026-12-22T08:00:00Z',fields:{dueDate:'2026-12-25'}});
+  let finished=false; const waiting=store.waitForLocalWrite().then(()=>finished=true);
+  await Promise.resolve(); assert.equal(finished,false);
+  assert.throws(()=>store.accept({...snap(2,[source]),lists:[]}),/本机正在保存/);
+  release(); await write; await waiting; io.fsync=original;
+  assert.equal(store.visible()[0].dueDate,'2026-12-25');
+  assert.equal(new TaskStore('/async-list',account).visible()[0].dueDate,'2026-12-25');
+  console.log('PASS: case/space duplicate prevention, durable offline list creation, async local date commit and sync barrier');
+}

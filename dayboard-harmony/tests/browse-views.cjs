@@ -42,7 +42,7 @@ assert.equal(canQuickReschedule(t('done', '2026-12-31', 0, '2026-12-30T12:00:00'
 
 const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
 const quickMethods = ['openQuickReschedule', 'rescheduleTo'].map(name => {
-  const start = indexSource.indexOf(`  private ${name}(`);
+  const start = indexSource.indexOf(`  private ${name === "rescheduleTo" ? "async " : ""}${name}(`);
   assert.notEqual(start, -1);
   return indexSource.slice(start, indexSource.indexOf('\n  }', start) + 4);
 });
@@ -55,20 +55,23 @@ const savedDates = [];
 const messages = [];
 const dateRows = [t('overdue', '2026-12-21', 0), t('today', '2026-12-22', 0), t('tomorrow', '2026-12-23', 0)];
 Object.assign(quickIndex, {
-  tasks: dateRows, store: { enqueue: change => savedDates.push([change.taskId, change.fields.dueDate]) },
+  tasks: dateRows, store: { enqueueAsync: async change => savedDates.push([change.taskId, change.fields.dueDate]) },
   getUIContext: () => ({ getPromptAction: () => ({showToast: ({message}) => messages.push(message)}) }),
   offerUndo: () => {}, display: (_store, localEdit) => { assert.equal(localEdit, true); },
   refresh: () => { throw Error('upload started inside the local edit handler'); }
 });
+async function checkQuick() {
 for (const row of dateRows) {
   quickIndex.openQuickReschedule(row.id);
   assert.equal(quickIndex.quickRescheduleTask.id, row.id);
-  assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-25'), true);
+  assert.equal(await quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-25'), true);
 }
 assert.deepEqual(savedDates, dateRows.map(row => [row.id, '2026-12-25']));
-quickIndex.store.enqueue = () => { throw Error('write failure'); };
-assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-26'), false);
+quickIndex.store.enqueueAsync = async () => { throw Error('write failure'); };
+assert.equal(await quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-26'), false);
 assert.match(messages.at(-1), /改期未保存/);
+}
+checkQuick().catch(error=>{console.error(error);process.exitCode=1;});
 const todayView = new TaskViewCache();
 assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['c', 'a', 'd']);
 assert.deepEqual(todayView.list(tasks, today, '全部', '', today, '').map(x => x.id), ['a', 'b']);

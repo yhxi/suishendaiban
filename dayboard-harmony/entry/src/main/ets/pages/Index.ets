@@ -348,8 +348,7 @@ struct Index {
     if (localEdit) {
       this.scheduleLocalFollowup(store);
     } else if (this.localFollowup !== store) {
-      if (changed || !wasReady) { this.updateWidget(); }
-      this.reconcileReminders();
+      if (changed || !wasReady) { this.updateWidget(); this.reconcileReminders(); }
     }
   }
 
@@ -822,7 +821,7 @@ struct Index {
           store.retryFailed(this.editingFailure, fields);
           this.editingFailure = null;
         } else if (Object.keys(changes).length) {
-          store.enqueue({ kind: 'edit', taskId: original.id, time: time, fields: changes });
+          await store.enqueueAsync({ kind: 'edit', taskId: original.id, time: time, fields: changes });
           if (changes.dueDate !== undefined) {
             this.undoExpectedDate = changes.dueDate;
             this.offerUndo(original, 'date');
@@ -898,7 +897,7 @@ struct Index {
     this.rescheduleTo(task, quickRescheduleDate(dateKey(new Date()), choice));
   }
 
-  private rescheduleTo(task: Todo, due: string): boolean {
+  private async rescheduleTo(task: Todo, due: string): Promise<boolean> {
     const store = this.store;
     const current = this.tasks.find((row: Todo) => row.id === task.id);
     if (!store || this.busy) { return false; }
@@ -907,8 +906,9 @@ struct Index {
       return false;
     }
     if (current.dueDate === due) { return true; }
+    this.busy = true;
     try {
-      store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
+      await store.enqueueAsync({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
       this.undoExpectedDate = due;
       this.offerUndo(current, 'date');
       this.display(store, true);
@@ -920,7 +920,7 @@ struct Index {
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '改期未保存，请重试。' });
       return false;
-    }
+    } finally { this.busy = false; }
   }
 
   private openQuickReschedule(taskId: string): void {
@@ -937,7 +937,20 @@ struct Index {
   private async changeList(id: string, name: string, removing: boolean): Promise<string> {
     const cloud = this.cloud;
     const store = this.store;
-    if (!cloud || !store || this.busy || this.syncAuthRequired) { return '请先登录并连接云端。'; }
+    if (!store || this.busy) { return '本机正在保存，请稍后再试。'; }
+    if (!removing) {
+      try { name = store.validateListName(id, name); } catch (error) { return (error as Error).message; }
+    }
+    if (!id && !removing) {
+      this.busy = true;
+      try {
+        await store.createList(name);
+        this.display(store, true);
+        return '';
+      } catch (error) { return (error as Error).message || '无法保存清单，请重试。'; }
+      finally { this.busy = false; }
+    }
+    if (!cloud || this.syncAuthRequired) { return '请先登录并连接云端。'; }
     this.busy = true;
     try {
       await this.loading;
@@ -1130,7 +1143,7 @@ struct Index {
       case 'complete': return '完成状态';
       case 'remove': return '删除';
       case 'restore': return '恢复';
-      case 'list-add': return '恢复清单';
+      case 'list-add': return '新建清单';
       case 'import': return '恢复备份';
       default: return '修改';
     }
@@ -1394,7 +1407,9 @@ struct Index {
             .accessibilityText(day.caption + '，' + dayTitle(day.date) + '，' + day.weekday +
               (task.dueDate === day.date ? '，当前到期日' : ''))
             .onClick(() => {
-              if (this.rescheduleTo(task, day.date)) { this.quickRescheduleTask = null; }
+              this.rescheduleTo(task, day.date).then((saved: boolean) => {
+                if (saved && this.quickRescheduleTask?.id === task.id) { this.quickRescheduleTask = null; }
+              });
             });
         }, (day: RescheduleDay) => day.date)
       }.width('100%')
