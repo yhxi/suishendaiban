@@ -1,5 +1,6 @@
 import { Todo, TodoList } from '../sync/Cloud';
 import { TagSummary } from './TaskViews';
+import { NativeTone, nativeIcon } from './NativeStyle';
 
 @Component
 export struct TodoDrawer {
@@ -30,17 +31,17 @@ export struct TodoDrawer {
   private category(label: string, symbol: string, count: number, key: string = label) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
-        Text(symbol).fontSize(18).fontColor(this.selected === key ? '#22614E' : '#526F60')
+        Text(symbol).fontSize(18).fontColor(this.selected === key ? '#22614E' : NativeTone.secondary)
           .width(24).textAlign(TextAlign.Center)
-        Text(label).fontSize(16).fontColor('#17392D')
+        Text(label).fontSize(16).fontColor(NativeTone.ink)
           .fontWeight(this.selected === key ? FontWeight.Medium : FontWeight.Regular)
           .layoutWeight(1)
         Text(count.toString()).fontSize(13).fontColor('#365549')
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(20).backgroundColor(this.selected === key ? '#F7FAF3' : '#EAF1E9')
+          .borderRadius(20).backgroundColor(this.selected === key ? '#F7FAF3' : NativeTone.quiet)
       }.width('100%').padding({ left: 11, right: 11, top: 9, bottom: 9 })
     }.width('100%').constraintSize({ minHeight: 52 })
-      .borderRadius(12).backgroundColor(this.selected === key ? '#DBEDDF' : '#F8FAF4')
+      .borderRadius(14).backgroundColor(this.selected === key ? NativeTone.selected : Color.Transparent)
       .accessibilityText(label + '，' + count.toString() + ' 项未完成' + (this.selected === key ? '，已选中' : ''))
       .onClick(() => this.onSelect(key))
   }
@@ -67,9 +68,11 @@ export struct TodoDrawer {
     Scroll() {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
-          Text('待办单').fontSize(24).fontColor('#17392D').layoutWeight(1)
-          Button('×', { type: ButtonType.Circle }).width(48).height(48).fontSize(23)
-            .backgroundColor('#EAF1E9').fontColor('#21614E')
+          Text('待办单').fontSize(22).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
+          Button({ type: ButtonType.Circle }) {
+            Path({ width: 24, height: 24, commands: nativeIcon('close') }).stroke(NativeTone.ink)
+              .strokeWidth(1.75).strokeLineCap(LineCapStyle.Round).fill(Color.Transparent).accessibilityLevel('no')
+          }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
             .accessibilityText('关闭待办单').onClick(() => this.onClose())
         }.width('100%').margin({ bottom: 14 })
         this.category('全部', '≡', this.allCount)
@@ -77,15 +80,15 @@ export struct TodoDrawer {
         this.category('逾期', '!', this.overdueCount)
         this.category('重要', '☆', this.importantCount)
         Button('待办模板  ›', { type: ButtonType.Normal }).width('100%').height(43).fontSize(15)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).onClick(() => { this.onTemplates(); })
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).onClick(() => { this.onTemplates(); })
         Button('随记  ›', { type: ButtonType.Normal }).width('100%').height(43).fontSize(15)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10)
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10)
           .onClick(() => { this.onJournal(); })
         if (this.listSupport) {
           Row() {
-            Text('自定义清单').fontSize(15).fontColor('#526F60').layoutWeight(1)
+            Text('自定义清单').fontSize(15).fontColor(NativeTone.secondary).layoutWeight(1)
             Button('＋ 新建', { type: ButtonType.Normal }).height(34).fontSize(12)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+              .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
               .onClick(() => { this.begin('', ''); })
           }.width('100%').margin({ top: 14 })
           this.category('未分类', '○', this.tasks.filter((task: Todo) => !task.completedAt && !task.listId).length, '未分类')
@@ -96,7 +99,7 @@ export struct TodoDrawer {
                   !task.completedAt && task.listId === list.id).length, 'list:' + list.id)
               }.layoutWeight(1)
               Button('⋯', { type: ButtonType.Normal }).width(36).height(44).padding(0)
-                .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
                 .accessibilityText('管理 ' + list.name)
                 .onClick(() => { this.begin(list.id, list.name); })
             }.width('100%')
@@ -112,30 +115,30 @@ export struct TodoDrawer {
               }
               Row({ space: 4 }) {
                 Button(this.deleting ? '确认删除' : '保存', { type: ButtonType.Normal }).height(34).fontSize(11)
-                  .backgroundColor(this.deleting ? '#A23F32' : '#21614E').enabled(!this.busy)
+                  .backgroundColor(this.deleting ? '#A23F32' : NativeTone.accent).enabled(!this.busy)
                   .onClick(() => { this.commit(); })
                 if (this.draftId && !this.deleting) {
                   Button('删除', { type: ButtonType.Normal }).height(34).fontSize(11)
-                    .backgroundColor('#EAF1E9').fontColor('#9A3C2A').enabled(!this.busy)
+                    .backgroundColor(NativeTone.quiet).fontColor('#9A3C2A').enabled(!this.busy)
                     .onClick(() => { this.deleting = true; })
                 }
                 Button('取消', { type: ButtonType.Normal }).height(34).fontSize(11)
-                  .backgroundColor('#EAF1E9').fontColor('#21614E').enabled(!this.busy)
+                  .backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent).enabled(!this.busy)
                   .onClick(() => { this.editing = false; this.deleting = false; })
               }.width('100%')
               if (this.error) { Text(this.error).fontSize(12).fontColor('#9A3C2A').width('100%') }
-            }.width('100%').padding(8).backgroundColor('#FFFFFF').borderRadius(10)
+            }.width('100%').padding(8).backgroundColor(NativeTone.surface).borderRadius(10)
           }
         }
         if (this.tagsSupport && this.tagRows.length > 0) {
-          Text('标签').fontSize(15).fontColor('#526F60').width('100%').margin({ top: 14 })
+          Text('标签').fontSize(15).fontColor(NativeTone.secondary).width('100%').margin({ top: 14 })
           ForEach(this.tagRows, (tag: TagSummary) => {
             this.category(tag.name, '#', tag.pending, 'tag:' + tag.name)
           }, (tag: TagSummary) => tag.name.toLowerCase())
         }
       }.width('100%').padding({ left: 16, right: 16, top: 18, bottom: 24 })
     }.width('100%').height('100%').align(Alignment.TopStart)
-      .backgroundColor('#F8FAF4').borderRadius({ topRight: 22, bottomRight: 22 }).clip(true)
+      .backgroundColor(NativeTone.background).borderRadius({ topRight: 22, bottomRight: 22 }).clip(true)
       .scrollBar(BarState.Auto)
   }
 }

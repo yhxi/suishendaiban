@@ -17,6 +17,7 @@ import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
+import { NativeTone, nativeIcon } from './NativeStyle';
 import { TaskRowsSource } from './TaskRowsSource';
 import { AgendaRow, AgendaRowsSource, dayAgenda } from './DayAgenda';
 import { SmartTaskPanel } from './SmartTaskPanel';
@@ -153,6 +154,10 @@ struct Index {
   private calendarOffset: number = 0;
   private timelineOffset: number = 0;
   private cardOffsets: Map<string, number> = new Map<string, number>();
+  private railSource: BrowseDay[] | null = null;
+  private railKey: string = '';
+  private railToday: string = '';
+  private railIndex: number = 0;
   @State @Watch('refreshTaskRows') private today: string = dateKey(new Date());
   @State @Watch('refreshTaskRows') private selectedDay: string = dateKey(new Date());
   @State @Watch('refreshTaskRows') private calendarWeek: boolean = false;
@@ -1328,28 +1333,38 @@ struct Index {
   }
 
   @Builder
+  private lineIcon(name: string, tint: string) {
+    Path({ width: 24, height: 24, commands: nativeIcon(name) })
+      .stroke(tint).strokeWidth(1.75).strokeLineCap(LineCapStyle.Round).strokeLineJoin(LineJoinStyle.Round)
+      .fill(Color.Transparent).accessibilityLevel('no')
+  }
+
+  @Builder
   private syncBar() {
     Column({ space: 5 }) {
       Row({ space: 6 }) {
-        Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor('#526F60')
+        Blank().width(6).height(6).borderRadius(3)
+          .backgroundColor(this.failed || this.syncAuthRequired || this.uploadError ? '#A23F32' : NativeTone.accent)
+        Text(this.syncLabel()).layoutWeight(1).fontSize(12).fontColor(NativeTone.secondary)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.syncAuthRequired) {
           Button('重新登录', { type: ButtonType.Normal }).height(32).fontSize(11)
-            .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.screen = AppSection.Account; })
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => { this.screen = AppSection.Account; })
         } else {
           if (this.failed > 0) {
             Button(this.syncExpanded ? '收起' : '详情', { type: ButtonType.Normal }).height(32).fontSize(11)
-              .fontColor('#21614E').backgroundColor('#EAF1E9')
+              .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
               .onClick(() => { this.syncExpanded = !this.syncExpanded; })
           }
           if (this.failed > 0 || this.uploadError) {
             Button('重试', { type: ButtonType.Normal }).height(32).fontSize(11)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+              .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
               .onClick(() => { this.retryTaskSync(); })
           }
         }
       }.width('100%')
       if (this.syncExpanded && this.failed > 0) { this.syncFailureRows() }
-    }.width('100%').padding({ left: 5, right: 5, top: 2, bottom: 2 })
+    }.width('100%').padding({ left: 4, right: 4, top: 1, bottom: 1 })
   }
 
   @Builder
@@ -1382,7 +1397,7 @@ struct Index {
           Button('上一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled(this.syncPage > 0)
             .onClick(() => { this.syncPage--; })
           Text((this.syncPage + 1).toString() + ' / ' + Math.ceil(this.failed / 5).toString())
-            .fontSize(11).fontColor('#526F60').layoutWeight(1)
+            .fontSize(11).fontColor(NativeTone.secondary).layoutWeight(1)
           Button('下一页', { type: ButtonType.Normal }).fontSize(11).height(30).enabled((this.syncPage + 1) * 5 < this.failed)
             .onClick(() => { this.syncPage++; })
         }.width('100%')
@@ -1393,7 +1408,7 @@ struct Index {
   @Builder
   private deleteAction(task: Todo) {
     Button('删除', { type: ButtonType.Normal }).fontSize(14).width(70).height('100%')
-      .borderRadius(10).backgroundColor('#A23F32').fontColor('#FFFFFF')
+      .borderRadius(10).backgroundColor('#A23F32').fontColor(NativeTone.surface)
       .accessibilityText('删除 ' + task.title).enabled(!this.busy)
       .onClick(() => { this.removeTask(task); })
   }
@@ -1403,13 +1418,12 @@ struct Index {
   }
 
   private completedToday(): number {
-    return this.tasks.filter((task: Todo) => task.completedAt &&
-      dateKey(new Date(task.completedAt)) === this.today).length;
+    return this.viewCache.completedOn(this.tasks, this.today);
   }
 
   private todayPercent(): number {
-    const due = this.tasks.filter((task: Todo) => task.dueDate === this.today);
-    return due.length ? Math.round(due.filter((task: Todo) => !!task.completedAt).length * 100 / due.length) : 0;
+    const total = this.viewCache.count(this.tasks, this.today, true);
+    return total ? Math.round((total - this.viewCache.count(this.tasks, this.today)) * 100 / total) : 0;
   }
 
   private visibleTasks(): Todo[] {
@@ -1485,8 +1499,14 @@ struct Index {
 
   private browseIndex(): number {
     const days = this.browseDays();
-    const previous = days.findIndex((day: TaskDay) => day.key === this.browseKey);
-    return previous >= 0 ? previous : days.findIndex((day: TaskDay) => day.key === this.today);
+    if (this.railSource !== days || this.railKey !== this.browseKey || this.railToday !== this.today) {
+      const previous = days.findIndex((day: TaskDay) => day.key === this.browseKey);
+      this.railIndex = previous >= 0 ? previous : days.findIndex((day: TaskDay) => day.key === this.today);
+      this.railSource = days;
+      this.railKey = this.browseKey;
+      this.railToday = this.today;
+    }
+    return this.railIndex;
   }
 
   private selectBrowseIndex(index: number): void {
@@ -1500,30 +1520,29 @@ struct Index {
 
   @Builder
   private todaySummary() {
-    Column({ space: 14 }) {
-      Row({ space: 14 }) {
-        Column({ space: 5 }) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Column({ space: 4 }) {
           Text(dayTitle(this.today) + ' · 周' + '日一二三四五六'.charAt(fromDateKey(this.today).getDay()))
-            .fontSize(13).fontColor('#D3E5D5')
-          Row({ space: 7 }) {
-            Text(this.countsFor(this.today).toString()).fontSize(45)
-              .fontWeight(FontWeight.Medium).fontColor('#F7F9ED')
-            Text('项今日到期未完成').fontSize(13).fontColor('#E1ECDD').padding({ bottom: 8 })
+            .fontSize(13).fontColor(NativeTone.secondary)
+          Row({ space: 6 }) {
+            Text(this.countsFor(this.today).toString()).fontSize(28)
+              .fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
+            Text('项今日到期未完成').fontSize(13).fontColor(NativeTone.secondary).padding({ bottom: 3 })
           }.alignItems(VerticalAlign.Bottom)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Stack({ alignContent: Alignment.Center }) {
-          Progress({ value: this.todayPercent(), total: 100, type: ProgressType.Ring })
-            .width(67).height(67).color('#E7B970').backgroundColor('#3D6253').style({ strokeWidth: 5 })
-          Text(this.todayPercent().toString() + '%').fontSize(15).fontWeight(FontWeight.Medium).fontColor('#FFF3DE')
-        }.accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
+        Text(this.todayPercent().toString() + '%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
       }.width('100%')
-      Divider().color('#3D6253')
+      Progress({ value: this.todayPercent(), total: 100, type: ProgressType.Linear })
+        .width('100%').color(NativeTone.accent).backgroundColor(NativeTone.quiet).style({ strokeWidth: 4 })
+        .accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
       Row() {
-        Text('今日已完成 ' + this.completedToday().toString() + ' 项').fontSize(13).fontColor('#D3E5D5').layoutWeight(1)
-        Text('查看今日 ›').fontSize(13).fontColor('#FFEAC5')
+        Text('今日已完成 ' + this.completedToday().toString() + ' 项').fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
+        Text('查看今日').fontSize(12).fontColor(NativeTone.accent)
+        this.lineIcon('next', NativeTone.accent)
       }.width('100%')
-    }.padding({ left: 18, right: 18, top: 16, bottom: 14 }).width('100%').borderRadius(19)
-      .backgroundColor('#214839').onClick(() => { this.selectedList = ''; this.filter = '今天'; this.query = ''; })
+    }.padding({ left: 15, right: 15, top: 13, bottom: 10 }).width('100%').borderRadius(16)
+      .backgroundColor(NativeTone.surface).onClick(() => { this.selectedList = ''; this.filter = '今天'; this.query = ''; })
   }
 
   @Builder
@@ -1531,10 +1550,12 @@ struct Index {
     Scroll() {
       Row({ space: 7 }) {
         ForEach(['全部', '今天', '待完成', '逾期', '即将提醒', '重要', '紧急', '已完成'], (label: string) => {
-          Button(label, { type: ButtonType.Normal }).height(36).borderRadius(10)
-            .fontSize(13).padding({ left: 11, right: 11 })
-            .fontColor(this.filter === label ? '#FFFFFF' : '#365549')
-            .backgroundColor(this.filter === label ? '#21614E' : '#E9EFE8')
+          Button(label, { type: ButtonType.Normal }).height(36).borderRadius(18)
+            .fontSize(13).padding({ left: 12, right: 12 })
+            .fontWeight(this.filter === label ? FontWeight.Medium : FontWeight.Regular)
+            .fontColor(this.filter === label ? NativeTone.accent : NativeTone.secondary)
+            .backgroundColor(this.filter === label ? NativeTone.selected : NativeTone.quiet)
+            .accessibilityText(label + (this.filter === label ? '，已选中' : ''))
             .onClick(() => { this.selectedList = ''; this.filter = label; this.query = ''; })
         }, (label: string) => label)
       }.padding({ top: 2, bottom: 3 })
@@ -1606,20 +1627,20 @@ struct Index {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Column({ space: 3 }) {
-          Text('改期').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#17392D')
-          Text(task.title).fontSize(12).fontColor('#526F60').maxLines(1)
+          Text('改期').fontSize(19).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink)
+          Text(task.title).fontSize(12).fontColor(NativeTone.secondary).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Button('取消', { type: ButtonType.Normal }).height(36).fontSize(13).borderRadius(8)
-          .fontColor('#526F60').backgroundColor('#F2F5F2').onClick(() => { this.quickRescheduleTask = null; });
+          .fontColor(NativeTone.secondary).backgroundColor('#F2F5F2').onClick(() => { this.quickRescheduleTask = null; });
       }.width('100%')
       Row({ space: 6 }) {
         ForEach(quickRescheduleDays(this.quickRescheduleBase || this.today), (day: RescheduleDay) => {
           Button({ type: ButtonType.Normal }) {
             Column({ space: 3 }) {
-              Text(day.caption).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#21614E')
-              Text(day.shortDate).fontSize(17).fontWeight(FontWeight.Bold).fontColor('#17392D')
-              Text(day.weekday).fontSize(10).fontColor('#526F60')
+              Text(day.caption).fontSize(11).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
+              Text(day.shortDate).fontSize(17).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink)
+              Text(day.weekday).fontSize(10).fontColor(NativeTone.secondary)
             }.width('100%')
           }.layoutWeight(1).height(68).padding(0).borderRadius(10)
             .backgroundColor(task.dueDate === day.date ? '#F0F2EF' : '#EAF1EC')
@@ -1633,7 +1654,7 @@ struct Index {
       }.width('100%')
       Button({ type: ButtonType.Normal }) {
         Row() {
-          Text('选择其他日期').fontSize(13).fontColor('#21614E').layoutWeight(1)
+          Text('选择其他日期').fontSize(13).fontColor(NativeTone.accent).layoutWeight(1)
           Text('›').fontSize(20).fontColor('#658073')
         }.width('100%')
       }.width('100%').height(36).padding({ left: 10, right: 10 }).borderRadius(8).backgroundColor('#F5F7F5')
@@ -1641,7 +1662,7 @@ struct Index {
           this.quickRescheduleTask = null;
           this.chooseQuickDate(task);
         });
-    }.width('100%').constraintSize({ maxWidth: 420 }).padding(16).borderRadius(18).backgroundColor('#FFFFFF')
+    }.width('100%').constraintSize({ maxWidth: 420 }).padding(16).borderRadius(18).backgroundColor(NativeTone.surface)
   }
 
   @Builder
@@ -1706,7 +1727,7 @@ struct Index {
   @Builder
   private taskRow(task: Todo, browse: boolean = false) {
     Row({ space: 2 }) {
-      Checkbox({ name: task.id }).select(!!task.completedAt).selectedColor('#21614E')
+      Checkbox({ name: task.id }).select(!!task.completedAt).selectedColor(NativeTone.accent)
         .width(25).height(25).margin({ left: 11, right: 8 }).enabled(!this.busy)
         .accessibilityText(task.completedAt ? '重新打开 ' + task.title : '完成 ' + task.title)
         .onChange((checked: boolean) => {
@@ -1721,17 +1742,17 @@ struct Index {
                 .backgroundColor(task.priority === 2 ? '#F8E6DF' : '#F4EBDA')
                 .borderRadius(5).padding({ left: 5, right: 5, top: 2, bottom: 2 })
             }
-            Text(task.title).fontSize(16).fontWeight(FontWeight.Medium)
-              .fontColor(task.completedAt ? '#64776D' : '#17392D').layoutWeight(1).maxLines(3)
+            Text(task.title).fontSize(16).fontWeight(task.completedAt ? FontWeight.Regular : FontWeight.Medium)
+              .fontColor(task.completedAt ? '#64776D' : NativeTone.ink).layoutWeight(1).maxLines(3)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
-            Text('›').fontSize(22).fontColor('#658073')
+            this.lineIcon('next', NativeTone.secondary)
           }.width('100%')
           if (task.dueDate || task.listId) {
             Row({ space: 8 }) {
               if (task.dueDate) {
                 Text(dueLabel(task, this.today)).fontSize(12)
-                  .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
+                  .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : NativeTone.secondary)
               }
               if (task.listId) {
                 Text(this.listName(task.listId)).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#89520D')
@@ -1744,20 +1765,20 @@ struct Index {
             Row({ space: 5 }) {
               ForEach((task.tags ?? []).slice(0, 2), (tag: string) => {
                 Button('#' + tag, { type: ButtonType.Normal }).height(25).fontSize(11)
-                  .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(6)
+                  .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(6)
                   .padding({ left: 5, right: 5 }).constraintSize({ maxWidth: '43%' })
                   .onClick(() => { this.showDrawerFilter('tag:' + tag); })
               }, (tag: string) => tag)
               if ((task.tags ?? []).length > 2) {
-                Text('+' + ((task.tags ?? []).length - 2).toString()).fontSize(11).fontColor('#526F60')
+                Text('+' + ((task.tags ?? []).length - 2).toString()).fontSize(11).fontColor(NativeTone.secondary)
               }
             }.width('100%')
           }
           if (task.repeat && task.repeat !== 'none') {
-            Text(task.repeatWorkdays ? '工作日重复' : task.repeat === 'weekly' ? '每周重复' : task.repeat === 'monthly' ? '每月重复' : '每天重复').fontSize(11).fontColor('#526F60').maxLines(1)
+            Text(task.repeatWorkdays ? '工作日重复' : task.repeat === 'weekly' ? '每周重复' : task.repeat === 'monthly' ? '每月重复' : '每天重复').fontSize(11).fontColor(NativeTone.secondary).maxLines(1)
           }
           if (task.notes) {
-            Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
+            Text(task.notes).fontSize(13).fontColor(NativeTone.secondary).maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.alignItems(HorizontalAlign.Start).width('100%')
@@ -1765,27 +1786,27 @@ struct Index {
           .bindContextMenu(() => { this.taskActions(task); }, ResponseType.LongPress)
         if (this.page === '清单' && this.reminderCaption(task)) {
           Button(this.reminderCaption(task), { type: ButtonType.Normal }).height(29).fontSize(11)
-            .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
             .bindMenu(() => { this.reminderActions(task); })
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        .padding({ top: 12, bottom: 12, right: 13 })
+        .padding({ top: 10, bottom: 10, right: 10 })
       if (canQuickReschedule(task, this.today)) {
-        Button('改期', { type: ButtonType.Normal }).height(40).fontSize(12).borderRadius(9).margin({ right: 8 })
+        Button('改期', { type: ButtonType.Normal }).height(44).fontSize(12).borderRadius(22).margin({ right: 8 })
           .constraintSize({ minWidth: 48 }).padding({ left: 8, right: 8 })
-          .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
           .accessibilityText('为 ' + task.title + ' 选择新的到期日')
           .onClick(() => { this.openQuickReschedule(task.id); })
       }
     }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(browse ? 0 : 12)
-      .backgroundColor(browse ? Color.Transparent : '#FFFFFF')
+      .backgroundColor(browse ? Color.Transparent : NativeTone.surface)
   }
 
   @Builder
   private calendarLunarLine(date: string, selected: boolean, active: boolean) {
     Text(lunarLabel(date).term || lunarLabel(date).day)
       .fontSize(10).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      .fontColor(selected ? '#FFFFFF' : lunarLabel(date).term ? '#286650' : active ? '#526F60' : '#75877A')
+      .fontColor(selected ? NativeTone.surface : lunarLabel(date).term ? '#286650' : active ? NativeTone.secondary : '#75877A')
   }
 
   private upcomingEvent(): SharedCalendarEvent | null {
@@ -1799,23 +1820,23 @@ struct Index {
   @Builder
   private upcomingCalendar(event: SharedCalendarEvent | null) {
     Column({ space: 5 }) {
-      Text('下一项系统日程 · 只读').fontSize(12).fontColor('#526F60').width('100%')
+      Text('下一项系统日程 · 只读').fontSize(12).fontColor(NativeTone.secondary).width('100%')
       if (event) {
         Text(event.title).fontSize(17).fontWeight(FontWeight.Medium)
-          .fontColor('#17392D').width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontColor(NativeTone.ink).width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         Row({ space: 8 }) {
           Text(upcomingTime(event.startMs, this.upcomingNow))
-            .fontSize(13).fontColor('#526F60').layoutWeight(1)
+            .fontSize(13).fontColor(NativeTone.secondary).layoutWeight(1)
           Text(eventCountdown(event.startMs, this.upcomingNow))
-            .fontSize(13).fontColor('#21614E')
+            .fontSize(13).fontColor(NativeTone.accent)
         }.width('100%')
       }
       if (this.localCalendarCaption(!!event)) {
         Row({ space: 8 }) {
-          Text(this.localCalendarCaption(!!event)).fontSize(12).fontColor('#526F60').layoutWeight(1)
+          Text(this.localCalendarCaption(!!event)).fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
           if (this.calendarLocalPhase !== 'ready' && this.calendarLocalPhase !== 'reading') {
             Button(this.calendarNeedsReadPermission ? '日历设置' : '重试', { type: ButtonType.Normal })
-              .height(31).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+              .height(31).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
               .enabled(!this.calendarBusy).onClick(() => {
                 if (this.calendarNeedsReadPermission) { this.screen = AppSection.CalendarShare; }
                 else { this.refreshCalendar(true); }
@@ -1825,10 +1846,10 @@ struct Index {
         if (this.calendarLocalReadAt > 0 && this.calendarLocalPhase !== 'ready') {
           Text((this.calendarLocalPhase === 'partial' ? '读取时间 ' : '上次读取 ') +
             upcomingTime(this.calendarLocalReadAt, this.upcomingNow))
-            .fontSize(11).fontColor('#526F60').width('100%').maxLines(1)
+            .fontSize(11).fontColor(NativeTone.secondary).width('100%').maxLines(1)
         }
       }
-    }.width('100%').padding(13).borderRadius(12).backgroundColor('#FFFFFF')
+    }.width('100%').padding(13).borderRadius(12).backgroundColor(NativeTone.surface)
   }
 
   private moveCalendar(direction: number): void {
@@ -1843,28 +1864,28 @@ struct Index {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
         Button('月视图', { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(13)
-          .fontColor(this.calendarWeek ? '#21614E' : '#FFFFFF').backgroundColor(this.calendarWeek ? '#EAF1E9' : '#21614E')
+          .fontColor(this.calendarWeek ? NativeTone.accent : NativeTone.surface).backgroundColor(this.calendarWeek ? NativeTone.quiet : NativeTone.accent)
           .onClick(() => { this.calendarWeek = false; })
         Button('周视图', { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(13)
-          .fontColor(this.calendarWeek ? '#FFFFFF' : '#21614E').backgroundColor(this.calendarWeek ? '#21614E' : '#EAF1E9')
+          .fontColor(this.calendarWeek ? NativeTone.surface : NativeTone.accent).backgroundColor(this.calendarWeek ? NativeTone.accent : NativeTone.quiet)
           .onClick(() => { this.calendarWeekStart = this.selectedDay; this.calendarWeek = true; })
       }.width('100%')
       Row({ space: 6 }) {
-        Text(this.calendarWeek ? dayTitle(this.calendarWeekStart) + '–' + dayTitle(shiftDay(this.calendarWeekStart, 6)) : monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor('#17392D')
+        Text(this.calendarWeek ? dayTitle(this.calendarWeekStart) + '–' + dayTitle(shiftDay(this.calendarWeekStart, 6)) : monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
           .layoutWeight(1)
         Button('‹', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText(this.calendarWeek ? '上七天' : '上个月')
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '上七天' : '上个月')
           .onClick(() => { this.moveCalendar(-1); })
         Button('今天', { type: ButtonType.Normal }).height(39).fontSize(12)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10)
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10)
           .onClick(() => { this.selectedDay = this.today; this.calendarWeekStart = this.today; })
         Button('›', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(10).accessibilityText(this.calendarWeek ? '下七天' : '下个月')
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '下七天' : '下个月')
           .onClick(() => { this.moveCalendar(1); })
       }.width('100%')
       Row() {
         ForEach(this.calendarWeek ? rollingWeek(this.calendarWeekStart).map((day: CalendarDay) => '日一二三四五六'.charAt(fromDateKey(day.date).getDay())) : ['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
-          Text(label).fontSize(12).fontColor('#526F60').textAlign(TextAlign.Center).layoutWeight(1)
+          Text(label).fontSize(12).fontColor(NativeTone.secondary).textAlign(TextAlign.Center).layoutWeight(1)
         }, (label: string) => label)
       }.width('100%')
       ForEach(this.calendarWeek ? [rollingWeek(this.calendarWeekStart)] : this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
@@ -1872,7 +1893,7 @@ struct Index {
           ForEach(week, (day: CalendarDay) => {
             Column({ space: 3 }) {
               Text(day.number.toString()).fontSize(14).fontWeight(day.date === this.today ? FontWeight.Bold : FontWeight.Regular)
-                .fontColor(day.date === this.selectedDay ? '#FFFFFF' : day.thisMonth ? '#17392D' : '#849289')
+                .fontColor(day.date === this.selectedDay ? NativeTone.surface : day.thisMonth ? NativeTone.ink : '#849289')
               this.calendarLunarLine(day.date, day.date === this.selectedDay, day.thisMonth)
               Row({ space: 3 }) {
                 if (this.holidayMark(day.date)) {
@@ -1883,7 +1904,7 @@ struct Index {
                 }
                 if (this.viewCache.count(this.tasks, day.date, true) > 0) {
                   Blank().width(6).height(6).borderRadius(3)
-                    .backgroundColor(day.date === this.selectedDay ? '#F5CC82' : '#21614E')
+                    .backgroundColor(day.date === this.selectedDay ? '#F5CC82' : NativeTone.accent)
                 }
                 if (this.systemCalendarCount(day.date) > 0) {
                   Blank().width(6).height(6).borderRadius(3)
@@ -1891,7 +1912,7 @@ struct Index {
                 }
               }.height(12).justifyContent(FlexAlign.Center)
             }.justifyContent(FlexAlign.Center).height(55).layoutWeight(1).borderRadius(8)
-              .backgroundColor(day.date === this.selectedDay ? '#21614E' : day.date === this.today ? '#E7F0E5' : '#FFFFFF')
+              .backgroundColor(day.date === this.selectedDay ? NativeTone.accent : day.date === this.today ? '#E7F0E5' : NativeTone.surface)
               .accessibilityText(dayTitle(day.date) + '，' + lunarLabel(day.date).full + '，' + lunarLabel(day.date).term + '，' + this.dayDescription(day.date) + '，' +
                 this.viewCache.count(this.tasks, day.date, true).toString() + ' 项待办' +
                 (this.calendarDisplay ? '，' + this.systemCalendarCount(day.date).toString() + ' 条系统日程' : ''))
@@ -1900,13 +1921,13 @@ struct Index {
         }.width('100%')
       }, (week: CalendarDay[]) => week[0].date)
       if (this.holidays?.covers(this.selectedDay)) {
-        Text('休 放假  ·  班 调休上班').fontSize(11).fontColor('#526F60').width('100%').padding({ top: 3 })
+        Text('休 放假  ·  班 调休上班').fontSize(11).fontColor(NativeTone.secondary).width('100%').padding({ top: 3 })
       } else {
-        Text('本版本内置 2025–2027 年放假及调休安排').fontSize(11).fontColor('#526F60')
+        Text('本版本内置 2025–2027 年放假及调休安排').fontSize(11).fontColor(NativeTone.secondary)
           .width('100%').padding({ top: 3 })
       }
       Row({ space: 12 }) {
-        Text('● 我的待办').fontSize(11).fontColor('#21614E')
+        Text('● 我的待办').fontSize(11).fontColor(NativeTone.accent)
         if (this.calendarDisplay) {
           Text('● 系统日程').fontSize(11).fontColor('#25658A')
         }
@@ -1914,12 +1935,12 @@ struct Index {
       if (lunarLabel(this.selectedDay).full) {
         Text('农历 ' + lunarLabel(this.selectedDay).full +
           (lunarLabel(this.selectedDay).term ? ' · ' + lunarLabel(this.selectedDay).term : ''))
-          .fontSize(12).fontColor('#526F60').width('100%')
+          .fontSize(12).fontColor(NativeTone.secondary).width('100%')
       }
       if (this.dayDescription(this.selectedDay)) {
         Text(this.dayDescription(this.selectedDay)).fontSize(12).fontColor('#73511F').width('100%')
       }
-    }.width('100%').padding(12).borderRadius(16).backgroundColor('#FFFFFF')
+    }.width('100%').padding(12).borderRadius(16).backgroundColor(NativeTone.surface)
       .gesture(PanGesture({ direction: PanDirection.Horizontal, distance: 24 })
         .onActionEnd((event: GestureEvent) => {
           if (Math.abs(event.offsetX) >= 50) { this.moveCalendar(event.offsetX < 0 ? 1 : -1); }
@@ -1966,9 +1987,12 @@ struct Index {
         } else {
           ListItem() { this.todaySummary() }
           ListItem() {
-            TextInput({ placeholder: '搜索全部标题和备注（含已完成）', text: this.query })
-              .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
-              .onChange((value: string) => { this.query = value; })
+            Row({ space: 3 }) {
+              this.lineIcon('search', NativeTone.secondary)
+              TextInput({ placeholder: '搜索标题和备注（含已完成）', text: this.query })
+                .height(44).layoutWeight(1).fontSize(14).backgroundColor(Color.Transparent)
+                .padding({ left: 4, right: 8 }).onChange((value: string) => { this.query = value; })
+            }.width('100%').padding({ left: 10, right: 5 }).borderRadius(22).backgroundColor(NativeTone.surface)
           }
           ListItem() { this.filters() }
           if (this.tasks.some((task: Todo) => !task.completedAt)) {
@@ -1976,7 +2000,7 @@ struct Index {
               Row() {
                 Blank()
                 Button('批量操作', { type: ButtonType.Normal }).height(34).fontSize(12).borderRadius(9)
-                  .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                  .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
                   .onClick(() => { this.openBulkReschedule(); })
               }.width('100%')
             }
@@ -1987,11 +2011,11 @@ struct Index {
             Text(section === '日历' ? (this.calendarWeek ? '未来7天 · 日程与待办' : dayTitle(this.selectedDay) + ' · 日程与待办') : this.query.trim() ? '搜索结果' :
               this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' :
                  this.filter.startsWith('tag:') ? '#' + this.filter.slice(4) : this.filter)
-              .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
-            Text((section === '日历' ? this.agendaRowCount : this.visibleRowCount).toString() + ' 项').fontSize(13).fontColor('#526F60')
+              .fontSize(18).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
+            Text((section === '日历' ? this.agendaRowCount : this.visibleRowCount).toString() + ' 项').fontSize(13).fontColor(NativeTone.secondary)
             if (section === '清单' && this.selectedList && this.listSupport) {
               Button('批量加入', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
-                .margin({ left: 8 }).fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                .margin({ left: 8 }).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
                 .onClick(() => {
                   this.rememberOffset(this.listScroller, this.page);
                   this.quickOpen = false;
@@ -2003,8 +2027,8 @@ struct Index {
         if ((section === '日历' ? this.agendaRowCount : this.visibleRowCount) === 0) {
           ListItem() {
             Text(this.ready ? (section === '日历' ? (this.calendarWeek ? '这7天没有日程或待办' : '当天没有日程或待办') : '这里暂无待办') : '下拉从云端加载待办')
-              .fontSize(14).fontColor('#526F60').width('100%').padding(14)
-              .backgroundColor('#FFFFFF').borderRadius(12)
+              .fontSize(14).fontColor(NativeTone.secondary).width('100%').padding(14)
+              .backgroundColor(NativeTone.surface).borderRadius(12)
           }
         } else if (section === '日历') {
           LazyForEach(this.agendaRowsSource, (item: AgendaRow) => {
@@ -2012,16 +2036,16 @@ struct Index {
               ListItem() {
                 Column({ space: 0 }) {
                   Text((this.calendarWeek ? dayTitle(item.date) + ' · ' : '') + '● 我的待办' + (item.timeLabel ? ' · 提醒 ' + item.timeLabel : ' · 未设时间'))
-                    .fontSize(11).fontColor('#21614E').width('100%').padding({ left: 13, top: 10 })
+                    .fontSize(11).fontColor(NativeTone.accent).width('100%').padding({ left: 13, top: 10 })
                   this.taskRow(item.task)
-                }.width('100%').borderRadius(12).backgroundColor('#FFFFFF')
+                }.width('100%').borderRadius(12).backgroundColor(NativeTone.surface)
               }.swipeAction({ end: () => { this.deleteAction(item.task as Todo); }, edgeEffect: SwipeEdgeEffect.None })
             } else if (item.event) {
               ListItem() {
                 Column({ space: 2 }) {
                   if (this.calendarWeek) { Text(dayTitle(item.date)).fontSize(12).fontColor('#25658A').width('100%').padding({ left: 13, top: 6 }) }
                   this.calendarEventRow(item.event, item.date)
-                }.width('100%').backgroundColor('#FFFFFF').borderRadius(12)
+                }.width('100%').backgroundColor(NativeTone.surface).borderRadius(12)
               }
             }
           }, (item: AgendaRow) => item.key)
@@ -2044,7 +2068,7 @@ struct Index {
       Blank().width(3).height(37).borderRadius(2).backgroundColor('#25658A')
       Column({ space: 4 }) {
         Text('系统日程 · 只读 · ' + eventTimeLabel(event, date)).fontSize(12).fontColor('#25658A').width('100%')
-        Text(event.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(3)
+        Text(event.title).fontSize(15).fontColor(NativeTone.ink).width('100%').maxLines(3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').padding(9).borderRadius(9).backgroundColor('#EEF6FC')
@@ -2055,52 +2079,52 @@ struct Index {
     Row({ space: 12 }) {
       Column({ space: 3 }) {
         Text(day.key === '~' ? '未设到期日' : dayTitle(day.key))
-          .fontSize(20).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+          .fontSize(20).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
         if (day.key !== '~') {
-          Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor('#526F60').width('100%')
+          Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor(NativeTone.secondary).width('100%')
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Column({ space: 4 }) {
         Text((day.tasks.length - day.completed).toString() + ' 项待完成')
-          .fontSize(13).fontWeight(FontWeight.Medium).fontColor('#21614E')
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
         Text('已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
-          .fontSize(11).fontColor('#526F60')
+          .fontSize(11).fontColor(NativeTone.secondary)
       }.alignItems(HorizontalAlign.End)
     }.width('100%').padding({ left: 12, right: 12, top: 14, bottom: 10 })
   }
 
   @Builder
   private browseHeader(day: TaskDay) {
-    Column({ space: 14 }) {
+    Column({ space: 9 }) {
       Row({ space: 12 }) {
-        Column({ space: 5 }) {
+        Column({ space: 4 }) {
           if (day.key !== '~') {
-            Text(dayTitle(day.key)).fontSize(27).fontWeight(FontWeight.Medium)
-              .fontColor('#17392D').width('100%').maxLines(1)
-            Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor('#526F60').width('100%')
+            Text(dayTitle(day.key)).fontSize(23).fontWeight(FontWeight.Medium)
+              .fontColor(NativeTone.ink).width('100%').maxLines(1)
+            Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor(NativeTone.secondary).width('100%')
           } else {
-            Text('未设到期日').fontSize(23).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+            Text('未设到期日').fontSize(23).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Column({ space: 5 }) {
-          Text((day.tasks.length - day.completed).toString()).fontSize(28)
-            .fontWeight(FontWeight.Medium).fontColor('#21614E')
-          Text('待完成').fontSize(12).fontColor('#526F60')
+          Text((day.tasks.length - day.completed).toString()).fontSize(24)
+            .fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
+          Text('待完成').fontSize(12).fontColor(NativeTone.secondary)
         }.alignItems(HorizontalAlign.End)
       }.width('100%')
       Row({ space: 10 }) {
         if (day.tasks.length > 0) {
           Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
-            .layoutWeight(1).color('#21614E').backgroundColor('#E6ECE6').style({ strokeWidth: 4 })
+            .layoutWeight(1).color(NativeTone.accent).backgroundColor('#E6ECE6').style({ strokeWidth: 4 })
             .accessibilityText('完成进度 ' + day.completed.toString() + ' / ' + day.tasks.length.toString())
           Text('已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
-            .fontSize(12).fontColor('#526F60')
+            .fontSize(12).fontColor(NativeTone.secondary)
         } else {
-          Text('暂无待办').fontSize(13).fontColor('#526F60').layoutWeight(1)
+          Text('暂无待办').fontSize(13).fontColor(NativeTone.secondary).layoutWeight(1)
         }
       }.width('100%')
       Divider().color('#E5EBE6').strokeWidth(1)
-    }.width('100%').padding({ left: 16, right: 16, top: 18, bottom: 4 })
+    }.width('100%').padding({ left: 14, right: 14, top: 13, bottom: 4 })
   }
 
   private railLabel(day: BrowseDay): string {
@@ -2121,27 +2145,31 @@ struct Index {
     return days.slice(start, start + 5);
   }
 
+  private isSelectedBrowseDay(key: string): boolean {
+    return key === this.browseDays()[this.browseIndex()]?.key;
+  }
+
   @Builder
   private browseRail() {
     Row({ space: 4 }) {
       Button('‹', { type: ButtonType.Normal }).width(32).height(50).padding(0).borderRadius(10)
-        .fontSize(24).fontColor('#21614E').backgroundColor('#EEF2EE').accessibilityText('上一组')
+        .fontSize(24).fontColor(NativeTone.accent).backgroundColor('#EEF2EE').accessibilityText('上一组')
         .enabled(this.browseIndex() > 0).onClick(() => { this.selectBrowseIndex(this.browseIndex() - 1); })
       ForEach(this.railDays(), (day: BrowseDay) => {
         Button({ type: ButtonType.Normal }) {
           Column({ space: 4 }) {
             Text(this.railLabel(day)).fontSize(11)
-              .fontColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#FFFFFF' : '#526F60')
+              .fontColor(this.isSelectedBrowseDay(day.key) ? NativeTone.surface : NativeTone.secondary)
             Text(this.railDate(day)).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1)
-              .fontColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#FFFFFF' : '#17392D')
+              .fontColor(this.isSelectedBrowseDay(day.key) ? NativeTone.surface : NativeTone.ink)
           }.width('100%')
         }.layoutWeight(1).height(50).padding(0).borderRadius(10)
-          .backgroundColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#21614E' : '#FFFFFF')
+          .backgroundColor(this.isSelectedBrowseDay(day.key) ? NativeTone.accent : NativeTone.surface)
           .accessibilityText(this.railLabel(day) + ' ' + this.railDate(day))
           .onClick(() => { this.browseKey = day.key; })
       }, (day: BrowseDay) => day.key)
       Button('›', { type: ButtonType.Normal }).width(32).height(50).padding(0).borderRadius(10)
-        .fontSize(24).fontColor('#21614E').backgroundColor('#EEF2EE').accessibilityText('下一组')
+        .fontSize(24).fontColor(NativeTone.accent).backgroundColor('#EEF2EE').accessibilityText('下一组')
         .enabled(this.browseIndex() + 1 < this.browseDays().length)
         .onClick(() => { this.selectBrowseIndex(this.browseIndex() + 1); })
     }.width('100%')
@@ -2197,16 +2225,18 @@ struct Index {
 
   @Builder
   private browseContent() {
-    TextInput({ placeholder: '搜索待办、标签和系统日程', text: this.browseQuery })
-      .height(46).width('100%').borderRadius(12).backgroundColor('#FFFFFF')
-      .fontSize(15).border({ width: 1, color: '#E1E7E0' })
-      .onChange((value: string) => { this.browseQuery = value; })
+    Row({ space: 3 }) {
+      this.lineIcon('search', NativeTone.secondary)
+      TextInput({ placeholder: '搜索待办、标签和系统日程', text: this.browseQuery })
+        .height(44).layoutWeight(1).fontSize(14).backgroundColor(Color.Transparent)
+        .padding({ left: 4, right: 8 }).onChange((value: string) => { this.browseQuery = value; })
+    }.width('100%').padding({ left: 10, right: 5 }).borderRadius(22).backgroundColor(NativeTone.surface)
     Row({ space: 8 }) {
       Row({ space: 3 }) {
         ForEach(['卡片', '时间轴'], (label: string) => {
           Button(label, { type: ButtonType.Normal }).height(36).borderRadius(9).fontSize(14)
-            .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#526F60')
-            .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : Color.Transparent)
+            .fontColor(this.browseCards === (label === '卡片') ? NativeTone.surface : NativeTone.secondary)
+            .backgroundColor(this.browseCards === (label === '卡片') ? NativeTone.accent : Color.Transparent)
             .onClick(() => {
               if (!this.browseCards) { this.rememberOffset(this.timelineScroller, '浏览'); }
               this.browseCards = label === '卡片';
@@ -2216,7 +2246,7 @@ struct Index {
       Blank()
       if (this.browseCards) {
         Button('回到今天', { type: ButtonType.Normal }).height(40).borderRadius(10).fontSize(13)
-          .fontColor('#21614E').backgroundColor('#FFFFFF').onClick(() => { this.browseKey = this.today; })
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.surface).onClick(() => { this.browseKey = this.today; })
       }
     }.width('100%')
     if (this.browseCards) {
@@ -2229,16 +2259,16 @@ struct Index {
               if (entry.item.tasks.length > 0 || entry.item.events.length > 0) {
                 this.cardList(entry.item, new Scroller())
               } else {
-                Text('这一天没有到期待办或系统日程').fontSize(13).fontColor('#526F60')
+                Text('这一天没有到期待办或系统日程').fontSize(13).fontColor(NativeTone.secondary)
                   .padding({ left: 16, right: 16, top: 8, bottom: 12 }).width('100%')
               }
             }.width('100%').height(browseCardHeight(entry.item.tasks.length + entry.item.events.length +
               (entry.item.events.length ? 1 : 0)) + 12).constraintSize({ maxHeight: '100%' })
-              .padding({ bottom: 8 }).borderRadius(16).backgroundColor('#FFFFFF')
-              .border({ width: 1, color: '#E1E7E0' }).clip(true)
+              .padding({ bottom: 8 }).borderRadius(16).backgroundColor(NativeTone.surface)
+              .border({ width: 1, color: NativeTone.border }).clip(true)
           }.width('100%').height('100%').justifyContent(FlexAlign.Start)
         }).key((day: BrowseDay) => day.key)
-      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(12)
+      }.width('100%').layoutWeight(1).loop(false).indicator(false).cachedCount(1).index(this.browseIndex()).itemSpace(10)
         .onChange((index: number) => { this.selectBrowseIndex(index); })
     } else {
       Refresh({ refreshing: $$this.refreshing }) {
@@ -2247,7 +2277,7 @@ struct Index {
             ListItemGroup() {
               ListItem() { this.timelineHeader(entry.item) }
               if (entry.item.tasks.length === 0 && entry.item.events.length === 0) {
-                ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
+                ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor(NativeTone.secondary).padding(12) }
               } else {
                 ForEach(entry.item.tasks, (task: Todo) => {
                   ListItem() { this.taskRow(task, true) }
@@ -2260,7 +2290,7 @@ struct Index {
                   ListItem() { this.calendarEventRow(event, entry.item.key) }
                 }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
               }
-            }.borderRadius(14).backgroundColor('#FFFFFF')
+            }.borderRadius(14).backgroundColor(NativeTone.surface)
               .divider({ strokeWidth: 1, color: '#E5EBE6', startMargin: 12, endMargin: 12 })
           }).key((day: BrowseDay) => day.key)
         }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
@@ -2275,12 +2305,12 @@ struct Index {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 8 }) {
         Column({ space: 5 }) {
-          Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D')
-          Text(subtitle).fontSize(13).fontColor('#526F60').maxLines(2)
+          Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
+          Text(subtitle).fontSize(13).fontColor(NativeTone.secondary).maxLines(2)
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text('›').fontSize(25).fontColor('#658073')
+        this.lineIcon('next', NativeTone.secondary)
       }.width('100%').padding({ left: 15, right: 15, top: 13, bottom: 13 })
-    }.width('100%').borderRadius(12).backgroundColor('#FFFFFF').padding(0)
+    }.width('100%').borderRadius(12).backgroundColor(NativeTone.surface).padding(0)
       .onClick(() => {
         if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); }
         else {
@@ -2594,10 +2624,10 @@ struct Index {
       Column({ space: 12 }) {
         Row({ space: 12 }) {
           Column({ space: 4 }) {
-            Text('在手机显示系统日程').fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D')
-            Text('显示在日历、日期卡片和时间轴').fontSize(12).fontColor('#526F60')
+            Text('在手机显示系统日程').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
+            Text('显示在日历、日期卡片和时间轴').fontSize(12).fontColor(NativeTone.secondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.calendarDisplay }).selectedColor('#21614E')
+          Toggle({ type: ToggleType.Switch, isOn: this.calendarDisplay }).selectedColor(NativeTone.accent)
             .enabled(!this.calendarBusy && this.calendarLabel.length > 0).onChange((on: boolean) => {
               if (on !== this.calendarDisplay) { this.toggleCalendarDisplay(on); }
             })
@@ -2605,10 +2635,10 @@ struct Index {
         Divider().color('#E3ECE5')
         Row({ space: 12 }) {
           Column({ space: 4 }) {
-            Text('共享到 Windows').fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D')
-            Text('同账号可查看所选日历的标题和时间').fontSize(12).fontColor('#526F60')
+            Text('共享到 Windows').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
+            Text('同账号可查看所选日历的标题和时间').fontSize(12).fontColor(NativeTone.secondary)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.calendarSharing }).selectedColor('#21614E')
+          Toggle({ type: ToggleType.Switch, isOn: this.calendarSharing }).selectedColor(NativeTone.accent)
             .enabled(!this.calendarBusy && this.calendarLabel.length > 0 && !this.calendarPendingClear)
             .onChange((on: boolean) => {
               if (on !== this.calendarSharing) { this.toggleCalendarSharing(on); }
@@ -2629,47 +2659,47 @@ struct Index {
         Divider().color('#E3ECE5')
         if (!this.calendarPendingClear) {
           Text(this.calendarLabel ? '所选日历 · ' + this.calendarLabel : '尚未选择系统日历')
-            .fontSize(14).fontColor('#17392D').width('100%')
+            .fontSize(14).fontColor(NativeTone.ink).width('100%')
           if (this.calendarNeedsReadPermission) {
             Button('授权读取华为日历', { type: ButtonType.Normal })
-              .backgroundColor('#21614E').enabled(!this.calendarBusy)
+              .backgroundColor(NativeTone.accent).enabled(!this.calendarBusy)
               .onClick(() => { this.authorizeCalendarReading(); })
             Text('授权后读取所选日历。共享到 Windows 由上方开关控制。')
-              .fontSize(12).fontColor('#526F60').width('100%')
+              .fontSize(12).fontColor(NativeTone.secondary).width('100%')
           }
           Button(this.calendarLabel ? '更换日历' : '授权并选择日历', { type: ButtonType.Normal })
-            .backgroundColor('#EAF1E9').fontColor('#21614E').enabled(!this.calendarBusy)
+            .backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent).enabled(!this.calendarBusy)
             .onClick(() => { this.chooseCalendars(); })
           ForEach(this.calendarChoices, (choice: CalendarSource, index: number) => {
             Button(choice.label, { type: ButtonType.Normal }).width('100%')
-              .fontColor(this.calendarChoice === index ? '#FFFFFF' : '#21614E')
-              .backgroundColor(this.calendarChoice === index ? '#21614E' : '#EAF1E9')
+              .fontColor(this.calendarChoice === index ? NativeTone.surface : NativeTone.accent)
+              .backgroundColor(this.calendarChoice === index ? NativeTone.accent : NativeTone.quiet)
               .enabled(!this.calendarBusy).onClick(() => { this.calendarChoice = index; })
           }, (choice: CalendarSource) => choice.type.toString() + ':' + choice.name)
           if (this.calendarChoices.length > 0) {
             Button(this.calendarSharing ? '更换已共享日历' : '使用所选日历', { type: ButtonType.Normal })
-              .backgroundColor('#21614E').enabled(!this.calendarBusy && this.calendarChoice >= 0)
+              .backgroundColor(NativeTone.accent).enabled(!this.calendarBusy && this.calendarChoice >= 0)
               .onClick(() => { this.selectCalendarSource(); })
           }
         }
         if (this.calendarDisplay || this.calendarSharing) {
-          Button(this.calendarRetry ? '重试读取与同步' : '立即刷新日程', { type: ButtonType.Normal }).backgroundColor('#21614E').enabled(!this.calendarBusy)
+          Button(this.calendarRetry ? '重试读取与同步' : '立即刷新日程', { type: ButtonType.Normal }).backgroundColor(NativeTone.accent).enabled(!this.calendarBusy)
             .onClick(() => { this.refreshCalendar(true); })
-          Text('日程读取范围').fontSize(15).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+          Text('日程读取范围').fontSize(15).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
           Row({ space: 8 }) {
-            Text('过去').fontSize(13).fontColor('#526F60')
+            Text('过去').fontSize(13).fontColor(NativeTone.secondary)
             TextInput({ text: this.calendarPastDays }).type(InputType.Number).width(58).height(36)
               .maxLength(3).accessibilityText('过去天数').onChange((value: string) => { this.calendarPastDays = value; })
-            Text('天').fontSize(13).fontColor('#526F60')
-            Text('未来').fontSize(13).fontColor('#526F60')
+            Text('天').fontSize(13).fontColor(NativeTone.secondary)
+            Text('未来').fontSize(13).fontColor(NativeTone.secondary)
             TextInput({ text: this.calendarFutureDays }).type(InputType.Number).width(58).height(36)
               .maxLength(3).accessibilityText('未来天数').onChange((value: string) => { this.calendarFutureDays = value; })
-            Text('天').fontSize(13).fontColor('#526F60')
+            Text('天').fontSize(13).fontColor(NativeTone.secondary)
           }.width('100%')
-          Button('保存范围并刷新', { type: ButtonType.Normal }).backgroundColor('#EAF1E9').fontColor('#21614E')
+          Button('保存范围并刷新', { type: ButtonType.Normal }).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
             .enabled(!this.calendarBusy).onClick(() => { this.saveCalendarRange(); })
           if (!this.calendarShare?.canExpand) {
-            Text('当前系统版本仅显示可读取的原始日程记录。').fontSize(12).fontColor('#526F60').width('100%')
+            Text('当前系统版本仅显示可读取的原始日程记录。').fontSize(12).fontColor(NativeTone.secondary).width('100%')
           }
         }
         if (this.calendarConfirmClear) {
@@ -2677,7 +2707,7 @@ struct Index {
           Row({ space: 8 }) {
             Button('确认停用并清除', { type: ButtonType.Normal }).backgroundColor('#A23F32')
               .enabled(!this.calendarBusy).onClick(() => { this.stopCalendarSharing(); })
-            Button('取消', { type: ButtonType.Normal }).backgroundColor('#EAF1E9').fontColor('#21614E')
+            Button('取消', { type: ButtonType.Normal }).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
               .onClick(() => { this.calendarConfirmClear = false; })
           }
         }
@@ -2689,7 +2719,7 @@ struct Index {
         if (this.calendarNotice) {
           Text(this.calendarNotice).fontSize(13).fontColor('#365549').width('100%')
         }
-      }.width('100%').padding(15).backgroundColor('#FFFFFF').borderRadius(15).alignItems(HorizontalAlign.Start)
+      }.width('100%').padding(15).backgroundColor(NativeTone.surface).borderRadius(15).alignItems(HorizontalAlign.Start)
     }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
@@ -2727,25 +2757,25 @@ struct Index {
   @Builder
   private recentlyDeletedPage() {
     Column({ space: 9 }) {
-      Text('仅显示在此设备删除的待办，保留 7 天。').fontSize(13).fontColor('#526F60').width('100%')
+      Text('仅显示在此设备删除的待办，保留 7 天。').fontSize(13).fontColor(NativeTone.secondary).width('100%')
       if (this.deletedError) { Text(this.deletedError).fontSize(12).fontColor('#9A3C2A').width('100%') }
       if (!this.deletedTasks.length) {
-        Text('没有最近删除的待办').fontSize(15).fontColor('#526F60').margin({ top: 18 }).width('100%')
+        Text('没有最近删除的待办').fontSize(15).fontColor(NativeTone.secondary).margin({ top: 18 }).width('100%')
       } else {
         List({ space: 8 }) {
           ForEach(this.deletedTasks, (entry: DeletedTask) => {
             ListItem() {
               Row({ space: 8 }) {
                 Column({ space: 4 }) {
-                  Text(entry.task.title).fontSize(16).fontColor('#17392D').maxLines(2)
+                  Text(entry.task.title).fontSize(16).fontColor(NativeTone.ink).maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-                  Text(this.deletedLabel(entry.deletedAt)).fontSize(12).fontColor('#526F60').width('100%')
+                  Text(this.deletedLabel(entry.deletedAt)).fontSize(12).fontColor(NativeTone.secondary).width('100%')
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                Button('恢复', { type: ButtonType.Normal }).height(36).fontSize(13).fontColor('#21614E')
-                  .backgroundColor('#EAF1E9').enabled(!this.busy)
+                Button('恢复', { type: ButtonType.Normal }).height(36).fontSize(13).fontColor(NativeTone.accent)
+                  .backgroundColor(NativeTone.quiet).enabled(!this.busy)
                   .accessibilityText('恢复待办 ' + entry.task.title)
                   .onClick(() => { this.restoreRecentTask(entry.task.id); })
-              }.width('100%').padding(12).borderRadius(12).backgroundColor('#FFFFFF')
+              }.width('100%').padding(12).borderRadius(12).backgroundColor(NativeTone.surface)
             }
           }, (entry: DeletedTask) => entry.task.id)
         }.width('100%').layoutWeight(1)
@@ -2775,39 +2805,39 @@ struct Index {
       Column({ space: 12 }) {
         Column({ space: 10 }) {
           Text(this.syncStatusHeading()).fontSize(22).fontWeight(FontWeight.Bold)
-            .fontColor(this.lastSyncProblem && !this.syncNowRunning ? '#8E4338' : '#17392D').width('100%')
+            .fontColor(this.lastSyncProblem && !this.syncNowRunning ? '#8E4338' : NativeTone.ink).width('100%')
           if (this.syncAuthRequired) {
-            Text('本机待办已保留，登录后继续同步。').fontSize(13).fontColor('#526F60').width('100%')
+            Text('本机待办已保留，登录后继续同步。').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           } else if (this.lastSyncProblem && !this.syncNowRunning) {
-            Text('本机待办可继续使用，应用会自动重试。').fontSize(13).fontColor('#526F60').width('100%')
+            Text('本机待办可继续使用，应用会自动重试。').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           }
           Text('上次成功同步 · ' + (this.localTimeLabel(this.lastSyncAt) || '暂无记录'))
-            .fontSize(13).fontColor('#526F60').width('100%')
+            .fontSize(13).fontColor(NativeTone.secondary).width('100%')
           Button(this.syncAuthRequired ? '重新登录' : '立即同步', { type: ButtonType.Normal })
-            .width('100%').height(42).borderRadius(10).backgroundColor('#21614E')
+            .width('100%').height(42).borderRadius(10).backgroundColor(NativeTone.accent)
             .enabled(!this.syncNowRunning && !this.busy).onClick(() => { this.syncFromSettings(); });
-        }.width('100%').padding(16).borderRadius(12).backgroundColor('#FFFFFF')
+        }.width('100%').padding(16).borderRadius(12).backgroundColor(NativeTone.surface)
         Row({ space: 14 }) {
-          this.syncCount('待上传', Math.max(0, this.pending - this.failed), '#17392D')
-          this.syncCount('上传失败', this.failed, this.failed > 0 ? '#8E4338' : '#17392D')
+          this.syncCount('待上传', Math.max(0, this.pending - this.failed), NativeTone.ink)
+          this.syncCount('上传失败', this.failed, this.failed > 0 ? '#8E4338' : NativeTone.ink)
         }.width('100%')
         if (this.failed > 0) {
           Column({ space: 10 }) {
-            Text('待处理的待办').fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+            Text('待处理的待办').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
             this.syncFailureRows()
-          }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+          }.width('100%').padding(14).borderRadius(12).backgroundColor(NativeTone.surface)
         }
         if (this.lastSyncDiagnostic && !this.syncAuthRequired) {
           Column({ space: 4 }) {
             Button({ type: ButtonType.Normal }) {
               Row() {
-                Text('诊断详情').fontSize(13).fontColor('#526F60').layoutWeight(1)
-                Text(this.showSyncDiagnostic ? '收起' : '展开').fontSize(12).fontColor('#21614E')
+                Text('诊断详情').fontSize(13).fontColor(NativeTone.secondary).layoutWeight(1)
+                Text(this.showSyncDiagnostic ? '收起' : '展开').fontSize(12).fontColor(NativeTone.accent)
               }.width('100%')
             }.width('100%').padding(8).backgroundColor('#F2F5F2')
               .onClick(() => { this.showSyncDiagnostic = !this.showSyncDiagnostic; })
             if (this.showSyncDiagnostic) {
-              Text('错误代码 · ' + this.lastSyncDiagnostic).fontSize(12).fontColor('#526F60').width('100%').padding(8)
+              Text('错误代码 · ' + this.lastSyncDiagnostic).fontSize(12).fontColor(NativeTone.secondary).width('100%').padding(8)
             }
           }.width('100%')
         }
@@ -2819,7 +2849,7 @@ struct Index {
   private syncCount(label: string, count: number, color: string) {
     Column({ space: 4 }) {
       Text(count.toString() + ' 项').fontSize(20).fontWeight(FontWeight.Medium).fontColor(color)
-      Text(label).fontSize(12).fontColor('#526F60')
+      Text(label).fontSize(12).fontColor(NativeTone.secondary)
     }.layoutWeight(1).alignItems(HorizontalAlign.Start).padding(13).borderRadius(10).backgroundColor('#EAF1EC')
   }
 
@@ -2849,11 +2879,11 @@ struct Index {
       if (this.signedIn && !this.syncAuthRequired) {
         Text(this.username).fontSize(21).fontWeight(FontWeight.Medium).width('100%')
         Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-          .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.disconnect(); })
+          .backgroundColor(NativeTone.accent).enabled(!this.busy).onClick(() => { this.disconnect(); })
       } else {
         Text(this.syncAuthRequired ? '重新连接云端' : '登录随身待办')
           .fontSize(22).fontWeight(FontWeight.Medium).width('100%')
-        Text('使用 Windows 上的同一个账号').fontSize(13).fontColor('#526F60').width('100%')
+        Text('使用 Windows 上的同一个账号').fontSize(13).fontColor(NativeTone.secondary).width('100%')
         TextInput({ placeholder: '用户名', text: this.username }).maxLength(32).height(44)
           .enabled(!this.busy && !this.syncAuthRequired).onChange((text: string) => { this.username = text; })
         TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password).maxLength(128).height(44)
@@ -2863,18 +2893,18 @@ struct Index {
           Text(this.message).fontSize(13).fontColor('#9A3C2A').width('100%')
         }
         Button('登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-          .backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.connect(false); })
+          .backgroundColor(NativeTone.accent).enabled(!this.busy).onClick(() => { this.connect(false); })
         if (this.syncAuthRequired) {
           Button('退出登录', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .enabled(!this.busy).onClick(() => { this.disconnect(); })
         } else {
           Button('注册账号', { type: ButtonType.Normal }).borderRadius(10).width('100%')
-            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .enabled(!this.busy).onClick(() => { this.connect(true); })
         }
       }
-    }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
+    }.width('100%').padding(16).backgroundColor(NativeTone.surface).borderRadius(15)
   }
 
   private monthDays(): SelectOption[] {
@@ -3003,42 +3033,42 @@ struct Index {
         Text(this.focusTaskId === task.id ?
           ((this.focusMode === 'rest' ? '休息 · ' : '专注 · ') + this.focusTime()) :
           ('专注 ' + this.configuredFocusMinutes.toString() + ' 分钟'))
-          .fontSize(14).fontColor('#17392D').layoutWeight(1)
+          .fontSize(14).fontColor(NativeTone.ink).layoutWeight(1)
         if (!this.focusTaskId || this.focusTaskId === task.id || this.focusStatus === 'idle') {
           Button(this.focusTaskId !== task.id || this.focusStatus === 'idle' ? '开始' :
             this.focusStatus === 'running' ? '暂停' : '继续',
-            { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor('#21614E')
+            { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor(NativeTone.accent)
             .onClick(() => { this.toggleFocus(task.id); })
         }
         if (this.focusTaskId) {
           Button(this.focusTaskId === task.id ? '重置' : '结束旧计时', { type: ButtonType.Normal })
-            .height(32).fontSize(12).fontColor('#21614E').backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+            .height(32).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.surface).onClick(() => { this.resetFocus(); })
         }
       }.width('100%')
       if (this.focusStatus === 'idle') {
         Row({ space: 6 }) {
-          Text('专注').fontSize(11).fontColor('#526F60')
+          Text('专注').fontSize(11).fontColor(NativeTone.secondary)
           TextInput({ text: this.focusMinutesInput }).type(InputType.Number).maxLength(3).height(32).layoutWeight(1)
             .accessibilityText('专注分钟数').onChange((value: string) => { this.focusMinutesInput = value; })
-          Text('休息').fontSize(11).fontColor('#526F60')
+          Text('休息').fontSize(11).fontColor(NativeTone.secondary)
           TextInput({ text: this.restMinutesInput }).type(InputType.Number).maxLength(3).height(32).layoutWeight(1)
             .accessibilityText('休息分钟数').onChange((value: string) => { this.restMinutesInput = value; })
-          Button('保存分钟', { type: ButtonType.Normal }).height(32).fontSize(11).fontColor('#21614E')
-            .backgroundColor('#FFFFFF').onClick(() => { this.saveFocusDurations(); })
+          Button('保存分钟', { type: ButtonType.Normal }).height(32).fontSize(11).fontColor(NativeTone.accent)
+            .backgroundColor(NativeTone.surface).onClick(() => { this.saveFocusDurations(); })
         }.width('100%')
       }
       if (this.focusError) { Text(this.focusError).fontSize(11).fontColor('#9A3C2A').width('100%') }
-    }.width('100%').padding(10).borderRadius(10).backgroundColor('#EAF1E9')
+    }.width('100%').padding(10).borderRadius(10).backgroundColor(NativeTone.quiet)
   }
 
   @Builder
   private focusScreen(task: Todo) {
     Row({ space: 8 }) {
-      Text('专注计时').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+      Text('专注计时').fontSize(27).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
       Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(9)
-        .backgroundColor('#EAF1E9').fontColor('#21614E').onClick(() => { this.focusPanelTask = null; })
+        .backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent).onClick(() => { this.focusPanelTask = null; })
     }.width('100%')
-    Text(task.title).fontSize(16).fontColor('#17392D').width('100%')
+    Text(task.title).fontSize(16).fontColor(NativeTone.ink).width('100%')
     this.focusPanel(task)
   }
 
@@ -3046,37 +3076,37 @@ struct Index {
   private editor() {
     Row({ space: 8 }) {
       Text(this.editorCopy ? '复制为新待办' : this.original ? '编辑待办' : '新待办').fontSize(27).fontWeight(FontWeight.Bold)
-        .fontColor('#17392D').layoutWeight(1)
+        .fontColor(NativeTone.ink).layoutWeight(1)
       if (!this.original) {
-        Button('智能整理', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+        Button('智能整理', { type: ButtonType.Normal }).borderRadius(9).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
           .enabled(!this.busy).onClick(() => { this.smartOpen = true; })
       }
-      Button('取消', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+      Button('取消', { type: ButtonType.Normal }).borderRadius(9).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
         .enabled(!this.busy).onClick(() => { this.editorOpen = false; })
     }.width('100%')
     Scroll() {
       Column({ space: 12 }) {
         if (this.editorCopy) {
-          Text('只复制内容和归类，不复制完成状态、重复设置或提醒。').fontSize(12).fontColor('#526F60').width('100%')
+          Text('只复制内容和归类，不复制完成状态、重复设置或提醒。').fontSize(12).fontColor(NativeTone.secondary).width('100%')
         }
-        Text('标题').fontSize(13).fontColor('#526F60').width('100%')
+        Text('标题').fontSize(13).fontColor(NativeTone.secondary).width('100%')
         TextInput({ placeholder: '写下要做的事', text: this.editorTitle }).id('repair-title').maxLength(160).height(46)
           .onChange((value: string) => { this.editorTitle = value; })
-        Text('备注').fontSize(13).fontColor('#526F60').width('100%')
+        Text('备注').fontSize(13).fontColor(NativeTone.secondary).width('100%')
         TextArea({ placeholder: '补充细节', text: this.editorNotes }).id('repair-notes').maxLength(1000).height(90)
           .onChange((value: string) => { this.editorNotes = value; })
         if (this.tagsSupport) {
-          Text('标签（可多个，逗号分隔）').fontSize(13).fontColor('#526F60').width('100%')
+          Text('标签（可多个，逗号分隔）').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           TextInput({ placeholder: '如：工作，学习，重要', text: this.editorTags }).maxLength(167).height(42)
             .onChange((value: string) => { this.editorTags = value; })
         }
         if (this.listSupport) {
-          Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
+          Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           Row({ space: 5 }) {
             ForEach(this.repeatWorkdaysSupport ? ['不重复', '每天', '每周', '每月', '工作日'] : ['不重复', '每天', '每周', '每月'], (label: string, index: number) => {
               Button(label, { type: ButtonType.Normal }).id(index === 0 ? 'repair-repeat' : 'repeat-' + index).height(34).layoutWeight(1).fontSize(12)
-                .backgroundColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? '#21614E' : '#EAF1E9')
-                .fontColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? '#FFFFFF' : '#21614E')
+                .backgroundColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? NativeTone.accent : NativeTone.quiet)
+                .fontColor(this.editorRepeat === this.repeatAt(index) && this.editorWorkdays === (index === 4) ? NativeTone.surface : NativeTone.accent)
                 .onClick(() => {
                   if (this.editorRepeat !== 'monthly' && index === 3) { this.editorMonthAnchor = fromDateKey(this.editorDate || this.today).getDate(); }
                   this.editorRepeat = this.repeatAt(index);
@@ -3087,18 +3117,18 @@ struct Index {
             }, (label: string) => label)
           }.width('100%')
           if (this.editorRepeat === 'weekly') {
-            Text('指定星期 · 首次到期 ' + (this.editorDate || this.today)).fontSize(12).fontColor('#526F60').width('100%')
+            Text('指定星期 · 首次到期 ' + (this.editorDate || this.today)).fontSize(12).fontColor(NativeTone.secondary).width('100%')
             Row({ space: 4 }) {
               ForEach([1, 2, 3, 4, 5, 6, 0], (weekday: number) => {
                 Button('日一二三四五六'.charAt(weekday), { type: ButtonType.Normal }).height(32).layoutWeight(1).fontSize(12)
-                  .fontColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? '#FFFFFF' : '#21614E')
-                  .backgroundColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? '#21614E' : '#EAF1E9')
+                  .fontColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? NativeTone.surface : NativeTone.accent)
+                  .backgroundColor(fromDateKey(this.editorDate || this.today).getDay() === weekday ? NativeTone.accent : NativeTone.quiet)
                   .onClick(() => { this.editorDate = nextRepeatWeekday(this.editorDate || this.today, weekday); })
               }, (weekday: number) => weekday.toString())
             }.width('100%')
           } else if (this.editorRepeat === 'monthly') {
             Row({ space: 8 }) {
-              Text('指定每月日期').layoutWeight(1).fontSize(12).fontColor('#526F60')
+              Text('指定每月日期').layoutWeight(1).fontSize(12).fontColor(NativeTone.secondary)
               Select(this.monthDays()).selected(this.editorMonthAnchor - 1)
                 .value(this.editorMonthAnchor.toString() + ' 日')
                 .onSelect((index: number) => {
@@ -3108,30 +3138,30 @@ struct Index {
                   this.editorDate = nextRepeatMonthDay(base, index + 1, old !== index + 1 && this.original?.repeat === 'monthly' && this.original?.dueDate === base);
                 })
             }.width('100%')
-            Text('首次到期 ' + (this.editorDate || this.today) + ' · 短月取月底').fontSize(12).fontColor('#526F60').width('100%')
+            Text('首次到期 ' + (this.editorDate || this.today) + ' · 短月取月底').fontSize(12).fontColor(NativeTone.secondary).width('100%')
           } else if (this.editorWorkdays) {
-            Text('每周一至周五；不按法定节假日调休。').fontSize(12).fontColor('#526F60').width('100%')
+            Text('每周一至周五；不按法定节假日调休。').fontSize(12).fontColor(NativeTone.secondary).width('100%')
           }
         }
-        Text('优先级').fontSize(13).fontColor('#526F60').width('100%')
+        Text('优先级').fontSize(13).fontColor(NativeTone.secondary).width('100%')
         Row({ space: 7 }) {
           ForEach(['普通', '重要', '紧急'], (label: string, index: number) => {
             Button(label, { type: ButtonType.Normal }).id(index === 0 ? 'repair-priority' : 'priority-' + index).layoutWeight(1).height(38).borderRadius(9)
-              .fontColor(this.editorPriority === index ? '#FFFFFF' : '#21614E')
-              .backgroundColor(this.editorPriority === index ? '#21614E' : '#EAF1E9')
+              .fontColor(this.editorPriority === index ? NativeTone.surface : NativeTone.accent)
+              .backgroundColor(this.editorPriority === index ? NativeTone.accent : NativeTone.quiet)
               .onClick(() => { this.editorPriority = index; })
           }, (label: string) => label)
         }.width('100%')
         Row({ space: 8 }) {
-          Text('到期日期').fontSize(13).fontColor('#526F60').layoutWeight(1)
+          Text('到期日期').fontSize(13).fontColor(NativeTone.secondary).layoutWeight(1)
           Button(this.editorDate || '选择日期', { type: ButtonType.Normal }).id('repair-dueDate').height(36).borderRadius(9)
-            .fontColor('#21614E').backgroundColor('#EAF1E9')
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .onClick(() => {
               if (!this.showDatePicker && !this.editorDate) { this.editorDate = this.today; }
               this.showDatePicker = !this.showDatePicker;
             })
           if (this.editorDate) {
-            Button('清除', { type: ButtonType.Normal }).fontColor('#526F60').backgroundColor('#FFFFFF')
+            Button('清除', { type: ButtonType.Normal }).fontColor(NativeTone.secondary).backgroundColor(NativeTone.surface)
               .onClick(() => { this.editorDate = ''; this.editorReminder = ''; this.showDatePicker = false; this.pickerReminder = false; })
           }
         }.width('100%')
@@ -3141,30 +3171,30 @@ struct Index {
         }
         if (!this.original?.completedAt) {
           Row({ space: 8 }) {
-            Text('到点提醒').layoutWeight(1).fontSize(13).fontColor('#526F60')
+            Text('到点提醒').layoutWeight(1).fontSize(13).fontColor(NativeTone.secondary)
             Button(this.editorReminder || '不提醒', { type: ButtonType.Normal }).height(36)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!!this.editorDate && !this.busy)
+              .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!!this.editorDate && !this.busy)
               .onClick(() => {
                 this.showDatePicker = false;
                 this.pickerReminder = !this.pickerReminder;
               })
             if (this.editorReminder) {
-              Button('取消提醒', { type: ButtonType.Normal }).fontSize(12).backgroundColor('#FFFFFF')
-                .fontColor('#526F60').onClick(() => { this.editorReminder = ''; this.pickerReminder = false; })
+              Button('取消提醒', { type: ButtonType.Normal }).fontSize(12).backgroundColor(NativeTone.surface)
+                .fontColor(NativeTone.secondary).onClick(() => { this.editorReminder = ''; this.pickerReminder = false; })
             }
           }.width('100%')
           Text(this.editorDate ? '仅这台手机提醒一次，经系统日历发出。' : '先选择到期日期，再设置提醒时间。')
-            .fontColor('#526F60').fontSize(12).width('100%')
+            .fontColor(NativeTone.secondary).fontSize(12).width('100%')
           if (this.original && this.editorReminder && this.editorDate === this.original.dueDate) {
             Row({ space: 6 }) {
               ForEach(['10 分钟后', '1 小时后', '今晚 21:00'], (label: string, index: number) => {
                 Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(35).fontSize(11)
-                  .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                  .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
                   .onClick(() => { this.snoozeReminder(index); })
               }, (label: string) => label)
             }.width('100%')
             if (this.snoozeMessage) {
-              Text(this.snoozeMessage).fontSize(12).fontColor('#526F60').width('100%')
+              Text(this.snoozeMessage).fontSize(12).fontColor(NativeTone.secondary).width('100%')
             }
           }
           if (this.pickerReminder) {
@@ -3174,7 +3204,7 @@ struct Index {
                 this.editorReminder = (value.hour ?? 9).toString().padStart(2, '0') + ':' +
                   (value.minute ?? 0).toString().padStart(2, '0');
               })
-            Button('确认时间', { type: ButtonType.Normal }).height(36).backgroundColor('#21614E')
+            Button('确认时间', { type: ButtonType.Normal }).height(36).backgroundColor(NativeTone.accent)
               .onClick(() => {
                 if (!this.editorReminder) { this.editorReminder = '09:00'; }
                 this.pickerReminder = false;
@@ -3184,18 +3214,18 @@ struct Index {
         if (this.editorError) {
           Text(this.editorError).fontSize(13).fontColor('#9A3C2A').width('100%')
         }
-      }.width('100%').padding(16).borderRadius(15).backgroundColor('#FFFFFF')
+      }.width('100%').padding(16).borderRadius(15).backgroundColor(NativeTone.surface)
     }.width('100%').layoutWeight(1).align(Alignment.Top)
     Button('保存待办', { type: ButtonType.Normal }).width('100%').height(46)
-      .borderRadius(12).backgroundColor('#21614E').enabled(!this.busy).onClick(() => { this.saveTask(); })
+      .borderRadius(12).backgroundColor(NativeTone.accent).enabled(!this.busy).onClick(() => { this.saveTask(); })
   }
 
   @Builder
   private quickEntry() {
-    Column({ space: 7 }) {
-      Row({ space: 7 }) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
         TextInput({ placeholder: '输入待办，回车保存', text: this.quickTitle }).id('quick-task-title')
-          .layoutWeight(1).height(43).maxLength(160).defaultFocus(true).enterKeyType(EnterKeyType.Done)
+          .layoutWeight(1).height(42).borderRadius(20).backgroundColor(NativeTone.quiet).fontSize(14).maxLength(160).defaultFocus(true).enterKeyType(EnterKeyType.Done)
           .onChange((value: string) => { this.quickTitle = value; })
           .onSubmit(() => { this.saveQuick(); })
           .onAppear(() => {
@@ -3204,41 +3234,47 @@ struct Index {
             }, 0);
           })
         Button('从模板', { type: ButtonType.Normal }).height(42).fontSize(13).borderRadius(10)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
           .accessibilityText('从模板添加待办').onClick(() => { this.openTaskTemplates(); })
-        Button('保存', { type: ButtonType.Normal }).height(42).borderRadius(10).backgroundColor('#21614E')
+        Button('保存', { type: ButtonType.Normal }).height(42).borderRadius(10).backgroundColor(NativeTone.accent)
           .enabled(this.quickTitle.trim().length > 0).onClick(() => { this.saveQuick(); })
       }.width('100%')
       Row({ space: 8 }) {
         Text(this.newTaskDate() ? '到期 ' + dayTitle(this.newTaskDate() ?? this.today) : '不设到期日')
-          .fontSize(12).fontColor('#526F60').layoutWeight(1)
+          .fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
         if (this.newTaskList()) {
-          Text(this.listName(this.newTaskList())).fontSize(12).fontColor('#526F60').maxLines(1)
+          Text(this.listName(this.newTaskList())).fontSize(12).fontColor(NativeTone.secondary).maxLines(1)
         }
         Button('更多', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.expandQuick(); })
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => { this.expandQuick(); })
         Button('智能整理', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.smartOpen = true; })
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => { this.smartOpen = true; })
         Button('关闭', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
-          .fontColor('#526F60').backgroundColor('#FFFFFF').onClick(() => { this.quickOpen = false; })
+          .fontColor(NativeTone.secondary).backgroundColor(NativeTone.surface).onClick(() => { this.quickOpen = false; })
       }.width('100%')
       if (this.quickError) {
         Text(this.quickError).fontSize(12).fontColor('#9A3C2A').width('100%')
       }
-    }.width('100%').padding(9).borderRadius(14).backgroundColor('#FFFFFF')
+    }.width('100%').padding(8).borderRadius(16).backgroundColor(NativeTone.surface)
   }
 
   @Builder
   private navigation() {
-    Row({ space: 8 }) {
+    Row({ space: 3 }) {
       ForEach(['清单', '日历', '浏览'], (label: string) => {
-        Button(label, { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(11)
-          .fontColor(this.page === label ? '#174F3F' : '#526F60')
-          .fontWeight(this.page === label ? FontWeight.Bold : FontWeight.Regular)
-          .backgroundColor(this.page === label ? '#DDEAE0' : '#FFFFFF')
+        Button({ type: ButtonType.Normal }) {
+          Column({ space: 1 }) {
+            this.lineIcon(label === '清单' ? 'list' : label === '日历' ? 'calendar' : 'browse',
+              this.page === label ? NativeTone.accent : NativeTone.secondary)
+            Text(label).fontSize(12).fontWeight(this.page === label ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(this.page === label ? NativeTone.accent : NativeTone.secondary)
+          }.width('100%').justifyContent(FlexAlign.Center)
+        }.layoutWeight(1).height(44).borderRadius(13).padding(0)
+          .backgroundColor(this.page === label ? NativeTone.selected : Color.Transparent)
+          .accessibilityText(label + (this.page === label ? '，当前页面' : ''))
           .onClick(() => { this.changePage(label); })
       }, (label: string) => label)
-    }.width('100%').padding(5).backgroundColor('#FFFFFF').borderRadius(14)
+    }.width('100%').padding(4).backgroundColor(NativeTone.surface).borderRadius(17)
   }
 
   onBackPress(): boolean {
@@ -3350,19 +3386,19 @@ struct Index {
   @Builder
   private journalScreen() {
     Row({ space: 8 }) {
-      Text('随记').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
-      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+      Text('随记').fontSize(27).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
+      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
         .onClick(() => { this.closeJournal(); })
     }.width('100%')
     if (this.journalAvailable) {
       TextArea({ placeholder: '随手写点什么…', text: this.journalText }).width('100%').layoutWeight(1)
-        .maxLength(50000).padding(14).backgroundColor('#FFFFFF').borderRadius(12)
+        .maxLength(50000).padding(14).backgroundColor(NativeTone.surface).borderRadius(12)
         .onChange((value: string) => { this.scheduleJournalSave(value); })
     }
     Row({ space: 8 }) {
-      Text(this.journalStatus).fontSize(12).fontColor('#526F60').layoutWeight(1)
+      Text(this.journalStatus).fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
       if (this.journalAvailable && this.journalStatus.startsWith('保存失败')) {
-        Button('重试保存', { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor('#21614E')
+        Button('重试保存', { type: ButtonType.Normal }).height(32).fontSize(12).backgroundColor(NativeTone.accent)
           .onClick(() => { this.flushJournal(); })
       }
     }.width('100%')
@@ -3475,8 +3511,8 @@ struct Index {
   @Builder
   private bulkReschedulePage() {
     Row({ space: 8 }) {
-      Text('批量操作').fontSize(26).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
-      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
+      Text('批量操作').fontSize(26).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
+      Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent)
         .enabled(!this.busy).onClick(() => {
           if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; this.bulkError = ''; }
           else { this.closeBulkReschedule(); }
@@ -3487,18 +3523,18 @@ struct Index {
         Text('确认' + this.bulkActionLabel() + ' ' + this.bulkConfirmed.length.toString() + ' 项待办' +
           (this.bulkMode === 'move' ? '至「' + this.listName(this.bulkTargetList) + '」' :
           this.bulkMode === 'date' ? '至 ' + (this.bulkDate ? dayTitle(this.bulkDate) : '无到期日') : '') + '？')
-          .fontSize(18).fontColor('#17392D').width('100%')
+          .fontSize(18).fontColor(NativeTone.ink).width('100%')
         Text(this.bulkMode === 'complete' ? '完成重复待办会按原规则生成下一次任务。' :
           this.bulkMode === 'date' && !this.bulkDate ? '清除日期后涉及的重复任务将停止重复，提醒也会取消。' : '先保存在本地，再按原同步队列上传。')
-          .fontSize(13).fontColor('#526F60').width('100%')
-      }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+          .fontSize(13).fontColor(NativeTone.secondary).width('100%')
+      }.width('100%').padding(14).borderRadius(12).backgroundColor(NativeTone.surface)
       Blank().layoutWeight(1)
     } else {
       Row({ space: 6 }) {
         ForEach(['date', 'move', 'complete'], (mode: string) => {
           Button(mode === 'date' ? '改期' : mode === 'move' ? '移动' : '完成', { type: ButtonType.Normal })
-            .layoutWeight(1).height(35).fontColor(this.bulkMode === mode ? '#FFFFFF' : '#21614E')
-            .backgroundColor(this.bulkMode === mode ? '#21614E' : '#EAF1E9')
+            .layoutWeight(1).height(35).fontColor(this.bulkMode === mode ? NativeTone.surface : NativeTone.accent)
+            .backgroundColor(this.bulkMode === mode ? NativeTone.accent : NativeTone.quiet)
             .enabled(mode !== 'move' || this.listSupport)
             .onClick(() => { this.bulkMode = mode; this.bulkIds = []; this.bulkError = ''; })
         }, (mode: string) => mode)
@@ -3508,44 +3544,44 @@ struct Index {
           Select(this.bulkListOptions()).selected(Math.max(0, this.lists.findIndex((list: TodoList) => list.id === this.bulkTargetList)))
             .value(this.bulkTargetList ? this.listName(this.bulkTargetList) : '选择目标清单')
             .onSelect((index: number) => { this.bulkTargetList = this.lists[index]?.id ?? ''; this.bulkIds = []; })
-        } else { Text('请先创建目标清单').fontSize(13).fontColor('#526F60') }
+        } else { Text('请先创建目标清单').fontSize(13).fontColor(NativeTone.secondary) }
       }
       if (this.bulkMode === 'date') {
         Row({ space: 8 }) {
           ForEach(['今天', '明天', '下周一', '清除日期'], (label: string, index: number) => {
             Button(label, { type: ButtonType.Normal }).height(36).fontSize(13)
-              .fontColor(this.bulkDayChoice === index ? '#FFFFFF' : '#21614E')
-              .backgroundColor(this.bulkDayChoice === index ? '#21614E' : '#EAF1E9')
+              .fontColor(this.bulkDayChoice === index ? NativeTone.surface : NativeTone.accent)
+              .backgroundColor(this.bulkDayChoice === index ? NativeTone.accent : NativeTone.quiet)
               .onClick(() => { this.setBulkDay(index); })
           }, (label: string) => label)
         }.width('100%')
       }
       Row({ space: 8 }) {
-        Button('全选当前结果', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+        Button('全选当前结果', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
           .onClick(() => { this.bulkIds = Array.from(new Set<string>(this.bulkIds.concat(this.bulkRows().filter((task: Todo) => this.bulkEligible(task)).map((task: Todo) => task.id)))); })
-        Button('清空选择', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.bulkIds = []; })
+        Button('清空选择', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => { this.bulkIds = []; })
       }.width('100%')
-      TextInput({ placeholder: '搜索待办', text: this.bulkQuery }).height(41).backgroundColor('#FFFFFF')
+      TextInput({ placeholder: '搜索待办', text: this.bulkQuery }).height(41).backgroundColor(NativeTone.surface)
         .onChange((value: string) => { this.bulkQuery = value; })
       if (this.bulkRows().length === 0) {
-        Text('没有符合条件的待办').fontSize(13).fontColor('#526F60').padding(10)
+        Text('没有符合条件的待办').fontSize(13).fontColor(NativeTone.secondary).padding(10)
       }
       List({ space: 6 }) {
         Repeat<Todo>(this.bulkRows()).each((entry: RepeatItem<Todo>) => {
           ListItem() {
             Row({ space: 8 }) {
               Checkbox({ name: 'bulk:' + entry.item.id }).select(this.bulkIds.includes(entry.item.id))
-                .enabled(this.bulkEligible(entry.item)).selectedColor('#21614E')
+                .enabled(this.bulkEligible(entry.item)).selectedColor(NativeTone.accent)
                 .accessibilityText('选择 ' + entry.item.title)
                 .onChange((checked: boolean) => { this.toggleBulkTask(entry.item.id, checked); })
               Column({ space: 4 }) {
-                Text(entry.item.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(2)
+                Text(entry.item.title).fontSize(15).fontColor(NativeTone.ink).width('100%').maxLines(2)
                 Text(!this.bulkEligible(entry.item) ? '无需操作' : entry.item.dueDate ? dueLabel(entry.item, this.today) : '无截止日期')
-                  .fontSize(12).fontColor('#526F60').width('100%')
+                  .fontSize(12).fontColor(NativeTone.secondary).width('100%')
               }.layoutWeight(1).onClick(() => {
                 if (this.bulkEligible(entry.item)) { this.toggleBulkTask(entry.item.id, !this.bulkIds.includes(entry.item.id)); }
               })
-            }.width('100%').padding(8).borderRadius(10).backgroundColor('#FFFFFF')
+            }.width('100%').padding(8).borderRadius(10).backgroundColor(NativeTone.surface)
           }
         }).key((task: Todo) => task.id + ':' + task.updatedAt).virtualScroll()
       }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
@@ -3553,7 +3589,7 @@ struct Index {
     if (this.bulkError) { Text(this.bulkError).fontSize(13).fontColor('#9A3C2A').width('100%') }
     Button(this.bulkConfirmed.length > 0 ? '确认' + this.bulkActionLabel() + ' ' + this.bulkConfirmed.length.toString() + ' 项' :
       '下一步 · 已选 ' + this.bulkCount().toString() + ' 项', { type: ButtonType.Normal })
-      .width('100%').height(44).borderRadius(10).backgroundColor('#21614E')
+      .width('100%').height(44).borderRadius(10).backgroundColor(NativeTone.accent)
       .enabled(!this.busy && (this.bulkConfirmed.length > 0 || this.bulkCount() > 0)).onClick(() => {
         if (this.bulkConfirmed.length > 0) { this.saveBulkReschedule(); }
         else { this.prepareBulkReschedule(); }
@@ -3617,54 +3653,54 @@ struct Index {
   private backupPanel() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Button('导出备份').layoutWeight(1).backgroundColor('#21614E').enabled(!this.busy)
+        Button('导出备份').layoutWeight(1).backgroundColor(NativeTone.accent).enabled(!this.busy)
           .onClick(() => { this.pickBackup(true); })
-        Button('选择备份文件').layoutWeight(1).fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+        Button('选择备份文件').layoutWeight(1).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
           .onClick(() => { this.pickBackup(false); })
       }.width('100%')
       if (this.backupPlan) {
         Text('新增 ' + this.backupPlan.lists.length.toString() + ' 个清单、' +
-          this.backupPlan.tasks.length.toString() + ' 条待办').fontSize(16).fontColor('#17392D').width('100%')
+          this.backupPlan.tasks.length.toString() + ' 条待办').fontSize(16).fontColor(NativeTone.ink).width('100%')
         Text('跳过重复 ' + this.backupPlan.duplicates.toString() + ' 条，保留当前冲突 ' +
-          this.backupPlan.conflicts.length.toString() + ' 条').fontSize(13).fontColor('#526F60').width('100%')
+          this.backupPlan.conflicts.length.toString() + ' 条').fontSize(13).fontColor(NativeTone.secondary).width('100%')
         if (this.backupPlan.conflicts.length) {
           Text('冲突示例：' + this.backupPlan.conflicts.slice(0, 5).join('、'))
             .fontSize(13).fontColor('#773D2D').width('100%')
         }
-        Button('确认并记录恢复结果').width('100%').backgroundColor('#21614E').enabled(!this.busy)
+        Button('确认并记录恢复结果').width('100%').backgroundColor(NativeTone.accent).enabled(!this.busy)
           .onClick(() => { this.confirmBackup(); })
       }
       if (this.backupMessage) {
-        Text(this.backupMessage).fontSize(13).fontColor('#526F60').width('100%')
+        Text(this.backupMessage).fontSize(13).fontColor(NativeTone.secondary).width('100%')
       }
       if (!this.backupPlan && this.backupBatches.length) {
-        Text('恢复历史').fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        Text('恢复历史').fontSize(17).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
         Scroll() {
           Row({ space: 6 }) {
             ForEach(this.backupBatches, (batch: BackupBatch) => {
               Button(batch.createdAt ? new Date(batch.createdAt).toLocaleString() : '旧版恢复记录',
                 { type: ButtonType.Normal }).height(32).fontSize(11)
-                .backgroundColor(this.backupBatchId === batch.id ? '#21614E' : '#EAF1E9')
-                .fontColor(this.backupBatchId === batch.id ? '#FFFFFF' : '#21614E')
+                .backgroundColor(this.backupBatchId === batch.id ? NativeTone.accent : NativeTone.quiet)
+                .fontColor(this.backupBatchId === batch.id ? NativeTone.surface : NativeTone.accent)
                 .onClick(() => { this.selectBackupBatch(batch.id); })
             }, (batch: BackupBatch) => batch.id)
           }
         }.scrollable(ScrollDirection.Horizontal).width('100%')
         Text('新增 ' + this.backupCount('新增') + ' · 重复 ' + this.backupCount('跳过重复') +
           ' · 冲突 ' + this.backupCount('保留冲突') + ' · 待上传 ' + this.backupCount('待上传') + ' · 失败 ' + this.backupCount('同步失败'))
-          .fontSize(12).fontColor('#526F60').width('100%')
+          .fontSize(12).fontColor(NativeTone.secondary).width('100%')
         Scroll() {
           Row({ space: 6 }) {
             ForEach(['全部','新增','跳过重复','保留冲突','待上传','同步失败','云端已接收','Windows 已确认','待核对'], (label: string) => {
               Button(label, { type: ButtonType.Normal }).height(32).fontSize(11)
-                .backgroundColor(this.backupFilter === label ? '#21614E' : '#EAF1E9')
-                .fontColor(this.backupFilter === label ? '#FFFFFF' : '#21614E')
+                .backgroundColor(this.backupFilter === label ? NativeTone.accent : NativeTone.quiet)
+                .fontColor(this.backupFilter === label ? NativeTone.surface : NativeTone.accent)
                 .onClick(() => { this.backupFilter = label; this.backupDetail = ''; })
             }, (label: string) => label)
           }
         }.scrollable(ScrollDirection.Horizontal).width('100%')
         if (this.backupDetail) {
-          Text(this.backupDetail).fontSize(13).fontColor('#526F60').width('100%').maxLines(4)
+          Text(this.backupDetail).fontSize(13).fontColor(NativeTone.secondary).width('100%').maxLines(4)
         }
         List({ space: 4 }) {
           Repeat<BackupReceiptRow>(this.filteredBackupRows())
@@ -3678,7 +3714,7 @@ struct Index {
             }).key((row: BackupReceiptRow) => row.entry.kind + ':' + row.entry.id + ':' + row.entry.outcome).virtualScroll()
         }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
       }
-    }.width('100%').layoutWeight(1).padding(12).backgroundColor('#FFFFFF').borderRadius(12)
+    }.width('100%').layoutWeight(1).padding(12).backgroundColor(NativeTone.surface).borderRadius(12)
   }
 
   private loadBackupHistory(store: TaskStore): void {
@@ -3714,7 +3750,7 @@ struct Index {
 
   @Builder
   private mainContent() {
-    Column({ space: 12 }) {
+    Column({ space: 8 }) {
       if (this.bulkMoveTarget && this.signedIn) {
         BulkMovePanel({ tasks: this.tasks, lists: this.lists, destination: this.bulkMoveTarget,
           onClose: () => { this.bulkMoveTarget = ''; }, onMove: (ids: string[]): string => this.moveIntoSelectedList(ids) })
@@ -3743,18 +3779,24 @@ struct Index {
       } else {
         Row({ space: 8 }) {
           if (this.signedIn && this.screen === AppSection.Main) {
-            Button('☰', { type: ButtonType.Normal }).width(42).height(42).fontSize(21).borderRadius(12)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('打开待办筛选')
+            Button({ type: ButtonType.Normal }) { this.lineIcon('menu', NativeTone.ink) }
+              .width(44).height(44).padding(0).borderRadius(22)
+              .backgroundColor(Color.Transparent).accessibilityText('打开待办筛选')
               .enabled(!this.busy).onClick(() => { this.drawerOpen = true; })
           }
-          Text(this.headerTitle()).fontSize(this.page === '浏览' && this.screen === AppSection.Main ? 25 : 29)
-            .fontWeight(this.page === '浏览' && this.screen === AppSection.Main ? FontWeight.Medium : FontWeight.Bold)
-            .fontColor('#17392D').layoutWeight(1)
-          Button(this.screen === AppSection.Main ? '设置' : '返回', { type: ButtonType.Normal })
-            .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
-            .enabled(!this.busy).onClick(() => {
-              this.screen = this.screen === AppSection.Settings ? AppSection.Main : AppSection.Settings;
-            })
+          Text(this.headerTitle()).fontSize(23).fontWeight(FontWeight.Medium)
+            .fontColor(NativeTone.ink).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.screen === AppSection.Main) {
+            Button({ type: ButtonType.Normal }) { this.lineIcon('settings', NativeTone.ink) }
+              .width(44).height(44).padding(0).borderRadius(22).backgroundColor(Color.Transparent)
+              .accessibilityText('设置').enabled(!this.busy).onClick(() => { this.screen = AppSection.Settings; })
+          } else {
+            Button('返回', { type: ButtonType.Normal }).height(44).borderRadius(22)
+              .fontSize(14).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
+              .enabled(!this.busy).onClick(() => {
+                this.screen = this.screen === AppSection.Settings ? AppSection.Main : AppSection.Settings;
+              })
+          }
         }.width('100%')
         if (this.screen === AppSection.Settings) {
           this.settings()
@@ -3774,32 +3816,32 @@ struct Index {
           this.syncBar()
           if (this.page === '清单' && this.filter === '逾期' && !this.query.trim()) {
             Button('整理逾期待办', { type: ButtonType.Normal }).height(34)
-              .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+              .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
               .onClick(() => { this.openBulkReschedule(true); })
           }
           if (this.focusTaskId && (this.focusStatus === 'running' || this.focusStatus === 'paused' || this.focusMode === 'rest')) {
             Row({ space: 6 }) {
               Button((this.focusMode === 'rest' ? '休息 ' : '专注 ') + this.focusTime() + ' · 查看计时',
-                { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+                { type: ButtonType.Normal }).height(30).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
                 .enabled(!this.busy).onClick(() => { this.openActiveFocus(); })
-              Button('结束', { type: ButtonType.Normal }).height(30).fontSize(12).fontColor('#526F60')
-                .backgroundColor('#FFFFFF').onClick(() => { this.resetFocus(); })
+              Button('结束', { type: ButtonType.Normal }).height(30).fontSize(12).fontColor(NativeTone.secondary)
+                .backgroundColor(NativeTone.surface).onClick(() => { this.resetFocus(); })
             }.width('100%')
           }
           if (this.reminderMessage) {
             Row({ space: 6 }) {
               Text(this.reminderMessage).fontSize(12).fontColor('#9A3C2A').layoutWeight(1)
               Button('知道了', { type: ButtonType.Normal }).height(29).fontSize(11)
-                .backgroundColor('#FFFFFF').fontColor('#526F60').onClick(() => { this.reminderMessage = ''; })
+                .backgroundColor(NativeTone.surface).fontColor(NativeTone.secondary).onClick(() => { this.reminderMessage = ''; })
             }.width('100%')
           }
           if (this.undoTask) {
             Row({ space: 8 }) {
               Text(this.undoKind === 'delete' ? '已删除待办' : this.undoKind === 'date' ? '已修改到期日' : '已更改完成状态').fontSize(13).fontColor('#214839').layoutWeight(1)
               Button('撤销', { type: ButtonType.Normal }).height(32).fontSize(13)
-                .fontColor('#21614E').backgroundColor('#FFFFFF').borderRadius(8)
+                .fontColor(NativeTone.accent).backgroundColor(NativeTone.surface).borderRadius(8)
                 .enabled(!this.busy).onClick(() => { this.undoLastChange(); })
-            }.width('100%').padding(6).borderRadius(8).backgroundColor('#EAF1E9')
+            }.width('100%').padding(6).borderRadius(8).backgroundColor(NativeTone.quiet)
           }
           Stack({ alignContent: Alignment.BottomEnd }) {
             Column({ space: 8 }) {
@@ -3814,10 +3856,10 @@ struct Index {
             if (!this.quickOpen) {
               Button({ type: ButtonType.Circle }) {
                 Stack({ alignContent: Alignment.Center }) {
-                  Row().width(19).height(2.5).borderRadius(1.25).backgroundColor('#FFFFFF')
-                  Row().width(2.5).height(19).borderRadius(1.25).backgroundColor('#FFFFFF')
+                  Row().width(19).height(2.5).borderRadius(1.25).backgroundColor(NativeTone.surface)
+                  Row().width(2.5).height(19).borderRadius(1.25).backgroundColor(NativeTone.surface)
                 }.width('100%').height('100%')
-              }.width(55).height(55).padding(0).backgroundColor('#21614E')
+              }.width(55).height(55).padding(0).backgroundColor(NativeTone.accent)
                 .margin({ right: 4, bottom: 8 }).accessibilityText('快速新建待办')
                 .enabled(!this.busy && !this.quickSaving).onClick(() => { this.quickError = ''; this.quickOpen = true; })
             }
@@ -3830,8 +3872,8 @@ struct Index {
           this.navigation()
         }
       }
-    }.width('100%').height('100%').padding({ top: 16, bottom: 12, left: 15, right: 15 })
-      .backgroundColor('#F2F5EF').alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').padding({ top: 10, bottom: 8, left: 14, right: 14 })
+      .backgroundColor(NativeTone.background).alignItems(HorizontalAlign.Start)
       .accessibilityLevel(this.drawerOpen || this.quickRescheduleTask ? 'no-hide-descendants' : 'auto')
   }
 

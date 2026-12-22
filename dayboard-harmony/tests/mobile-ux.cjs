@@ -47,3 +47,40 @@ const indexSource = fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/p
 assert.match(indexSource, /aboutToAppear\(\)[\s\S]*?setKeyboardAvoidMode\(KeyboardAvoidMode\.RESIZE\)/);
 assert.match(indexSource, /\.layoutWeight\(1\)\.constraintSize\(\{ minHeight: 0 \}\)\.clip\(true\)[\s\S]*?if \(this\.quickOpen\) \{\s*this\.quickEntry\(\)\s*\}\s*this\.navigation\(\)/);
 console.log('PASS: keyboard viewport resizing and bottom composer/navigation layout contract.');
+
+// Native surface roles and icons: no asset decode; all navigation labels remain reachable.
+const { NativeTone, nativeIcon } = load('NativeStyle');
+const icons=['list','calendar','browse','menu','settings','back','next','search','close'];
+assert.equal(new Set(icons.map(nativeIcon)).size,icons.length);
+for(const name of icons) assert.match(nativeIcon(name),/^M /);
+assert.match(indexSource,/private navigation\(\)[\s\S]*?this\.lineIcon\(label === '清单'[\s\S]*?\.accessibilityText\(label \+/);
+assert.match(indexSource,/setKeyboardAvoidMode\(KeyboardAvoidMode\.RESIZE\)/);
+assert.match(indexSource,/\.cachedCount\(1\)\.index\(this\.browseIndex\(\)\)/);
+assert.match(indexSource,/this\.railSource !== days \|\| this\.railKey !== this\.browseKey/);
+const luminance=color => {
+  const values=color.slice(1).match(/../g).map(v=>parseInt(v,16)/255).map(v=>v<=0.04045?v/12.92:Math.pow((v+0.055)/1.055,2.4));
+  return values[0]*0.2126+values[1]*0.7152+values[2]*0.0722;
+};
+const contrast=(a,b)=>{const l=[luminance(a),luminance(b)].sort((x,y)=>y-x);return (l[0]+0.05)/(l[1]+0.05)};
+for(const bg of [NativeTone.surface,NativeTone.background,NativeTone.selected,NativeTone.quiet]) {
+  assert(contrast(NativeTone.ink,bg)>=4.5);
+  assert(contrast(NativeTone.secondary,bg)>=4.5);
+  assert(contrast(NativeTone.accent,bg)>=4.5);
+}
+const countCache=new TaskViewCache();
+let reads=0;
+const dueDate='2027-02-05';
+const completeDate='2027-02-06';
+const fixture=[{...done,id:'a',dueDate,completedAt:new Date(2027,1,6,12).toISOString()}, {...done,id:'b',dueDate,completedAt:null}];
+const counted=fixture.map(row=>new Proxy(row,{get(target,key){reads++;return target[key]}}));
+assert.equal(countCache.count(counted,dueDate),1);
+assert.equal(countCache.count(counted,dueDate,true),2);
+assert.equal(countCache.completedOn(counted,completeDate),1);
+const firstReads=reads;
+for(let i=0;i<1000;i++){countCache.count(counted,dueDate);countCache.count(counted,dueDate,true);countCache.completedOn(counted,completeDate);}
+assert.equal(reads,firstReads,'cached summary must not reread task rows');
+fixture[1].completedAt=new Date(2027,1,6,15).toISOString();
+countCache.invalidateTasks();
+assert.equal(countCache.count(counted,dueDate),0);
+assert.equal(countCache.completedOn(counted,completeDate),2);
+console.log('PASS: native icon/navigation, IME safe layout, bounded swiper cache, semantic contrast, single-pass summary and mutation invalidation.');

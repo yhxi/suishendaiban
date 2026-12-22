@@ -290,6 +290,7 @@ export class TaskViewCache {
   private countSource: Todo[] | null = null;
   private counts: Map<string, number> = new Map<string, number>();
   private allCounts: Map<string, number> = new Map<string, number>();
+  private completedCounts: Map<string, number> = new Map<string, number>();
 
   invalidateList(): void { this.listSource = null; }
 
@@ -335,13 +336,32 @@ export class TaskViewCache {
     return this.days;
   }
 
-  count(tasks: Todo[], day: string, includeCompleted: boolean = false): number {
-    if (this.countSource !== tasks) {
-      this.counts = pendingDayCounts(tasks);
-      this.allCounts = pendingDayCounts(tasks, true);
-      this.countSource = tasks;
+  private indexDayCounts(tasks: Todo[]): void {
+    if (this.countSource === tasks) { return; }
+    this.counts = new Map<string, number>();
+    this.allCounts = new Map<string, number>();
+    this.completedCounts = new Map<string, number>();
+    for (const task of tasks) {
+      if (task.dueDate) {
+        this.allCounts.set(task.dueDate, (this.allCounts.get(task.dueDate) ?? 0) + 1);
+        if (!task.completedAt) { this.counts.set(task.dueDate, (this.counts.get(task.dueDate) ?? 0) + 1); }
+      }
+      if (task.completedAt) {
+        const date = dateKey(new Date(task.completedAt));
+        this.completedCounts.set(date, (this.completedCounts.get(date) ?? 0) + 1);
+      }
     }
+    this.countSource = tasks;
+  }
+
+  count(tasks: Todo[], day: string, includeCompleted: boolean = false): number {
+    this.indexDayCounts(tasks);
     return (includeCompleted ? this.allCounts : this.counts).get(day) ?? 0;
+  }
+
+  completedOn(tasks: Todo[], date: string): number {
+    this.indexDayCounts(tasks);
+    return this.completedCounts.get(date) ?? 0;
   }
 }
 
