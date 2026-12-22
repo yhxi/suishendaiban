@@ -15,6 +15,8 @@ import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
 import { SmartTaskPanel } from './SmartTaskPanel';
 import { SmartTaskDraft } from './SmartTaskDrafts';
+import { TaskTemplatePanel } from './TaskTemplatePanel';
+import { TaskTemplate } from '../sync/TaskTemplates';
 import { LocalJournal } from './LocalJournal';
 import { eventCountdown, upcomingTime } from './UpcomingEvent';
 import { CalendarLocalPhase, CalendarReadView, calendarLocalCaption } from './CalendarReadView';
@@ -127,6 +129,9 @@ struct Index {
   @State private quickTitle: string = '';
   @State private quickError: string = '';
   @State private smartOpen: boolean = false;
+  @State private templatesOpen: boolean = false;
+  @State private templateSelection: string = '';
+  @State private availableTemplates: TaskTemplate[] = [];
   @State private editorOpen: boolean = false;
   @State private editorTitle: string = '';
   @State private editorNotes: string = '';
@@ -496,6 +501,9 @@ struct Index {
     this.quickTitle = '';
     this.quickError = '';
     this.smartOpen = false;
+    this.templatesOpen = false;
+    this.templateSelection = '';
+    this.availableTemplates = [];
     this.editorOpen = false;
     this.query = '';
     this.browseQuery = '';
@@ -629,6 +637,38 @@ struct Index {
     this.display(store);
     this.refresh();
     return '';
+  }
+
+  private openTaskTemplates(): void {
+    if (!this.store || this.busy) { return; }
+    this.availableTemplates = this.store.taskTemplates();
+    this.templateSelection = '';
+    this.drawerOpen = false;
+    this.templatesOpen = true;
+  }
+
+  private saveTaskTemplate(name: string, taskIds: string[]): string {
+    const store = this.store;
+    if (!store || !this.templatesOpen || this.busy) { throw new Error('暂时无法保存模板，请重试。'); }
+    const id = store.saveTaskTemplate(name, taskIds);
+    this.availableTemplates = store.taskTemplates();
+    return id;
+  }
+
+  private applyTaskTemplate(id: string, dueDate: string | null): void {
+    const store = this.store;
+    if (!store || !this.templatesOpen || this.busy) { throw new Error('暂时无法添加待办，请重试。'); }
+    const count = store.addFromTemplate(id, dueDate);
+    this.templatesOpen = false;
+    this.templateSelection = '';
+    this.quickOpen = false;
+    this.changePage('清单');
+    this.filter = '全部';
+    this.selectedList = '';
+    this.query = '';
+    this.display(store);
+    this.refresh();
+    this.getUIContext().getPromptAction().showToast({ message: '已添加 ' + count.toString() + ' 条待办。' });
   }
 
   private pickerDate(time: string): Date {
@@ -2460,6 +2500,9 @@ struct Index {
               if (this.quickOpen) { this.getUIContext().getFocusController().requestFocus('quick-task-title'); }
             }, 0);
           })
+        Button('从模板', { type: ButtonType.Normal }).height(42).fontSize(13).borderRadius(10)
+          .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+          .accessibilityText('从模板添加待办').onClick(() => { this.openTaskTemplates(); })
         Button('保存', { type: ButtonType.Normal }).height(42).borderRadius(10).backgroundColor('#21614E')
           .enabled(this.quickTitle.trim().length > 0).onClick(() => { this.saveQuick(); })
       }.width('100%')
@@ -2504,6 +2547,11 @@ struct Index {
     if (this.journalOpen) { this.closeJournal(); return true; }
     if (this.focusPanelTask) { this.focusPanelTask = null; return true; }
     if (this.drawerOpen) { this.drawerOpen = false; return true; }
+    if (this.templatesOpen) {
+      if (this.templateSelection) { this.templateSelection = ''; }
+      else { this.templatesOpen = false; }
+      return true;
+    }
     if (this.smartOpen) { this.smartOpen = false; return true; }
     if (this.quickOpen && this.screen === AppSection.Main) {
       this.quickOpen = false;
@@ -2927,6 +2975,11 @@ struct Index {
         this.focusScreen(this.focusPanelTask)
       } else if (this.screen === AppSection.Updates) {
         UpdatePanel({ onClose: () => { this.screen = AppSection.Settings; } })
+      } else if (this.templatesOpen && this.signedIn) {
+        TaskTemplatePanel({ templates: this.availableTemplates, tasks: this.tasks, selectedId: this.templateSelection,
+          onClose: () => { this.templatesOpen = false; }, onSelect: (id: string) => { this.templateSelection = id; },
+          onSave: (name: string, ids: string[]): string => this.saveTaskTemplate(name, ids),
+          onApply: (id: string, due: string | null) => { this.applyTaskTemplate(id, due); } })
       } else if (this.smartOpen && this.signedIn) {
         SmartTaskPanel({ initialText: this.editorOpen ? this.editorTitle : this.quickTitle,
           initialDate: this.editorOpen ? this.editorDate : '', initialNotes: this.editorOpen ? this.editorNotes : '',
@@ -3040,6 +3093,7 @@ struct Index {
           overdueCount: pendingFilterCount(this.tasks, '逾期', this.today),
           importantCount: pendingFilterCount(this.tasks, '重要', this.today),
           onSelect: (value: string) => { this.showDrawerFilter(value); },
+          onTemplates: () => { this.openTaskTemplates(); },
           onJournal: () => { this.openJournal(); },
           onClose: () => { this.drawerOpen = false; }
         }).width('78%').height('100%').constraintSize({ maxWidth: 340 })

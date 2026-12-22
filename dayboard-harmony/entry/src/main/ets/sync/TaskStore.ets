@@ -4,6 +4,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { EditBasis, Snapshot, SyncState, Todo, TaskFields, TodoList } from './Cloud';
 import type { BackupReceiptEntry } from './TaskBackup';
 import { bulkCandidates, validBulkDate } from './BulkReschedule';
+import { BUILT_IN_TASK_TEMPLATES, TaskTemplate, TaskTemplateEntry } from './TaskTemplates';
 
 export interface PendingChange {
   kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore' | 'list-add' | 'import';
@@ -60,6 +61,7 @@ interface TaskDocument {
   deleted?: DeletedTask[];
   backupReceipt?: BackupReceiptEntry[];
   backupHistory?: BackupBatch[];
+  templates?: TaskTemplate[];
 }
 
 export class TaskStore {
@@ -254,6 +256,43 @@ export class TaskStore {
     this.persist(this.document.tasks, this.document.pending.concat(changes));
   }
 
+  taskTemplates(): TaskTemplate[] {
+    return BUILT_IN_TASK_TEMPLATES.concat(this.document.templates ?? []);
+  }
+
+  saveTaskTemplate(name: string, ids: string[]): string {
+    const title = name.trim();
+    if (!title || title.length > 80) { throw new Error('模板名称须为 1–80 个字符。'); }
+    if (!ids.length || ids.length > 100 || new Set<string>(ids).size !== ids.length) {
+      throw new Error('请选择 1–100 条待办。');
+    }
+    if (this.taskTemplates().some((template: TaskTemplate) => template.name.toLowerCase() === title.toLowerCase())) {
+      throw new Error('已有同名模板，请换一个名称。');
+    }
+    const existing = new Map<string, Todo>();
+    this.visible().forEach((task: Todo) => { existing.set(task.id, task); });
+    const entries = ids.map((id: string): TaskTemplateEntry => {
+      const task = existing.get(id);
+      if (!task) { throw new Error('选中的待办已发生变化，请重新选择。'); }
+      return { title: task.title, notes: task.notes ?? '', priority: task.priority };
+    });
+    const template: TaskTemplate = { id: util.generateRandomUUID(), name: title, entries: entries };
+    const templates = (this.document.templates ?? []).concat(template);
+    this.persist(this.document.tasks, this.document.pending, undefined, undefined, undefined,
+      undefined, undefined, undefined, templates);
+    return template.id;
+  }
+
+  addFromTemplate(id: string, dueDate: string | null): number {
+    const template = this.taskTemplates().find((item: TaskTemplate) => item.id === id);
+    if (!template || !template.entries.length) { throw new Error('找不到可用的待办模板。'); }
+    if (dueDate !== null && !validBulkDate(dueDate)) { throw new Error('请选择有效的到期日。'); }
+    this.addTasks(template.entries.map((entry: TaskTemplateEntry): TaskFields => ({
+      title: entry.title, notes: entry.notes, priority: entry.priority, dueDate: dueDate
+    })));
+    return template.entries.length;
+  }
+
   importBackup(lists: TodoList[], tasks: Todo[], skipped: BackupReceiptEntry[] = []): void {
     const time = new Date().toISOString();
     const pending = this.document.pending.slice();
@@ -444,10 +483,11 @@ export class TaskStore {
 
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
     revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists,
-    deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt, backupHistory: BackupBatch[] | undefined = this.document.backupHistory): void {
+    deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt,
+    backupHistory: BackupBatch[] | undefined = this.document.backupHistory, templates: TaskTemplate[] | undefined = this.document.templates): void {
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
       lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined,
-      backupReceipt: backupReceipt, backupHistory: backupHistory };
+      backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
