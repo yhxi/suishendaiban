@@ -11,6 +11,7 @@ const READ_WHOLE: Permissions = 'ohos.permission.READ_WHOLE_CALENDAR';
 export const WHOLE_CALENDAR_REQUIRED = '请先授权读取华为日历中的系统日程。';
 const REMINDERS_PREFIX = 'xyz.yhxi.suishendaiban.reminders.';
 const LIMIT = 2000;
+const LAST_EVENT_TIME = 4102444800000;
 
 export interface CalendarSource {
   name: string;
@@ -182,7 +183,9 @@ export class SystemCalendar {
     try {
       // Only recurrence metadata is read outside the requested window. Never query instances without selected source IDs.
       const originKeys: (keyof calendarManager.Event)[] = ['id', 'startTime', 'recurrenceRule'];
-      const origins = await calendar.getEvents(undefined, originKeys);
+      // Some CalendarKit versions reject an explicit undefined filter with error 401.
+      const originRange = calendarManager.EventFilter.filterByTime(0, LAST_EVENT_TIME);
+      const origins = await calendar.getEvents(originRange, originKeys);
       if (!Array.isArray(origins)) { throw new Error('系统日历未返回重复规则。'); }
       const knownOrigins = new Set(origins.filter((item: calendarManager.Event) => this.validEventId(item))
         .map((item: calendarManager.Event) => item.id as number));
@@ -237,7 +240,7 @@ export class SystemCalendar {
         }
         const from = item.instanceStartTime ?? -1;
         const to = item.instanceEndTime ?? -1;
-        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from || to > 4102444800000) {
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from || to > LAST_EVENT_TIME) {
           this.repeatIssue = '系统日历返回了时间无效的重复实例';
           this.incompleteRepeats = true;
           continue;
@@ -294,7 +297,7 @@ export class SystemCalendar {
       const from = raw.instanceStartTime ?? raw.startTime;
       const to = raw.instanceEndTime ?? raw.endTime;
       if (!this.validEventId(raw) || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) ||
-        from < 0 || to < from || to > 4102444800000) {
+        from < 0 || to < from || to > LAST_EVENT_TIME) {
         this.partial = true;
         continue;
       }

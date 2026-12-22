@@ -29,12 +29,14 @@ const selected = {
   getEvents: async (filter, keys) => {
     if(denied) throw Object.assign(Error('permission denied'), {code:201});
     if(failures) throw Error('permission revoked');
+    if (!filter) throw Object.assign(Error('invalid calendar filter'), {code:401});
     lastKeys=keys;
     if (filter?.ids && keys.includes('recurrenceRule')) {
       assert.deepEqual(filter.ids, [3]);
       return canRecoverMetadata ? [{id:3,startTime:todayMs}] : [];
     }
-    if (!filter && keys.includes('recurrenceRule')) {
+    if (keys.includes('recurrenceRule')) {
+      assert.deepEqual(filter, [0, 4102444800000]);
       if (unknownMetadata) return [];
       return [{id:3,startTime:todayMs-86400000*120,recurrenceRule:hasRepeating?{recurrenceFrequency:2}:undefined},
         {id:4,startTime:todayMs-86400000*120,recurrenceRule:{recurrenceFrequency:2,expire:todayMs-86400000*30}},

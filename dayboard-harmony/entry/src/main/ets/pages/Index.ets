@@ -1840,7 +1840,7 @@ struct Index {
   private showCalendarDelivery(snapshot: CalendarDelivery): void {
     const uploaded = this.calendarTime(snapshot.updatedAt);
     const received = this.calendarTime(snapshot.windowsReceivedAt);
-    this.calendarCloudSummary = uploaded ? '已上传 · ' + uploaded : '云端未确认';
+    this.calendarCloudSummary = uploaded ? '快照最后变更 · ' + uploaded : '云端未确认';
     this.calendarWindowsSummary = !snapshot.snapshotId ? '电脑接收确认待开通' :
       received ? '电脑已收到 · ' + received : '等待电脑接收（打开 Windows 端日历或浏览）';
   }
@@ -1890,7 +1890,9 @@ struct Index {
       this.calendarLocalPhase = partial ? 'partial' : 'ready';
       this.calendarLocalReadAt = Date.now();
       this.upcomingNow = this.calendarLocalReadAt;
-      this.calendarReadSummary = '已读取 ' + events.length.toString() + ' 条' + (partial ? '（' + share.readIssue + '）' : '');
+      const readTime = this.calendarTime(new Date(this.calendarLocalReadAt).toISOString());
+      this.calendarReadSummary = readTime + ' · 已读取 ' + events.length.toString() + ' 条' +
+        (partial ? '（' + share.readIssue + '）' : '');
       if (share.shared && (!cloud || this.syncAuthRequired)) {
         this.calendarCloudSummary = '待上传，请先登录';
         this.calendarWindowsSummary = '';
