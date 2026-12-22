@@ -1,8 +1,22 @@
-﻿param([string]$SmokeDirectory)
+param([string]$SmokeDirectory)
 
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
 Add-Type -AssemblyName PresentationFramework
+# Shared date picker quick action, including dynamically created pickers.
+[Windows.EventManager]::RegisterClassHandler([Windows.Controls.DatePicker], [Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{
+    param($sender, $eventArgs)
+    if ($eventArgs.OriginalSource -is [Windows.Controls.Button] -and $eventArgs.OriginalSource.Name -eq 'PickToday') {
+        $today = [DateTime]::Today
+        if (($sender.DisplayDateStart -and $today -lt $sender.DisplayDateStart) -or
+            ($sender.DisplayDateEnd -and $today -gt $sender.DisplayDateEnd) -or
+            $sender.BlackoutDates.Contains($today)) { return }
+        $sender.DisplayDate = $today
+        $sender.SelectedDate = $today
+        $sender.IsDropDownOpen = $false
+        $eventArgs.Handled = $true
+    }
+})
 if (-not ('QuickEntryHotkey' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot 'QuickEntryHotkey.cs')
 }

@@ -396,12 +396,13 @@
                         <Grid Margin="1">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="30"/>
+                                <ColumnDefinition Width="28"/><ColumnDefinition Width="30"/>
                             </Grid.ColumnDefinitions>
                             <DatePickerTextBox x:Name="PART_TextBox" Style="{DynamicResource {x:Type DatePickerTextBox}}"
                                                Background="Transparent" BorderThickness="0" Padding="6,2"
                                                VerticalContentAlignment="Center" Foreground="{TemplateBinding Foreground}"/>
-                            <Button x:Name="PART_Button" Grid.Column="1" Focusable="False" Style="{StaticResource RoundedButton}"
+                            <Button x:Name="PickToday" Grid.Column="1" Style="{StaticResource RoundedButton}" Content="今" FontSize="12" Padding="0" Background="#E8EFEB" Margin="1,2" ToolTip="选择今天" AutomationProperties.Name="选择今天"/>
+                            <Button x:Name="PART_Button" Grid.Column="2" Focusable="False" Style="{StaticResource RoundedButton}"
                                     Padding="0" Background="#E8EFEB" Margin="2" ToolTip="打开日历" AutomationProperties.Name="打开日历">
                                 <Path Width="13" Height="13" Stretch="Uniform" Stroke="#466D5D" StrokeThickness="1.2"
                                       StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"

@@ -83,7 +83,7 @@
                                         <StackPanel>
                                             <Label Content="统一到期日（可选）" Target="{Binding ElementName=TemplateDueDate}"
                                                    Foreground="#526C60" FontSize="11" Padding="0,0,0,4"/>
-                                            <DatePicker x:Name="TemplateDueDate" Width="140" HorizontalAlignment="Left" Language="zh-CN"
+                                            <DatePicker x:Name="TemplateDueDate" Width="168" HorizontalAlignment="Left" Language="zh-CN"
                                                         Style="{DynamicResource TaskDuePicker}"/>
                                         </StackPanel>
                                     </DockPanel>
