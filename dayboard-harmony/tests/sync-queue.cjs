@@ -28,7 +28,7 @@ function compile(name) {
   modules['./' + name] = exports;
   return exports;
 }
-const { CloudHttpError } = compile('Cloud');
+const { CloudHttpError, LOGIN_REQUIRED } = compile('Cloud');
 const { TaskStore } = compile('TaskStore');
 const { SyncEngine } = compile('SyncEngine');
 const account = '00000000-0000-0000-0000-000000000001';
@@ -37,7 +37,48 @@ const row = (id, title) => ({
 });
 const change = (taskId, title, kind = 'add') => ({ taskId, kind, fields: { title }, time: '2026-01-01T00:00:00Z' });
 const snap = (revision, tasks) => ({ revision, tasks, windows: null, harmony: null });
+
+async function checkOfflineNotice() {
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+  const methods = ['sync', 'refresh'].map(name => {
+    const start = source.indexOf(`  private async ${name}(`);
+    assert.notEqual(start, -1);
+    return source.slice(start, source.indexOf('\n  }', start) + 4);
+  });
+  const code = ts.transpileModule(`class Index { ${methods.join('\n')} }`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const Index = new Function('SyncEngine', 'LOGIN_REQUIRED', `${code}\nreturn Index;`)(SyncEngine, LOGIN_REQUIRED);
+  const index = new Index();
+  const state = { revision: 2, windows: { revision: 2 }, harmony: { revision: 2 } };
+  let failure = new Error('offline');
+  let pulls = 0;
+  Object.assign(index, {
+    cloud: { tasks: async () => { pulls++; if (failure) throw failure; return state; }, seen: async () => state },
+    store: { next: () => undefined, accept: () => {}, revision: 2 },
+    display: () => {}, syncState: state, uploadError: '', consecutiveSyncFailures: 0
+  });
+  await Promise.all([index.refresh(), index.refresh(true), index.refresh()]);
+  assert.equal(pulls, 1);
+  assert.equal(index.syncState, state);
+  await index.refresh();
+  assert.equal(index.uploadError, '');
+  await index.refresh();
+  assert.equal(index.uploadError, '暂未连接云端');
+  failure = null;
+  await index.refresh();
+  assert.equal(index.uploadError, '');
+  assert.equal(index.syncState, state);
+  failure = new Error('offline');
+  await index.refresh();
+  assert.equal(index.uploadError, '');
+  failure = new Error(LOGIN_REQUIRED);
+  await index.refresh();
+  assert.equal(index.syncAuthRequired, true);
+}
+
 (async () => {
+  await checkOfflineNotice();
   files.set('/mock/tasks-' + account + '.json', JSON.stringify({
     version: 1, tasks: [], pending: [change('a', 'A'), change('a', 'Amend', 'edit'), change('b', 'B')]
   }));

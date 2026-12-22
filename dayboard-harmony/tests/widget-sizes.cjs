@@ -44,9 +44,11 @@ storage.set('/mock/todo-widget/f-77',''); // Marker created by previous release.
 TodoWidget.update(ability.context,['First','Second','Third','Fourth','Fifth'],['2000-01-01','2000-01-02','2999-01-01']);
 const count = payload => payload.lines ? payload.lines.split('\n').length : 0;
 assert.equal(count(updates.get('77')),3);
+assert.equal(updates.get('77').rows,3);
 for (const [id,name,rows] of [['78','today_todo_2',2],['79','today_todo',3],['80','today_todo_4',4]]) {
   const payload = add(id,name);
   assert.equal(count(payload),rows);
+  assert.equal(payload.rows,rows);
   assert.equal(payload.extra,5-rows);
   assert.equal(payload.overdue,2);
   ability.onUpdateForm(id);

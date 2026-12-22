@@ -74,7 +74,8 @@ export class TodoWidget {
     return formBindingData.createFormBindingData({
       lines: available.slice(0, rows).join('\n'),
       extra: Math.max(0, total - rows),
-      overdue: overdue
+      overdue: overdue,
+      rows: rows
     });
   }
   static register(context: common.Context, id: string, rows: number = 3): void {

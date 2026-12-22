@@ -104,6 +104,8 @@ struct Index {
   @State private calendarRetry: boolean = false;
   private calendarSnapshotId: string = '';
   private calendarStatusBusy: boolean = false;
+  private calendarReceiptPending: boolean = false;
+  private calendarReceiptClock: number = -1;
   @State private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
   @State private selectedList: string = '';
@@ -169,6 +171,7 @@ struct Index {
   private undoTimer: number = -1;
   @State private syncAuthRequired: boolean = false;
   @State private uploadError: string = '';
+  private consecutiveSyncFailures: number = 0;
   @State private message: string = '';
   private cloud: Cloud | null = null;
   private clock: number = -1;
@@ -224,6 +227,7 @@ struct Index {
     clearTimeout(this.undoTimer);
     this.flushJournal();
     this.stopFocusTicker();
+    this.stopPageTimers();
   }
 
   onPageShow(): void {
@@ -239,8 +243,13 @@ struct Index {
         const today = dateKey(new Date());
         if (today !== this.today) { this.today = today; this.updateWidget(); }
         this.refresh();
-        if (this.screen === AppSection.CalendarShare) { this.checkCalendarDelivery(); }
+        if (this.screen === AppSection.CalendarShare && !this.calendarReceiptPending) { this.checkCalendarDelivery(); }
       }, 15000);
+    }
+    if (this.calendarReceiptClock < 0) {
+      this.calendarReceiptClock = setInterval(() => {
+        if (this.screen === AppSection.CalendarShare && this.calendarReceiptPending) { this.checkCalendarDelivery(); }
+      }, 5000);
     }
     this.refresh();
   }
@@ -248,8 +257,14 @@ struct Index {
   onPageHide(): void {
     this.flushJournal();
     this.stopFocusTicker();
+    this.stopPageTimers();
+  }
+
+  private stopPageTimers(): void {
     clearInterval(this.clock);
     this.clock = -1;
+    clearInterval(this.calendarReceiptClock);
+    this.calendarReceiptClock = -1;
   }
 
   private openSession(session: AccountSession): void {
@@ -274,6 +289,7 @@ struct Index {
     this.openWidgetQuick();
     this.syncAuthRequired = false;
     this.uploadError = '';
+    this.consecutiveSyncFailures = 0;
     this.display(store);
   }
 
@@ -316,12 +332,30 @@ struct Index {
   }
 
   private async sync(cloud: Cloud, store: TaskStore): Promise<void> {
-    await SyncEngine.run(cloud, store, () => this.cloud === cloud, (state: SyncState | null) => {
+    try {
+      await SyncEngine.run(cloud, store, () => this.cloud === cloud, (state: SyncState | null) => {
+        if (this.cloud !== cloud) { return; }
+        this.syncState = state;
+        this.display(store);
+      });
       if (this.cloud !== cloud) { return; }
-      this.syncState = state;
-      this.display(store);
-    });
-    if (this.cloud === cloud) { this.uploadError = ''; }
+      this.consecutiveSyncFailures = 0;
+      this.uploadError = '';
+    } catch (error) {
+      if (this.cloud !== cloud) { return; }
+      const message = (error as Error).message;
+      if (message === LOGIN_REQUIRED) {
+        this.syncState = null;
+        this.syncAuthRequired = true;
+      } else if (message?.startsWith('服务器未确认操作')) {
+        this.consecutiveSyncFailures = 0;
+        this.syncState = null;
+        this.uploadError = message;
+      } else if (++this.consecutiveSyncFailures >= 3) {
+        this.syncState = null;
+        this.uploadError = '暂未连接云端';
+      }
+    }
   }
 
   private reconcileReminders(): void {
@@ -405,16 +439,6 @@ struct Index {
         });
       }
       await this.loading;
-    } catch (error) {
-      if (this.cloud === cloud) {
-        const message = (error as Error).message;
-        this.syncState = null;
-        if (message === LOGIN_REQUIRED) {
-          this.syncAuthRequired = true;
-        } else {
-          this.uploadError = message.startsWith('服务器未确认操作') ? message : '暂未连接云端';
-        }
-      }
     } finally {
       if (manual) {
         this.refreshing = false;
@@ -530,6 +554,7 @@ struct Index {
     this.backupMessage = '';
     this.syncAuthRequired = false;
     this.uploadError = '';
+    this.consecutiveSyncFailures = 0;
     this.original = null;
   }
 
@@ -1823,6 +1848,7 @@ struct Index {
 
   private resetCalendarDelivery(): void {
     this.calendarSnapshotId = '';
+    this.calendarReceiptPending = false;
     this.calendarReadSummary = '';
     this.calendarCloudSummary = '';
     this.calendarWindowsSummary = '';
@@ -1841,8 +1867,9 @@ struct Index {
     const uploaded = this.calendarTime(snapshot.updatedAt);
     const received = this.calendarTime(snapshot.windowsReceivedAt);
     this.calendarCloudSummary = uploaded ? '快照最后变更 · ' + uploaded : '云端未确认';
+    this.calendarReceiptPending = !!snapshot.snapshotId && !received;
     this.calendarWindowsSummary = !snapshot.snapshotId ? '电脑接收确认待开通' :
-      received ? '电脑已收到 · ' + received : '等待电脑接收（打开 Windows 端日历或浏览）';
+      received ? '电脑已收到 · ' + received : '等待电脑确认';
   }
 
   private async checkCalendarDelivery(): Promise<void> {
@@ -1858,12 +1885,11 @@ struct Index {
       if (snapshot.snapshotId === id) {
         this.showCalendarDelivery(snapshot);
       } else {
+        this.calendarReceiptPending = false;
         this.calendarWindowsSummary = '云端日程已变化，请刷新核对';
       }
     } catch (_) {
-      if (this.calendarShare === share && share.shared && this.calendarSnapshotId === id && !this.calendarBusy) {
-        this.calendarWindowsSummary = '暂未核实电脑接收状态，将自动重查';
-      }
+      // Keep the current receipt state on a failed status check. The timer will check again.
     } finally {
       this.calendarStatusBusy = false;
     }
@@ -1902,6 +1928,7 @@ struct Index {
       }
       if (partial && events.length === 0) {
         this.calendarSnapshotId = '';
+        this.calendarReceiptPending = false;
         this.calendarCloudSummary = '读取不完整，保留上次云端记录';
         this.calendarWindowsSummary = '';
         this.calendarRetry = true;
@@ -1913,6 +1940,7 @@ struct Index {
         return;
       }
       this.calendarSnapshotId = '';
+      this.calendarReceiptPending = false;
       this.calendarCloudSummary = '正在上传…';
       this.calendarWindowsSummary = '';
       try {
