@@ -94,8 +94,12 @@
                                 <DockPanel>
                                     <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="Segoe MDL2 Assets"
                                                FontSize="8" VerticalAlignment="Center" Margin="5,0,0,0"/>
-                                    <TextBlock x:Name="MainSyncStatus" Text="登录账号后自动同步" Foreground="#536B60"
-                                               FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                    <StackPanel>
+                                        <TextBlock x:Name="MainSyncStatus" Text="登录账号后自动同步" Foreground="#536B60"
+                                                   FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="MainLastSyncText" Visibility="Collapsed" Foreground="#536B60"
+                                                   FontSize="10" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                                    </StackPanel>
                                 </DockPanel>
                             </Button>
                             <Border Height="1" Background="#DAE3DC" Margin="8,0,8,7"/>
@@ -123,8 +127,15 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <DockPanel Margin="0,0,0,13">
-                            <StackPanel DockPanel.Dock="Right" Width="148" VerticalAlignment="Bottom" Margin="12,0,0,0">
-                                <Label Target="{Binding ElementName=TaskSearch}" Content="搜索任务" Padding="0,0,0,4" Foreground="#596F67"/>
+                            <StackPanel DockPanel.Dock="Right" Width="216" VerticalAlignment="Bottom" Margin="12,0,0,0">
+                                <DockPanel Margin="0,0,0,4">
+                                    <ComboBox x:Name="SearchScope" DockPanel.Dock="Right" Width="100" Height="27" SelectedIndex="0"
+                                              Style="{DynamicResource TaskOptionCombo}" AutomationProperties.Name="搜索范围" ToolTip="选择搜索范围">
+                                        <ComboBoxItem Content="当前清单"/>
+                                        <ComboBoxItem Content="全部待办"/>
+                                    </ComboBox>
+                                    <Label Target="{Binding ElementName=TaskSearch}" Content="搜索任务" Padding="0" Foreground="#596F67" VerticalAlignment="Center"/>
+                                </DockPanel>
                                 <TextBox x:Name="TaskSearch" Height="32" ToolTip="搜索任务标题和备注" AutomationProperties.Name="搜索任务"/>
                             </StackPanel>
                             <StackPanel>
@@ -268,7 +279,7 @@
                                             <Button x:Name="MainCurrentMonth" DockPanel.Dock="Right" Content="今天" Padding="7,3" Margin="0,0,4,0"/>
                                             <TextBlock x:Name="MonthLabel" TextAlignment="Center" VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold"/>
                                         </DockPanel>
-                                    <ScrollViewer x:Name="MainCalendarScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <ScrollViewer x:Name="MainCalendarScroll" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled">
                                         <StackPanel>
                                         <UniformGrid Columns="7" TextBlock.Foreground="#546B60" TextBlock.FontSize="13">
                                             <TextBlock Text="一" TextAlignment="Center"/><TextBlock Text="二" TextAlignment="Center"/>
@@ -282,12 +293,7 @@
                                             <TextBlock Text="● 我的待办" Foreground="#17604E" FontSize="11" Margin="0,0,12,0"/>
                                             <TextBlock Text="● 手机系统日程" Foreground="#25658A" FontSize="11"/>
                                         </StackPanel>
-                                        <Border x:Name="PhoneCalendarPanel" Visibility="Collapsed" Margin="0,12,0,0" Padding="10" Background="#EAF2EE" CornerRadius="8">
-                                            <StackPanel>
-                                                <TextBlock Text="手机系统日历 · 只读" Foreground="#244839" FontWeight="SemiBold"/>
-                                                <TextBlock x:Name="PhoneCalendarRows" Margin="0,5,0,0" Foreground="#465F53" TextWrapping="Wrap"/>
-                                            </StackPanel>
-                                        </Border>
+
                                         </StackPanel>
                                     </ScrollViewer>
                                 </DockPanel>
@@ -309,7 +315,16 @@
                                            FontSize="14" FontWeight="SemiBold" Margin="4,1,4,8" TextWrapping="Wrap"/>
                                 <Grid>
                                 <ScrollViewer x:Name="MainTaskScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                                    <StackPanel x:Name="TaskRows" Margin="0,0,2,0"/>
+                                    <StackPanel>
+                                        <TextBlock x:Name="CalendarTaskSection" Text="我的待办" Visibility="Collapsed" Foreground="#536B60" FontWeight="SemiBold" Margin="4,0,0,7"/>
+                                        <StackPanel x:Name="TaskRows" Margin="0,0,2,0"/>
+                                        <Border x:Name="PhoneCalendarPanel" Visibility="Collapsed" Margin="0,12,2,0" Padding="10" Background="#EAF2EE" CornerRadius="8">
+                                            <StackPanel>
+                                                <TextBlock Text="手机系统日历 · 只读" Foreground="#244839" FontWeight="SemiBold"/>
+                                                <TextBlock x:Name="PhoneCalendarRows" Margin="0,5,0,0" Foreground="#465F53" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
                                 </ScrollViewer>
                                 <ScrollViewer x:Name="BrowseScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Disabled">

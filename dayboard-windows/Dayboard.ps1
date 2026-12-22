@@ -1260,7 +1260,11 @@ function Open-SyncFailures {
 }
 
 function Set-Status([string]$message) {
-    $main.FindName('Status').Text = $message
+    # Operation feedback only; the sidebar owns the cloud sync state.
+    if ($message -match '^已登录\s+\S') { $message = '' }
+    if ($message -eq '已保存，等待同步') { $message = '已保存' }
+    $control = $main.FindName('Status')
+    if ($control.Text -cne $message) { $control.Text = $message }
 }
 
 function Clear-TaskUndo {
@@ -1684,9 +1688,10 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         if (-not $compact -and $script:filter -eq 'TodayFilter') { $empty.Text = '今天没有待完成的到期事项。' }
         if (-not $compact -and $script:filter -eq 'OverdueFilter') { $empty.Text = '没有已逾期的待办。' }
         if (-not $compact -and $script:filter -eq 'CalendarFilter') { $empty.Text = '所选日期没有到期待办。' }
-        if (-not $compact -and $searchBox.Text.Trim()) { $empty.Text = '当前清单中没有匹配的待办。' }
+        if (-not $compact -and $searchBox.Text.Trim()) { $empty.Text = if ($main.FindName('SearchScope').SelectedIndex -eq 1) { '没有匹配的待办。' } else { '当前清单中没有匹配的待办。' } }
         $empty.Foreground = New-Brush '#586F65'
         $empty.Margin = [Windows.Thickness]::new(8, 18, 8, 8)
+        if ($panel.Children.Count -eq 1 -and $panel.Children[0] -is [Windows.Controls.TextBlock] -and $panel.Children[0].Text -ceq $empty.Text) { $empty = $panel.Children[0] }
         $wanted.Add($empty)
     }
 
@@ -1911,25 +1916,28 @@ function Refresh-Views([switch]$MainOnly) {
     $main.FindName('Remaining').Text = [string]$pending.Count
     $main.FindName('CompletedSummary').Text = "已完成 $($done.Count) 项 · 共 $($script:tasks.Count) 项"
     $bar = $main.FindName('Completion')
-    $bar.Value = 0
-    $bar.Maximum = [Math]::Max(1, $script:tasks.Count)
-    $bar.Value = $done.Count
+    $maximum = [Math]::Max(1, $script:tasks.Count)
+    if ($bar.Maximum -ne $maximum) { $bar.Maximum = $maximum }
+    if ($bar.Value -ne $done.Count) { $bar.Value = $done.Count }
 
-    $viewKey = switch ($script:filter) {
+    $query = $searchBox.Text.Trim()
+    $globalSearch = [bool]$query -and $main.FindName('SearchScope').SelectedIndex -eq 1
+    $viewKey = if ($globalSearch) { 'SearchAll' } else { switch ($script:filter) {
         'CalendarFilter' { 'CalendarFilter/' + $script:calendarDate.ToString('yyyy-MM-dd') }
         'BrowseFilter' { 'BrowseFilter/' + [string]$script:browseCards }
         default { $script:filter }
-    }
-    $currentScroll = if ($script:filter -eq 'BrowseFilter') { $main.FindName('BrowseScroll') } else { $main.FindName('MainTaskScroll') }
+    } }
+    $currentScroll = if ($script:filter -eq 'BrowseFilter' -and -not $globalSearch) { $main.FindName('BrowseScroll') } else { $main.FindName('MainTaskScroll') }
     if (-not $script:viewOffsets) { $script:viewOffsets=@{} }
     if ($script:paintedView -and $script:paintedScroll) {
         $script:viewOffsets[$script:paintedView] = $script:paintedScroll.VerticalOffset
     }
-    $calendarOpen = $script:filter -eq 'CalendarFilter'
-    if ($calendarOpen) { Update-PhoneCalendarView }
-    $browseOpen = $script:filter -eq 'BrowseFilter'
+    $calendarOpen = $script:filter -eq 'CalendarFilter' -and -not $globalSearch
+    $browseOpen = $script:filter -eq 'BrowseFilter' -and -not $globalSearch
     $main.FindName('MainCalendarPanel').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
     $main.FindName('CalendarSelectionSummary').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('CalendarTaskSection').Visibility = if ($calendarOpen) { 'Visible' } else { 'Collapsed' }
+    if ($calendarOpen) { Update-PhoneCalendarView } else { $main.FindName('PhoneCalendarPanel').Visibility = 'Collapsed' }
     $main.FindName('OverviewRegion').Visibility = if ($calendarOpen -or $browseOpen) { 'Collapsed' } else { 'Visible' }
     $main.FindName('BrowseToolbar').Visibility = if ($browseOpen) { 'Visible' } else { 'Collapsed' }
     $main.FindName('BrowseScroll').Visibility = if ($browseOpen) { 'Visible' } else { 'Collapsed' }
@@ -1947,9 +1955,8 @@ function Refresh-Views([switch]$MainOnly) {
         }
         default { $pending; $done }
     }
-    $query = $searchBox.Text.Trim()
     if ($query) {
-        $searchScope = if ($calendarOpen -or $browseOpen) { @($visibleTasks) } else { @($pending + $done) }
+        $searchScope = if ($globalSearch) { @($pending + $done) } else { @($visibleTasks) }
         $visibleTasks = $searchScope | Where-Object {
             ([string]$_.title).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
             ([string]$_.notes).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -1967,7 +1974,7 @@ function Refresh-Views([switch]$MainOnly) {
             $main.FindName('ViewTitle').Text = [string]$filterButton.Content
         }
     }
-    if ($query) { $main.FindName('ViewTitle').Text = '搜索结果' }
+    if ($query) { $main.FindName('ViewTitle').Text = if ($globalSearch) { '全部待办搜索结果' } else { '当前清单搜索结果' } }
     $visible = @($visibleTasks | Where-Object { $null -ne $_ })
     if ($browseOpen) {
         $browseKey = "$($script:browseCards)|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
@@ -2195,7 +2202,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
         $selectedHoliday = $script:holidayCalendar.days[$script:calendarDate]
         if ($selectedHoliday) { $details.Text += "`n$($selectedHoliday.name) · $($selectedHoliday.detail)" }
     }
-    $grid.Children.Clear()
+    if ($grid.Children.Count -ne 42) { $grid.Children.Clear() }
 
     if (-not $mainView) {
         $summary = $card.FindName('MiniCalendarSelection')
@@ -2216,6 +2223,9 @@ function Show-Calendar($card, [bool]$mainView = $false) {
     }
     for ($offset = 0; $offset -lt 42; $offset++) {
         $date = $first.AddDays($offset)
+        $cellKey = "$($month.ToString('yyyy-MM'))|$($date.ToString('yyyy-MM-dd'))|$($date -eq $selected)|$($date -eq $today)|$([int]$dueCounts[$date])|$($eventDays[$date.ToString('yyyy-MM-dd',$dateCulture)].Count)"
+        $oldCell = if ($grid.Children.Count -eq 42) { $grid.Children[$offset] } else { $null }
+        if ($oldCell -and $oldCell.Uid -ceq $cellKey) { continue }
         $label = [Windows.Controls.TextBlock]::new()
         $label.Text = [string]$date.Day
         if ($mainView) { $label.FontSize = 15 }
@@ -2332,7 +2342,13 @@ function Show-Calendar($card, [bool]$mainView = $false) {
             }
             $label.FontWeight = 'SemiBold'
         }
-        [void]$grid.Children.Add($cell)
+        $cell.Uid = $cellKey
+        if ($oldCell) {
+            $restoreFocus = $oldCell.IsKeyboardFocusWithin
+            $grid.Children.RemoveAt($offset)
+            $grid.Children.Insert($offset,$cell)
+            if ($restoreFocus -and $cell.IsVisible) { [void]$cell.Focus() }
+        } else { [void]$grid.Children.Add($cell) }
     }
     $labelControl.Tag = $renderKey
 }
@@ -2977,6 +2993,7 @@ try {
     $script:searchRefreshTimer = [Windows.Threading.DispatcherTimer]::new([Windows.Threading.DispatcherPriority]::Background)
     $script:searchRefreshTimer.Interval = [TimeSpan]::FromMilliseconds(140)
     $script:searchRefreshTimer.Add_Tick({ Refresh-Views -MainOnly })
+    $main.FindName('SearchScope').Add_SelectionChanged({ if ($searchBox.Text.Trim()) { Refresh-Views -MainOnly } })
     $searchBox.Add_TextChanged({
         if ($script:smokeMode -or -not $searchBox.Text.Trim()) { Refresh-Views -MainOnly; return }
         $script:searchRefreshTimer.Stop()
@@ -3620,9 +3637,11 @@ try {
         $repeatTask = Find-Task $repeatTask.id
         Update-Task $repeatTask $repeatTask.title (Get-Date).ToString('o')
         if (@($script:tasks | Where-Object repeatSource -eq $repeatTask.id).Count -ne 1) { throw '重复待办生成了多次。' }
+        $main.FindName('SearchScope').SelectedIndex = 1
         $searchBox.Text = '备注检索词'
         if ($main.FindName('TaskRows').Children.Count -ne 2) { throw '未搜到已完成的待办备注。' }
         $searchBox.Clear()
+        $main.FindName('SearchScope').SelectedIndex = 0
         $activeRow = $main.FindName('TaskRows').Children | Where-Object {
             $_ -is [Windows.Controls.Border] -and $_.Child.Children[-1].Tag -eq $follow.id
         } | Select-Object -First 1

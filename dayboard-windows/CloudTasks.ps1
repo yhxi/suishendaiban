@@ -1,4 +1,4 @@
-﻿function Read-ProtectedCloudValue([string]$path) {
+function Read-ProtectedCloudValue([string]$path) {
     if (-not [IO.File]::Exists($path)) { return '' }
     $protected = ConvertTo-SecureString ([IO.File]::ReadAllText($path))
     $memory = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($protected)
@@ -219,6 +219,7 @@ function Open-TaskProfile([string]$path) {
     $script:syncSession = $null
     $script:syncNeedsRefresh = [bool]$state
     $script:syncOverlayRevision = $null
+    $script:lastCloudSyncAt = $null
 }
 
 function Set-MainSyncStatus([string]$status, [string]$action = '') {
@@ -233,8 +234,15 @@ function Set-MainSyncStatus([string]$status, [string]$action = '') {
         $retry.IsEnabled = $null -eq $script:syncWorker
     }
     if ($failed) { $status += " · $failed 项发送被拒，仍保存在本机" }
-    $main.FindName('MainSyncStatus').Text = $status
-    if ($script:mini) { $script:mini.FindName('MiniSyncStatus').Text = $status }
+    $statusControl = $main.FindName('MainSyncStatus')
+    if ($statusControl.Text -cne $status) { $statusControl.Text = $status }
+    $last = $main.FindName('MainLastSyncText')
+    if ($last) {
+        $last.Visibility = if ($script:lastCloudSyncAt) { 'Visible' } else { 'Collapsed' }
+        $label = if ($script:lastCloudSyncAt) { '最近同步 ' + $script:lastCloudSyncAt.ToString('MM-dd HH:mm') } else { '' }
+        if ($last.Text -cne $label) { $last.Text = $label }
+    }
+    if ($script:mini) { $miniStatus = $script:mini.FindName('MiniSyncStatus'); if ($miniStatus.Text -cne $status) { $miniStatus.Text = $status } }
 }
 
 function New-SyncOperation([string]$method, [string]$path, [hashtable]$body) {
@@ -579,6 +587,7 @@ function Complete-MainSync {
             Set-MainSyncStatus "已保存到本机 · $($remaining.Count) 项待上传"
             return
         }
+        if ($result.snapshot -or $sent -gt 0) { $script:lastCloudSyncAt = [DateTime]::Now }
         if ($requested) { Request-MainSync $requested }
         if ($worker.mode -eq 'Upload') { Set-MainSyncStatus $(if ($sent) { '待办已上传到云端' } else { '当前没有待上传的修改' }); return }
         $seen=$result.seen

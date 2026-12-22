@@ -43,7 +43,7 @@ function Reset-PhoneCalendar {
 }
 
 function Update-PhoneCalendarView {
-    if ($script:filter -ne 'CalendarFilter') { return }
+    if ($script:filter -ne 'CalendarFilter' -or $main.FindName('MainCalendarPanel').Visibility -ne 'Visible') { return }
     $rows=$main.FindName('PhoneCalendarRows')
     $panel=$main.FindName('PhoneCalendarPanel')
     if (-not $rows -or -not $panel) { return }
