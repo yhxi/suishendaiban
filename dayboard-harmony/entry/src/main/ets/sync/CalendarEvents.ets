@@ -49,6 +49,21 @@ export function calendarWindow(now: Date, pastDays: number = 7, futureDays: numb
   return { start: start.getTime(), end: end.getTime(), first: dateKey(start), last: dateKey(end) };
 }
 
+export function calendarUploadConfirmed(events: SharedCalendarEvent[], snapshot: CalendarSnapshot,
+  window?: CalendarCoverage): boolean {
+  if (!Array.isArray(snapshot?.events) || typeof snapshot.updatedAt !== 'string' || !snapshot.updatedAt) { return false; }
+  const uploaded = new Set(events.map((event: SharedCalendarEvent) => event.id));
+  const stored = new Set(snapshot.events.map((event: SharedCalendarEvent) => event.id));
+  if (events.some((event: SharedCalendarEvent) => !stored.has(event.id))) { return false; }
+  if (!window) { return true; }
+  return snapshot.events.every((event: SharedCalendarEvent) => {
+    const overlaps = event.allDayStart && event.allDayEnd ?
+      event.allDayStart < window.last && event.allDayEnd > window.first :
+      event.startMs < window.end && event.endMs > window.start;
+    return !overlaps || uploaded.has(event.id);
+  });
+}
+
 // Calendar providers commonly encode an all-day edge as UTC midnight; do not shift it into the prior local day.
 function allDayKey(ms: number): string {
   const date = new Date(ms);

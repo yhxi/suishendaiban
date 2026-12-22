@@ -1,9 +1,10 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
-import { CalendarDelivery, BrowseDay, SharedCalendarEvent, eventTimeLabel } from '../sync/CalendarEvents';
+import { CalendarDelivery, BrowseDay, SharedCalendarEvent, calendarUploadConfirmed, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
@@ -1889,7 +1890,7 @@ struct Index {
       this.calendarLocalPhase = partial ? 'partial' : 'ready';
       this.calendarLocalReadAt = Date.now();
       this.upcomingNow = this.calendarLocalReadAt;
-      this.calendarReadSummary = '已读取 ' + events.length.toString() + ' 条' + (partial ? '（部分日程暂无法读取）' : '');
+      this.calendarReadSummary = '已读取 ' + events.length.toString() + ' 条' + (partial ? '（' + share.readIssue + '）' : '');
       if (share.shared && (!cloud || this.syncAuthRequired)) {
         this.calendarCloudSummary = '待上传，请先登录';
         this.calendarWindowsSummary = '';
@@ -1913,22 +1914,41 @@ struct Index {
       this.calendarCloudSummary = '正在上传…';
       this.calendarWindowsSummary = '';
       try {
-        const snapshot = await cloud.putCalendarEvents(events, partial ? undefined : window);
-        if (!Array.isArray(snapshot.events) || typeof snapshot.updatedAt !== 'string') { throw new Error('无效确认'); }
-        const synced = new Set(snapshot.events.map((event: SharedCalendarEvent) => event.id));
-        if (events.some((event: SharedCalendarEvent) => !synced.has(event.id))) { throw new Error('无效确认'); }
+        const coverage = partial ? undefined : window;
+        const snapshot = await cloud.putCalendarEvents(events, coverage);
         if (this.calendarShare !== share) { return; }
+        if (!calendarUploadConfirmed(events, snapshot, coverage)) {
+          this.calendarCloudSummary = '确认内容与手机读取结果不一致';
+          this.calendarRetry = true;
+          this.calendarNotice = '云端已响应，但未确认本次日程变更。请刷新重试。';
+          return;
+        }
         this.lastCalendarUpload = signature;
         this.calendarSnapshotId = snapshot.snapshotId ?? '';
         this.showCalendarDelivery(snapshot);
         if (partial) { this.calendarNotice = '仅上传本次已读到的日程，保留此前共享的日程。'; }
-      } catch (error) {
+      } catch (caught) {
         if (this.calendarShare !== share) { return; }
         this.calendarCloudSummary = '上传未确认';
         this.calendarRetry = true;
-        const reason = (error as Error).message;
-        this.calendarNotice = reason.startsWith('本次日程数据超过') ? reason :
-          '手机日程已读取，但未确认云端更新；请联网后重试。';
+        const error = caught as BusinessError;
+        if (error.message === LOGIN_REQUIRED) {
+          this.syncAuthRequired = true;
+          this.calendarCloudSummary = '待上传，请先登录';
+          this.calendarNotice = '账号登录已过期。请重新登录后刷新日程。';
+        } else if (error instanceof CloudHttpError) {
+          this.calendarCloudSummary = '上传未确认（HTTP ' + error.status.toString() + '）';
+          this.calendarNotice = error.status === 409 && error.reportedByService ?
+            '日程超过共享容量，云端保留了原有日程。' : '云端未接受本次更新，请刷新重试。';
+        } else if (error.message?.startsWith('本次日程数据超过')) {
+          this.calendarNotice = error.message;
+        } else if (error.message?.startsWith('云端请求过于频繁')) {
+          this.calendarCloudSummary = '上传未确认（HTTP 429）';
+          this.calendarNotice = '云端请求过于频繁，请稍后重试。';
+        } else {
+          this.calendarNotice = '未收到云端确认' + (Number.isInteger(error.code) ? '（请求错误 ' + error.code.toString() + '）' : '') +
+            '。请重试读取与同步。';
+        }
       }
     } catch (error) {
       if (this.calendarShare !== share) { return; }

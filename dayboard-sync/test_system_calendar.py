@@ -97,6 +97,15 @@ class CalendarTest(unittest.TestCase):
             self.assertEqual(request(path, token=one, device="windows"), bounded)
             cleared_window = request(path, "PATCH", {"events": [], "window": window}, one)
             self.assertEqual([item["title"] for item in cleared_window["events"]], ["meeting"])
+            dec24 = dict(event, id="dec24", title="deleted from phone", startMs=1798070400000,
+                         endMs=1798156800000, allDayStart="2026-12-24", allDayEnd="2026-12-25")
+            dec24_window = {"start": 1798070400000, "end": 1798156800000,
+                            "first": "2026-12-24", "last": "2026-12-25"}
+            with_dec24 = request(path, "PATCH", {"events": [dec24], "window": dec24_window}, one)
+            self.assertEqual(request(path, "PATCH", {"events": []}, one), with_dec24)
+            without_dec24 = request(path, "PATCH", {"events": [], "window": dec24_window}, one)
+            self.assertNotEqual(without_dec24["snapshotId"], with_dec24["snapshotId"])
+            self.assertEqual([item["id"] for item in request(path, token=one, device="windows")["events"]], ["opaque-1"])
             self.assertEqual(request("/v1/tasks", token=one, device="windows"), before)
             request(path, "DELETE", token=one, device="windows", expected=403)
             self.assertEqual(request(path, "DELETE", token=one), empty)

@@ -36,6 +36,7 @@ export class SystemCalendar {
   private attemptedAt: number = 0;
   private partial = false;
   private incompleteRepeats = false;
+  private repeatIssue = '';
 
   constructor(context: common.UIAbilityContext, accountId: string) {
     this.context = context;
@@ -61,6 +62,10 @@ export class SystemCalendar {
   get needsExtendedAuthorization(): boolean { return deviceInfo.sdkApiVersion >= 21; }
   get partialRead(): boolean { return this.partial || this.incompleteRepeats; }
   get recurringReadIncomplete(): boolean { return this.incompleteRepeats; }
+  get readIssue(): string {
+    if (this.partial && this.repeatIssue) { return '部分日程的编号或时间无效；' + this.repeatIssue; }
+    return this.partial ? '部分日程的编号或时间无效' : this.repeatIssue;
+  }
   get pastDays(): number { return this.config.pastDays ?? 7; }
   get futureDays(): number { return this.config.futureDays ?? 60; }
 
@@ -176,23 +181,46 @@ export class SystemCalendar {
 
     try {
       // Only recurrence metadata is read outside the requested window. Never query instances without selected source IDs.
-      const origins = await calendar.getEvents(undefined, ['id', 'startTime', 'recurrenceRule']);
+      const originKeys: (keyof calendarManager.Event)[] = ['id', 'startTime', 'recurrenceRule'];
+      const origins = await calendar.getEvents(undefined, originKeys);
       if (!Array.isArray(origins)) { throw new Error('系统日历未返回重复规则。'); }
+      const knownOrigins = new Set(origins.filter((item: calendarManager.Event) => this.validEventId(item))
+        .map((item: calendarManager.Event) => item.id as number));
+      const missingIds = Array.from(new Set(normal.filter((item: calendarManager.Event) =>
+        this.validEventId(item) && this.canAffectWindow(item, start, end) && !knownOrigins.has(item.id as number))
+        .map((item: calendarManager.Event) => item.id as number)));
+      const missing = new Set(missingIds);
+      // The time-filtered and unfiltered provider queries can disagree. Verify missing metadata against the same calendar by ID.
+      for (let offset = 0; offset < missingIds.length; offset += 50) {
+        const ids = missingIds.slice(offset, offset + 50);
+        try {
+          const recovered = await calendar.getEvents(calendarManager.EventFilter.filterById(ids), originKeys);
+          if (!Array.isArray(recovered)) { break; }
+          for (const row of recovered) {
+            if (this.validEventId(row) && missing.delete(row.id as number)) { origins.push(row); }
+          }
+        } catch (_) {
+          // Keep metadata already read. IDs still missing make the snapshot partial below.
+          break;
+        }
+      }
       const repeating = new Set<number>();
-      const knownOrigins = new Set<number>();
       for (const origin of origins) {
-        if (this.validEventId(origin)) { knownOrigins.add(origin.id as number); }
         const rule = origin.recurrenceRule;
         if (!rule) { continue; }
         if ((Number.isSafeInteger(origin.startTime) && origin.startTime >= end) ||
           (rule.expire !== undefined && Number.isSafeInteger(rule.expire) && rule.expire > 0 && rule.expire < start)) {
           continue;
         }
-        if (!this.validEventId(origin)) { this.incompleteRepeats = true; continue; }
+        if (!this.validEventId(origin)) {
+          this.repeatIssue = '部分重复日程缺少有效编号';
+          this.incompleteRepeats = true;
+          continue;
+        }
         repeating.add(origin.id as number);
       }
-      if (normal.some((row: calendarManager.Event) => this.validEventId(row) &&
-        this.canAffectWindow(row, start, end) && !knownOrigins.has(row.id as number))) {
+      if (missing.size > 0) {
+        this.repeatIssue = '系统日历未返回部分日程的重复规则';
         this.incompleteRepeats = true;
       }
       if (repeating.size === 0) { return normal; }
@@ -203,12 +231,14 @@ export class SystemCalendar {
       for (const item of found) {
         if (!this.canAffectWindow(item, start, end)) { continue; }
         if (!this.validEventId(item) || !repeating.has(item.id as number)) {
+          this.repeatIssue = '系统日历返回了无法核对编号的重复实例';
           this.incompleteRepeats = true;
           continue;
         }
         const from = item.instanceStartTime ?? -1;
         const to = item.instanceEndTime ?? -1;
         if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from || to > 4102444800000) {
+          this.repeatIssue = '系统日历返回了时间无效的重复实例';
           this.incompleteRepeats = true;
           continue;
         }
@@ -217,8 +247,10 @@ export class SystemCalendar {
       // If any instance was incomplete, retain valid masters as fallback alongside known instances (dedup below).
       return normal.filter((item: calendarManager.Event) => this.incompleteRepeats ||
         !repeating.has(item.id as number)).concat(valid);
-    } catch (_) {
+    } catch (error) {
       // Ordinary events still work; do not replace the shared snapshot if recurrence coverage is unknown.
+      const code = (error as BusinessError).code;
+      this.repeatIssue = '系统日历查询重复日程失败' + (Number.isInteger(code) ? '（错误 ' + code.toString() + '）' : '');
       this.incompleteRepeats = true;
       return normal;
     }
@@ -227,6 +259,7 @@ export class SystemCalendar {
   async read(window: CalendarCoverage = this.coverage(new Date())): Promise<SharedCalendarEvent[]> {
     this.partial = false;
     this.incompleteRepeats = false;
+    this.repeatIssue = '';
     try {
       return await this.readSelected(window);
     } catch (error) {

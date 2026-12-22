@@ -17,6 +17,7 @@ let instanceFailure = false;
 let hasRepeating = true;
 let noise = false;
 let unknownMetadata = false;
+let canRecoverMetadata = false;
 let readInstances = 0;
 let invalidInstance = false;
 let denied = false;
@@ -29,6 +30,10 @@ const selected = {
     if(denied) throw Object.assign(Error('permission denied'), {code:201});
     if(failures) throw Error('permission revoked');
     lastKeys=keys;
+    if (filter?.ids && keys.includes('recurrenceRule')) {
+      assert.deepEqual(filter.ids, [3]);
+      return canRecoverMetadata ? [{id:3,startTime:todayMs}] : [];
+    }
     if (!filter && keys.includes('recurrenceRule')) {
       if (unknownMetadata) return [];
       return [{id:3,startTime:todayMs-86400000*120,recurrenceRule:hasRepeating?{recurrenceFrequency:2}:undefined},
@@ -62,7 +67,7 @@ const modules = {
   '@kit.ArkTS': {util:{generateRandomUUID:crypto.randomUUID,TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s);}}}},
   '@kit.BasicServicesKit': {deviceInfo:{get sdkApiVersion(){return sdkApiVersion;}}},
   '@kit.CalendarKit': {calendarManager:{getCalendarManager:()=>({getAllCalendars:async()=>[selected,reminders]}),
-    EventFilter:{filterByTime:(a,b)=>[a,b]}}},
+    EventFilter:{filterByTime:(a,b)=>[a,b],filterById:ids=>({ids})}}},
   '@kit.CoreFileKit': {fileIo:{accessSync:p=>files.has(p),readTextSync:p=>files.get(p),OpenMode:{CREATE:1,WRITE_ONLY:2,TRUNC:4},
     openSync:p=>({fd:p}),writeSync:(fd,text)=>{files.set(fd,text);},fsyncSync:()=>{},closeSync:()=>{},
     renameSync:(from,to)=>{files.set(to,files.get(from));files.delete(from);}}},
@@ -79,7 +84,7 @@ function load(name){
   return exports;
 }
 load('pages/TaskViews');
-const {toSharedEvent,eventsForDay,calendarWindow,eventTimeLabel,browseCalendarDays}=load('sync/CalendarEvents');
+const {toSharedEvent,eventsForDay,calendarWindow,calendarUploadConfirmed,eventTimeLabel,browseCalendarDays}=load('sync/CalendarEvents');
 const {SystemCalendar}=load('sync/SystemCalendar');
 const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
 (async()=>{
@@ -131,6 +136,7 @@ const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
   assert.equal(fallback.length,1);
   assert.equal(share.partialRead,true);
   assert.equal(share.recurringReadIncomplete,true);
+  assert.match(share.readIssue, /23900004/);
   instanceFailure=false;
   invalidInstance=true;
   assert.equal((await share.read()).length,1);
@@ -151,6 +157,11 @@ const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
   unknownMetadata=true;
   assert.equal((await share.read()).length,1);
   assert.equal(share.recurringReadIncomplete,true);
+  assert.match(share.readIssue, /未返回部分日程的重复规则/);
+  canRecoverMetadata=true;
+  assert.equal((await share.read()).length,1);
+  assert.equal(share.partialRead,false);
+  assert.equal(share.readIssue,'');
   unknownMetadata=false; noise=false; instanceFailure=false;
   share.startSharing();
   assert.equal(new SystemCalendar(context,'a').shared,true);
@@ -178,6 +189,13 @@ const context={filesDir:'/mock',applicationInfo:{accessTokenId:1}};
   assert.equal(toSharedEvent({id:2,title:'Old',startTime:Date.UTC(2024,0,1),endTime:Date.UTC(2024,0,2)},window,()=> 'old'),null);
   const night=toSharedEvent({id:3,title:'Night',startTime:new Date(2026,11,15,22).getTime(),endTime:new Date(2026,11,16,1).getTime()},window,()=> 'night');
   assert.equal(eventTimeLabel(night,'2026-12-15'),'22:00–24:00');
+  const dec24=calendarWindow(new Date(2026,11,24),0,0);
+  const stale=toSharedEvent({id:4,title:'Deleted',startTime:Date.UTC(2026,11,24),endTime:Date.UTC(2026,11,25),isAllDay:true},dec24,()=> 'stale');
+  const snapshot=events=>({events,updatedAt:'2026-12-22T07:00:00Z'});
+  assert.equal(calendarUploadConfirmed([],snapshot([stale,night]),dec24),false);
+  assert.equal(calendarUploadConfirmed([],snapshot([stale,night])),true);
+  assert.equal(calendarUploadConfirmed([],snapshot([night]),dec24),true);
+  assert.equal(calendarUploadConfirmed([stale],snapshot([night]),dec24),false);
   assert.equal(eventTimeLabel(night,'2026-12-16'),'00:00–01:00');
   const cards=browseCalendarDays([], [day,night], '2026-12-15', 'night');
   assert.deepEqual(cards.map(card=>card.key),['2026-12-15','2026-12-16']);
