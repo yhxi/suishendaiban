@@ -69,3 +69,27 @@ TodoWidget.requestOverdue();
 assert.equal(TodoWidget.takeOverdue(),true);
 assert.equal(TodoWidget.takeOverdue(),false);
 console.log('Widget sizes, legacy migration, overflow and per-instance update passed');
+const io = modules['@kit.CoreFileKit'].fileIo;
+const listFiles = io.listFileSync;
+let failList = true;
+io.listFileSync = p => { if (failList) { failList = false; throw Error('temporary'); } return listFiles(p); };
+updates.clear();
+TodoWidget.update(ability.context, ['retry-list']);
+assert.equal(updates.size, 0);
+TodoWidget.update(ability.context, ['retry-list']);
+assert(updates.size > 0, 'same snapshot should retry after listing failure');
+io.listFileSync = listFiles;
+async function testRejectedUpdate() {
+  const provider = modules['@kit.FormKit'].formProvider;
+  const original = provider.updateForm;
+  let failedId;
+  provider.updateForm = async (id, value) => { if (!failedId) { failedId = id; throw Error('temporary'); } return original(id, value); };
+  updates.clear();
+  TodoWidget.update(ability.context, ['retry-update']);
+  await Promise.resolve();
+  updates.clear();
+  TodoWidget.update(ability.context, ['retry-update']);
+  assert(updates.has(failedId), 'failed form should retry the same snapshot');
+  provider.updateForm = original;
+  }
+  testRejectedUpdate().catch(err => { console.error(err); process.exitCode = 1; });

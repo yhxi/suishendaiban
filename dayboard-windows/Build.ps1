@@ -50,7 +50,7 @@ try {
     if (-not $ShowUiSmoke) {
         foreach ($scriptName in @('Dayboard.ps1','CloudTasks.ps1','Updates.ps1','CalendarEvents.ps1','LunarCalendar.ps1','MonitorLayouts.ps1','TaskBackup.ps1','TaskTemplates.ps1')) {
             $tokens = $null; $parseErrors = $null
-            [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $scriptName),[ref]$tokens,[ref]$parseErrors)
+            [void][Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText((Join-Path $PSScriptRoot $scriptName)),[ref]$tokens,[ref]$parseErrors)
             if ($parseErrors.Count) { throw ('Invalid ' + $scriptName + ': ' + $parseErrors[0].Message) }
         }
         foreach ($xaml in @('Main.xaml','Settings.xaml','TaskTemplates.xaml','BulkReschedule.xaml')) {

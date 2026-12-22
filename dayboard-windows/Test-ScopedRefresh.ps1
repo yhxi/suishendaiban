@@ -34,12 +34,21 @@ $script:tasks=@(1..500 | ForEach-Object {
     $date = if($_ -eq 500){[datetime]'2027-07-15'} else {([datetime]'2027-02-01').AddDays($_ % 28)}
     [pscustomobject]@{id="fixture-$_"; title="task-$_"; completedAt=$null; dueDate=$date.ToString('yyyy-MM-dd')}
 })
+$script:tasks=@(
+    [pscustomobject]@{id='missing';title='missing';completedAt=$null;dueDate=$null},
+    [pscustomobject]@{id='empty';title='empty';completedAt=$null;dueDate=''},
+    [pscustomobject]@{id='invalid';title='invalid';completedAt=$null;dueDate='bad'}
+) + $script:tasks
+$originalDue=${function:Read-TaskDueDate}
+$script:dateParseCalls=0
+function Read-TaskDueDate($task) { $script:dateParseCalls++; & $originalDue $task }
 $wnd=[Windows.Markup.XamlReader]::Parse((Read-AppResource Main.xaml))
 $grid=$wnd.FindName('CalendarDays')
 $watch=[Diagnostics.Stopwatch]::StartNew()
 try {
     Show-Calendar $wnd $true
     $first=$watch.Elapsed.TotalMilliseconds
+    Assert-That ($script:dateParseCalls -eq 31) 'Each distinct due date should be parsed once per render'
     Assert-That ($grid.Children.Count -eq 42) 'Expected 42 calendar cells'
     $oldCell=$grid.Children[0]
     $script:tasks[-1].title='outside-month edit'
@@ -58,13 +67,13 @@ try {
     $script:calendarDate=[datetime]'2027-02-16'
     Show-Calendar $wnd $true
     Assert-That (-not [object]::ReferenceEquals($oldCell,$grid.Children[0])) 'Changed selected day failed to repaint'
-    '500 tasks / WPF offscreen: new first draw {0:N1} ms, unchanged redraw {1:N1} ms.' -f $first,$unchanged
+    '503 tasks / WPF offscreen: new first draw {0:N1} ms, unchanged redraw {1:N1} ms.' -f $first,$unchanged
     if($baseline){
         $baselineSamples=@(1..5 | ForEach-Object { $watch.Restart(); Show-BaselineCalendar $wnd $true; $watch.Elapsed.TotalMilliseconds })
         $cachedSamples=@(1..5 | ForEach-Object { $watch.Restart(); Show-Calendar $wnd $true; $watch.Elapsed.TotalMilliseconds })
         $baseMedian=@($baselineSamples | Sort-Object)[2]
         $newMedian=@($cachedSamples | Sort-Object)[2]
-        '500 tasks / WPF offscreen unchanged median: prior {0:N1} ms; current {1:N1} ms.' -f $baseMedian,$newMedian
+        '503 tasks / WPF offscreen unchanged median: prior {0:N1} ms; current {1:N1} ms.' -f $baseMedian,$newMedian
     }
 } finally { $wnd.Close() }
 'PASS: unaffected calendar cells retained; count, selected day and phone events refresh.'

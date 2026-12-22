@@ -105,8 +105,8 @@ export class TodoWidget {
       fs.listFileSync(dir).filter((name: string) => /^f-\d+$/.test(name)).forEach((name: string) => {
         const id = name.slice(2);
         const rows = TodoWidget.rowsForId(context, id);
-        formProvider.updateForm(id, TodoWidget.binding(context, rows)).catch(() => {});
+        formProvider.updateForm(id, TodoWidget.binding(context, rows)).catch(() => { if (TodoWidget.last === data) { TodoWidget.last = ''; } });
       });
-    } catch (_) {}
+    } catch (_) { if (TodoWidget.last === data) { TodoWidget.last = ''; } }
   }
 }

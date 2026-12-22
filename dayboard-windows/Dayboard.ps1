@@ -2144,9 +2144,12 @@ function Show-Calendar($card, [bool]$mainView = $false) {
     $first = $month.AddDays(-(([int]$month.DayOfWeek + 6) % 7))
     $last = $first.AddDays(41)
     $dueCounts = @{}
+    $dateCache = @{}
     $selectedTasks = [Collections.Generic.List[string]]::new()
     foreach ($task in $script:tasks) {
-        $due = Read-TaskDueDate $task
+        $dateKey = [string]$task.dueDate
+        if (-not $dateCache.ContainsKey($dateKey)) { $dateCache[$dateKey] = Read-TaskDueDate $task }
+        $due = $dateCache[$dateKey]
         if ($due -and $due -ge $first -and $due -le $last) { $dueCounts[$due] = 1 + [int]$dueCounts[$due] }
         if (-not $mainView -and $due -eq $selected) {
             $status = if ($task.completedAt) { '已完成' } else { '待完成' }
