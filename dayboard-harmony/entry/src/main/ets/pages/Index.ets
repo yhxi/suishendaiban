@@ -143,7 +143,7 @@ struct Index {
   @State private editorPriority: number = 0;
   @State private editorDate: string = '';
   @State private showDatePicker: boolean = false;
-  @State private quickRescheduleTaskId: string = '';
+  @State private quickRescheduleTask: Todo | null = null;
   @State private quickRescheduleBase: string = '';
   @State private editorError: string = '';
   @State private editorReminder: string = '';
@@ -214,7 +214,7 @@ struct Index {
   }
 
   private openWidgetQuick(): void {
-    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen) { return; }
+    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen || this.quickRescheduleTask) { return; }
     if (TodoWidget.takeOverdue()) {
       this.screen = AppSection.Main;
       this.quickOpen = false;
@@ -263,7 +263,7 @@ struct Index {
   }
 
   onPageHide(): void {
-    this.quickRescheduleTaskId = '';
+    this.quickRescheduleTask = null;
     this.flushJournal();
     this.stopFocusTicker();
     this.stopPageTimers();
@@ -851,11 +851,15 @@ struct Index {
     this.rescheduleTo(task, quickRescheduleDate(dateKey(new Date()), choice));
   }
 
-  private rescheduleTo(task: Todo, due: string): void {
+  private rescheduleTo(task: Todo, due: string): boolean {
     const store = this.store;
     const current = this.tasks.find((row: Todo) => row.id === task.id);
-    if (!store || this.busy || !current || current.completedAt) { return; }
-    if (current.dueDate === due) { return; }
+    if (!store || this.busy) { return false; }
+    if (!current || current.completedAt) {
+      this.getUIContext().getPromptAction().showToast({ message: '这条待办已变更，请关闭面板后刷新。' });
+      return false;
+    }
+    if (current.dueDate === due) { return true; }
     try {
       store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
       this.undoExpectedDate = due;
@@ -866,9 +870,22 @@ struct Index {
         this.reminderMessage = '已改期；原提醒时刻已过，可在待办中重新设置。';
       }
       this.refresh();
+      return true;
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '改期未保存，请重试。' });
+      return false;
     }
+  }
+
+  private openQuickReschedule(taskId: string): void {
+    if (this.busy || !this.store) { return; }
+    const task = this.tasks.find((row: Todo) => row.id === taskId);
+    if (!task || task.completedAt) {
+      this.getUIContext().getPromptAction().showToast({ message: '这条待办已变更，请刷新后再试。' });
+      return;
+    }
+    this.quickRescheduleBase = dateKey(new Date());
+    this.quickRescheduleTask = task;
   }
 
   private async changeList(id: string, name: string, removing: boolean): Promise<string> {
@@ -1290,11 +1307,15 @@ struct Index {
   @Builder
   private quickReschedulePanel(task: Todo) {
     Column({ space: 12 }) {
-      Column({ space: 3 }) {
-        Text('改期').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#17392D')
-        Text(task.title).fontSize(12).fontColor('#526F60').maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      Row({ space: 8 }) {
+        Column({ space: 3 }) {
+          Text('改期').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#17392D')
+          Text(task.title).fontSize(12).fontColor('#526F60').maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Button('取消', { type: ButtonType.Normal }).height(36).fontSize(13).borderRadius(8)
+          .fontColor('#526F60').backgroundColor('#F2F5F2').onClick(() => { this.quickRescheduleTask = null; });
+      }.width('100%')
       Row({ space: 6 }) {
         ForEach(quickRescheduleDays(this.quickRescheduleBase || this.today), (day: RescheduleDay) => {
           Button({ type: ButtonType.Normal }) {
@@ -1309,8 +1330,7 @@ struct Index {
             .accessibilityText(day.caption + '，' + dayTitle(day.date) + '，' + day.weekday +
               (task.dueDate === day.date ? '，当前到期日' : ''))
             .onClick(() => {
-              this.quickRescheduleTaskId = '';
-              this.rescheduleTo(task, day.date);
+              if (this.rescheduleTo(task, day.date)) { this.quickRescheduleTask = null; }
             });
         }, (day: RescheduleDay) => day.date)
       }.width('100%')
@@ -1321,11 +1341,11 @@ struct Index {
         }.width('100%')
       }.width('100%').height(36).padding({ left: 10, right: 10 }).borderRadius(8).backgroundColor('#F5F7F5')
         .enabled(!this.busy).onClick(() => {
-          this.quickRescheduleTaskId = '';
+          this.quickRescheduleTask = null;
           const current = this.tasks.find((row: Todo) => row.id === task.id);
           if (current && !current.completedAt) { this.openEditor(current); this.showDatePicker = true; }
         });
-    }.width(256).padding(12).borderRadius(14).backgroundColor('#FFFFFF')
+    }.width('100%').constraintSize({ maxWidth: 420 }).padding(16).borderRadius(18).backgroundColor('#FFFFFF')
   }
 
   @Builder
@@ -1418,17 +1438,7 @@ struct Index {
           .constraintSize({ minWidth: 48 }).padding({ left: 8, right: 8 })
           .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
           .accessibilityText('为 ' + task.title + ' 选择新的到期日')
-          .onClick(() => {
-            this.quickRescheduleBase = dateKey(new Date());
-            this.quickRescheduleTaskId = this.quickRescheduleTaskId === task.id ? '' : task.id;
-          })
-          .bindPopup(this.quickRescheduleTaskId === task.id, {
-            builder: () => { this.quickReschedulePanel(task); }, placement: Placement.Bottom,
-            popupColor: '#FFFFFF', enableArrow: false,
-            onStateChange: (event) => {
-              if (!event.isVisible && this.quickRescheduleTaskId === task.id) { this.quickRescheduleTaskId = ''; }
-            }
-          })
+          .onClick(() => { this.openQuickReschedule(task.id); })
       }
     }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
   }
@@ -2750,7 +2760,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.quickRescheduleTaskId) { this.quickRescheduleTaskId = ''; return true; }
+    if (this.quickRescheduleTask) { this.quickRescheduleTask = null; return true; }
     if (this.bulkOpen) {
       if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; }
       else { this.closeBulkReschedule(); }
@@ -3292,7 +3302,7 @@ struct Index {
       }
     }.width('100%').height('100%').padding({ top: 16, bottom: 12, left: 15, right: 15 })
       .backgroundColor('#F2F5EF').alignItems(HorizontalAlign.Start)
-      .accessibilityLevel(this.drawerOpen ? 'no-hide-descendants' : 'auto')
+      .accessibilityLevel(this.drawerOpen || this.quickRescheduleTask ? 'no-hide-descendants' : 'auto')
   }
 
   build() {
@@ -3316,6 +3326,15 @@ struct Index {
           onJournal: () => { this.openJournal(); },
           onClose: () => { this.drawerOpen = false; }
         }).width('78%').height('100%').constraintSize({ maxWidth: 340 })
+      }
+      if (this.quickRescheduleTask) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Row().width('100%').height('100%').backgroundColor('#66153026')
+            .onClick(() => { this.quickRescheduleTask = null; }).accessibilityText('关闭改期面板')
+          Column() {
+            this.quickReschedulePanel(this.quickRescheduleTask)
+          }.width('100%').padding({ left: 15, right: 15, bottom: 14 })
+        }.width('100%').height('100%')
       }
     }.width('100%').height('100%')
   }

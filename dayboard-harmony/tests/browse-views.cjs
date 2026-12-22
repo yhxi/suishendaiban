@@ -7,7 +7,7 @@ const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages
 const compiled = ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS,target: ts.ScriptTarget.ES2021}}).outputText;
 const m = {exports:{}};
 new Function('module','exports','require',compiled)(m,m.exports,require);
-const {browseCardHeight,cardDateLabel,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,quickRescheduleDays,
+const {browseCardHeight,cardDateLabel,dateKey,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,quickRescheduleDays,
   canQuickReschedule,TaskViewCache,sameVisibleTasks,compareTasks} = m.exports;
 const today = '2026-12-15';
 const t = (id, dueDate, priority, completedAt = null) => ({id,dueDate,priority,completedAt,title:id,notes:''});
@@ -39,6 +39,35 @@ assert.equal(canQuickReschedule(t('later', '2027-01-03', 0), '2026-12-30'), fals
 assert.equal(canQuickReschedule(t('past', '2026-12-29', 0), '2026-12-30'), true);
 assert.equal(canQuickReschedule(t('undated', null, 0), '2026-12-30'), false);
 assert.equal(canQuickReschedule(t('done', '2026-12-31', 0, '2026-12-30T12:00:00'), '2026-12-30'), false);
+
+const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+const quickMethods = ['openQuickReschedule', 'rescheduleTo'].map(name => {
+  const start = indexSource.indexOf(`  private ${name}(`);
+  assert.notEqual(start, -1);
+  return indexSource.slice(start, indexSource.indexOf('\n  }', start) + 4);
+});
+const quickCode = ts.transpileModule(`class Index { ${quickMethods.join('\n')} }`, {
+  compilerOptions: { target: ts.ScriptTarget.ES2021 }
+}).outputText;
+const QuickIndex = new Function('dateKey', `${quickCode}\nreturn Index;`)(dateKey);
+const quickIndex = new QuickIndex();
+const savedDates = [];
+const messages = [];
+const dateRows = [t('overdue', '2026-12-21', 0), t('today', '2026-12-22', 0), t('tomorrow', '2026-12-23', 0)];
+Object.assign(quickIndex, {
+  tasks: dateRows, store: { enqueue: change => savedDates.push([change.taskId, change.fields.dueDate]) },
+  getUIContext: () => ({ getPromptAction: () => ({showToast: ({message}) => messages.push(message)}) }),
+  offerUndo: () => {}, display: () => {}, refresh: () => {}
+});
+for (const row of dateRows) {
+  quickIndex.openQuickReschedule(row.id);
+  assert.equal(quickIndex.quickRescheduleTask.id, row.id);
+  assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-25'), true);
+}
+assert.deepEqual(savedDates, dateRows.map(row => [row.id, '2026-12-25']));
+quickIndex.store.enqueue = () => { throw Error('write failure'); };
+assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-26'), false);
+assert.match(messages.at(-1), /改期未保存/);
 const todayView = new TaskViewCache();
 assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['c', 'a', 'd']);
 assert.deepEqual(todayView.list(tasks, today, '全部', '', today, '').map(x => x.id), ['a', 'b']);
