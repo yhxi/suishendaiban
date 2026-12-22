@@ -87,8 +87,62 @@ async function checkOfflineNotice() {
   assert.equal(index.lastSyncDiagnostic, '');
 }
 
+async function checkLocalEditOrder() {
+  const localStore = new TaskStore('/local-edits', account);
+  const initial = { ...row('local', 'Initial'), dueDate: '2026-12-20' };
+  localStore.accept(snap(1, [initial]));
+  const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+  const start = indexSource.indexOf('  private scheduleLocalFollowup(');
+  const method = indexSource.slice(start, indexSource.indexOf('\n  }', start) + 4);
+  const compiled = ts.transpileModule(`class Index { ${method} }`, {compilerOptions: {target: ts.ScriptTarget.ES2020}}).outputText;
+  const Index = new Function(`${compiled}\nreturn Index;`)();
+  const index = new Index();
+  let frameFinished;
+  const frame = new Promise(resolve => { frameFinished = resolve; });
+  const inFlight = [];
+  let revision = 1;
+  let cloudTask = initial;
+  let sendFirst;
+  const firstResponse = new Promise(resolve => { sendFirst = resolve; });
+  let upload;
+  const api = {
+    edit: async (_id, fields, base) => {
+      assert.equal(base.dueDate, cloudTask.dueDate);
+      inFlight.push(fields.dueDate);
+      if (inFlight.length === 1) await firstResponse;
+      cloudTask = { ...cloudTask, ...fields };
+      return snap(++revision, [cloudTask]);
+    },
+    tasks: async () => snap(revision, [cloudTask]),
+    seen: async () => ({ revision, harmony: { revision }, windows: { revision } })
+  };
+  Object.assign(index, {
+    store: localStore, afterLocalFrame: () => frame, updateWidget() {}, reconcileReminders() {},
+    refresh: () => { upload = SyncEngine.run(api, localStore, () => true, () => {
+      assert.equal(localStore.visible()[0].dueDate, '2026-12-23');
+    }); }
+  });
+  const edit = (dueDate, time) => localStore.enqueue({kind: 'edit', taskId: initial.id, time, fields: { dueDate }});
+  edit('2026-12-21', '2026-12-20T00:00:01Z');
+  index.scheduleLocalFollowup(localStore);
+  assert.equal(localStore.visible()[0].dueDate, '2026-12-21');
+  assert.deepEqual(inFlight, []);
+  frameFinished();
+  await Promise.resolve();
+  assert.deepEqual(inFlight, ['2026-12-21']);
+  edit('2026-12-22', '2026-12-20T00:00:02Z');
+  edit('2026-12-23', '2026-12-20T00:00:03Z');
+  assert.equal(localStore.visible()[0].dueDate, '2026-12-23');
+  assert.equal(new TaskStore('/local-edits', account).visible()[0].dueDate, '2026-12-23');
+  sendFirst();
+  await upload;
+  assert.deepEqual(inFlight, ['2026-12-21', '2026-12-22', '2026-12-23']);
+  assert.equal(localStore.pendingCount, 0);
+}
+
 (async () => {
   await checkOfflineNotice();
+  await checkLocalEditOrder();
   files.set('/mock/tasks-' + account + '.json', JSON.stringify({
     version: 1, tasks: [], pending: [change('a', 'A'), change('a', 'Amend', 'edit'), change('b', 'B')]
   }));

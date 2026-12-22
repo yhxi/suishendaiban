@@ -57,7 +57,8 @@ const dateRows = [t('overdue', '2026-12-21', 0), t('today', '2026-12-22', 0), t(
 Object.assign(quickIndex, {
   tasks: dateRows, store: { enqueue: change => savedDates.push([change.taskId, change.fields.dueDate]) },
   getUIContext: () => ({ getPromptAction: () => ({showToast: ({message}) => messages.push(message)}) }),
-  offerUndo: () => {}, display: () => {}, refresh: () => {}
+  offerUndo: () => {}, display: (_store, localEdit) => { assert.equal(localEdit, true); },
+  refresh: () => { throw Error('upload started inside the local edit handler'); }
 });
 for (const row of dateRows) {
   quickIndex.openQuickReschedule(row.id);

@@ -1,5 +1,6 @@
 import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
+import { FrameCallback } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
@@ -35,6 +36,17 @@ import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
 
 enum AppSection {
   Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
+}
+
+class LocalEditFrame extends FrameCallback {
+  private complete: () => void;
+
+  constructor(complete: () => void) {
+    super();
+    this.complete = complete;
+  }
+
+  onIdle(_timeLeftInNano: number): void { this.complete(); }
 }
 
 @Entry
@@ -186,6 +198,7 @@ struct Index {
   private cloud: Cloud | null = null;
   private clock: number = -1;
   private store: TaskStore | null = null;
+  private localFollowup: TaskStore | null = null;
   private reminders: LocalReminders | null = null;
   private reminderApplying: boolean = false;
   private original: Todo | null = null;
@@ -308,7 +321,7 @@ struct Index {
     this.display(store);
   }
 
-  private display(store: TaskStore): void {
+  private display(store: TaskStore, localEdit: boolean = false): void {
     const nextTasks = store.visible();
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
     if (changed) { this.tasks = nextTasks; }
@@ -332,8 +345,39 @@ struct Index {
     if (this.screen === AppSection.Backup) { this.loadBackupHistory(store); }
     const wasReady = this.ready;
     this.ready = true;
-    if (changed || !wasReady) { this.updateWidget(); }
-    this.reconcileReminders();
+    if (localEdit) {
+      this.scheduleLocalFollowup(store);
+    } else if (this.localFollowup !== store) {
+      if (changed || !wasReady) { this.updateWidget(); }
+      this.reconcileReminders();
+    }
+  }
+
+  private afterLocalFrame(): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      const fallback = setTimeout(resolve, 80);
+      try {
+        this.getUIContext().postFrameCallback(new LocalEditFrame(() => {
+          clearTimeout(fallback);
+          resolve();
+        }));
+      } catch (_) {
+        // An inactive UI may not produce a frame. The timer releases the queued work.
+      }
+    });
+  }
+
+  private scheduleLocalFollowup(store: TaskStore): void {
+    if (this.localFollowup === store) { return; }
+    this.localFollowup = store;
+    this.afterLocalFrame().then(() => {
+      if (this.localFollowup !== store) { return; }
+      this.localFollowup = null;
+      if (this.store !== store) { return; }
+      this.refresh();
+      this.updateWidget();
+      this.reconcileReminders();
+    }).catch(() => {});
   }
 
   private updateWidget(): void {
@@ -530,6 +574,7 @@ struct Index {
     this.resetCalendarDelivery();
     this.updateCalendarSettings();
     this.store = null;
+    this.localFollowup = null;
     this.reminders = null;
     this.reminderMessage = '';
     this.reminderTimes = {};
@@ -659,10 +704,9 @@ struct Index {
     try {
       this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
         listId: this.newTaskList() || undefined });
-      this.display(store);
+      this.display(store, true);
       this.quickOpen = false;
       this.quickTitle = '';
-      this.refresh();
     } catch (_) {
       this.quickError = '无法写入手机存储，已保留输入。';
     }
@@ -690,8 +734,7 @@ struct Index {
     this.editorOpen = false;
     this.quickOpen = false;
     this.quickTitle = '';
-    this.display(store);
-    this.refresh();
+    this.display(store, true);
     return '';
   }
 
@@ -722,8 +765,7 @@ struct Index {
     this.filter = '全部';
     this.selectedList = '';
     this.query = '';
-    this.display(store);
-    this.refresh();
+    this.display(store, true);
     this.getUIContext().getPromptAction().showToast({ message: '已添加 ' + count.toString() + ' 条待办。' });
   }
 
@@ -765,6 +807,7 @@ struct Index {
     this.busy = true;
     this.reminderApplying = true;
     let taskId = original?.id ?? '';
+    let saved = false;
     try {
       const time = new Date().toISOString();
       if (original) {
@@ -789,11 +832,13 @@ struct Index {
         taskId = this.addLocal(store, fields);
         this.quickTitle = '';
       }
-      this.display(store);
+      this.display(store, true);
+      saved = true;
       this.editorOpen = false;
       this.reminderMessage = '';
       if (reminders && schedulingChange && !original?.completedAt) {
         try {
+          await this.afterLocalFrame();
           if (reminder) {
             await reminders.set(taskId, title, dueDate, reminder);
           } else {
@@ -808,8 +853,7 @@ struct Index {
     } finally {
       this.reminderApplying = false;
       this.busy = false;
-      this.reconcileReminders();
-      this.refresh();
+      if (saved) { this.scheduleLocalFollowup(store); }
     }
   }
 
@@ -826,8 +870,7 @@ struct Index {
         fields: {}, completed: completed });
       this.undoExpectedDone = completed;
       this.offerUndo(current, 'completion');
-      this.display(store);
-      this.refresh();
+      this.display(store, true);
     } catch (_) {
       this.display(store);
       this.getUIContext().getPromptAction().showToast({ message: '无法保存勾选状态，请重试。' });
@@ -868,12 +911,11 @@ struct Index {
       store.enqueue({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
       this.undoExpectedDate = due;
       this.offerUndo(current, 'date');
-      this.display(store);
+      this.display(store, true);
       const reminder = this.reminders?.timeFor(task.id) ?? '';
       if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
         this.reminderMessage = '已改期；原提醒时刻已过，可在待办中重新设置。';
       }
-      this.refresh();
       return true;
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '改期未保存，请重试。' });
@@ -924,8 +966,7 @@ struct Index {
       store.removeTasks([task]);
       this.offerUndo(task, 'delete');
       this.editorOpen = false;
-      this.display(store);
-      this.refresh();
+      this.display(store, true);
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '无法保存删除操作，请重试。' });
     }
@@ -960,8 +1001,7 @@ struct Index {
       this.undoTask = null;
       clearTimeout(this.undoTimer);
       if (changed) {
-        this.display(store);
-        this.refresh();
+        this.display(store, true);
       } else {
         this.getUIContext().getPromptAction().showToast({ message: '待办已变更，无法撤销。' });
       }
@@ -1191,6 +1231,10 @@ struct Index {
       this.filter, this.query, this.today, this.selectedList);
   }
 
+  private taskRowKey(task: Todo): string {
+    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId]);
+  }
+
   private selectDay(day: CalendarDay): void {
     this.selectedDay = day.date;
   }
@@ -1301,8 +1345,7 @@ struct Index {
     }
     try {
       store.enqueue({ kind: 'edit', taskId: current.id, time: new Date().toISOString(), fields: { listId: listId } });
-      this.display(store);
-      this.refresh();
+      this.display(store, true);
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '移动未保存，请重试。' });
     }
@@ -1320,8 +1363,7 @@ struct Index {
     }
     if (!count) { return '有待办已移动或删除，请重新核对所选待办。'; }
     this.bulkMoveTarget = '';
-    this.display(store);
-    this.refresh();
+    this.display(store, true);
     this.getUIContext().getPromptAction().showToast({ message: '已移入 ' + count.toString() + ' 项待办。' });
     return '';
   }
@@ -1683,7 +1725,7 @@ struct Index {
               ListItem() { this.taskRow(entry.item) }
                 .swipeAction({ end: () => { this.deleteAction(entry.item); }, edgeEffect: SwipeEdgeEffect.None })
             })
-            .key((task: Todo) => task.id + ':' + task.updatedAt)
+            .key((task: Todo) => this.taskRowKey(task))
             .virtualScroll()
         }
         if (section === '日历' && this.systemCalendarCount(this.selectedDay) > 0) {
@@ -1778,7 +1820,7 @@ struct Index {
       ForEach(day.tasks, (task: Todo) => {
         ListItem() { this.taskRow(task) }
           .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
-      }, (task: Todo) => task.id + ':' + task.updatedAt)
+      }, (task: Todo) => this.taskRowKey(task))
       if (day.events.length) {
         ListItem() { this.browseEventHeading(day.events.length) }
         ForEach(day.events, (event: SharedCalendarEvent) => {
@@ -1859,7 +1901,7 @@ struct Index {
                 ForEach(day.tasks, (task: Todo) => {
                   ListItem() { this.taskRow(task) }
               .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
-                }, (task: Todo) => task.id + ':' + task.updatedAt)
+                }, (task: Todo) => this.taskRowKey(task))
               }
               if (day.events.length) {
                 ListItem() { this.browseEventHeading(day.events.length) }
@@ -2317,8 +2359,7 @@ struct Index {
           this.undoTask = null;
           clearTimeout(this.undoTimer);
         }
-        this.display(store);
-        this.refresh();
+        this.display(store, true);
       }
       this.deletedTasks = store.recentlyDeleted();
     } catch (_) {
@@ -2995,8 +3036,7 @@ struct Index {
       return;
     }
     this.closeBulkReschedule();
-    this.display(store);
-    this.refresh();
+    this.display(store, true);
     this.getUIContext().getPromptAction().showToast({ message: '已在本机改期 ' + count.toString() + ' 项。' });
   }
 
@@ -3122,8 +3162,7 @@ struct Index {
       this.backupDocument = null;
       this.backupMessage = current.lists.length || current.tasks.length ?
         '恢复内容已保存到本机，可在明细核对同步进度。' : '本次未新增项目，可在明细查看重复和冲突。';
-      this.display(store);
-      this.refresh();
+      this.display(store, true);
     } catch (error) {
       this.backupMessage = (error as Error).message || '无法恢复备份。';
     }
