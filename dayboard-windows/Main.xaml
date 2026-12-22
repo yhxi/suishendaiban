@@ -75,6 +75,7 @@
                                 <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
+                                <Button x:Name="ManageLists" Content="管理自定义清单" Style="{DynamicResource RailButton}" ToolTip="新建、重命名或删除自定义清单"/>
                                 <Button x:Name="BulkRescheduleTasks" Content="批量改期" Style="{DynamicResource RailButton}" ToolTip="选择多条待办，一次调整到期日"/>
                             </StackPanel>
                         </ScrollViewer>
@@ -136,7 +137,7 @@
                                     </ComboBox>
                                     <Label Target="{Binding ElementName=TaskSearch}" Content="搜索任务" Padding="0" Foreground="#596F67" VerticalAlignment="Center"/>
                                 </DockPanel>
-                                <TextBox x:Name="TaskSearch" Height="32" ToolTip="搜索任务标题和备注" AutomationProperties.Name="搜索任务"/>
+                                <TextBox x:Name="TaskSearch" Height="32" ToolTip="搜索标题、备注和标签；#标签 精确匹配" AutomationProperties.Name="搜索任务"/>
                             </StackPanel>
                             <StackPanel>
                             <TextBlock x:Name="DateStamp" Foreground="#596F67" FontSize="13"/>
@@ -191,7 +192,7 @@
                                 <Button x:Name="CancelEdit" DockPanel.Dock="Right" Content="取消" Visibility="Collapsed" Margin="0,0,5,0"/>
                                 <Button x:Name="TaskTemplates" Content="从模板添加" DockPanel.Dock="Right" Margin="0,0,5,0"
                                         ToolTip="预览并使用待办模板"/>
-                                <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注、清单、重复与优先级"/>
+                                <Button x:Name="ShowTaskDetails" DockPanel.Dock="Right" Content="更多" Margin="0,0,5,0" ToolTip="备注、标签、清单、重复与优先级"/>
                                 <Button x:Name="ClearDueDate" DockPanel.Dock="Right" Content="×" Visibility="Collapsed"
                                         Margin="0,0,5,0" Padding="8,4" ToolTip="清除到期日期" AutomationProperties.Name="清除到期日期"/>
                                 <DatePicker x:Name="DueDate" DockPanel.Dock="Right" Language="zh-CN" Width="164" Margin="0,0,6,0" Style="{DynamicResource TaskDuePicker}"
@@ -222,6 +223,10 @@
                                 </Grid>
                             </DockPanel>
                             <Grid x:Name="TaskDetails" Visibility="Collapsed" Margin="6,8,2,0">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
@@ -262,6 +267,12 @@
                                     <ComboBox x:Name="TaskList" Width="108" Margin="6,0,0,0" Style="{DynamicResource TaskOptionCombo}"
                                               DisplayMemberPath="name" SelectedValuePath="id" ToolTip="归属清单" AutomationProperties.Name="归属清单"/>
                                 </StackPanel>
+                                <DockPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0">
+                                    <TextBlock DockPanel.Dock="Left" Text="标签（逗号分隔）" Foreground="#536B60" VerticalAlignment="Center" Margin="1,0,9,0"/>
+                                    <TextBox x:Name="TaskTags" Height="30" MaxLength="300" VerticalContentAlignment="Center"
+                                             ToolTip="最多 8 个标签，每个 20 字，用逗号或顿号分隔；留空清除全部"
+                                             AutomationProperties.Name="待办标签，以逗号或顿号分隔"/>
+                                </DockPanel>
                             </Grid>
                             </StackPanel>
                         </Border>

@@ -17,8 +17,8 @@ const { HolidayCalendar } = load('Holidays');
 const { syncNotice,syncFailureAdvice,copyTaskDraft } = load('MobileUx');
 const today='2027-02-05';
 const done={id:'a',title:'例行任务',completedAt:'2027-02-05T04:00:00Z',createdAt:'2027-02-01T04:00:00Z',
-  updatedAt:'2027-02-02T04:00:00Z',notes:'内容',priority:1,listId:'work',dueDate:today,repeat:'weekly'};
-assert.deepEqual(copyTaskDraft(done),{title:done.title,notes:done.notes,priority:1,listId:'work',dueDate:today,repeat:'none'});
+  updatedAt:'2027-02-02T04:00:00Z',notes:'内容',priority:1,listId:'work',dueDate:today,repeat:'weekly',tags:['工作']};
+assert.deepEqual(copyTaskDraft(done),{title:done.title,notes:done.notes,priority:1,listId:'work',dueDate:today,repeat:'none',tags:['工作']});
 assert.equal(done.repeat,'weekly');
 assert.equal(syncNotice(false,0,0,'',true,true),'quiet');
 assert.equal(syncNotice(false,0,0,'',true,false),'loading');

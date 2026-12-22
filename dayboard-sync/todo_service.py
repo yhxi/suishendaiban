@@ -20,10 +20,11 @@ def now():
 
 
 class ApiError(Exception):
-    def __init__(self, status, message, conflicts=None):
+    def __init__(self, status, message, conflicts=None, field=None):
         super().__init__(message)
         self.status = status
         self.conflicts = conflicts
+        self.field = field
 
 
 def task_id(value):
@@ -34,6 +35,27 @@ def task_id(value):
     if canonical != value or canonical is None:
         raise ApiError("400 Bad Request", "待办编号无效。")
     return canonical
+
+
+def name_key(name):
+    """Use matching trim/lower semantics across the native clients."""
+    return name.strip().lower()
+
+
+def task_tags(value):
+    if not isinstance(value, list) or len(value) > 8:
+        raise ApiError("400 Bad Request", "待办标签最多 8 个。", field="tags")
+    result, seen = [], set()
+    for tag in value:
+        if (not isinstance(tag, str) or not 1 <= len(tag.strip()) <= 20
+                or any(0xD800 <= ord(char) <= 0xDFFF for char in tag)):
+            raise ApiError("400 Bad Request", "每个标签须为 1–20 个字符。", field="tags")
+        tag = tag.strip()
+        key = name_key(tag)
+        if key not in seen:
+            seen.add(key)
+            result.append(tag)
+    return result
 
 
 def fields(body, creating=False):
@@ -74,6 +96,8 @@ def fields(body, creating=False):
         if value not in ("none", "daily", "weekly", "monthly"):
             raise ApiError("400 Bad Request", "重复频率无效。")
         result["repeat"] = value
+    if creating or "tags" in body:
+        result["tags"] = task_tags(body.get("tags", []))
     return result
 
 
@@ -190,6 +214,9 @@ class Workspace:
                     id TEXT PRIMARY KEY, listId TEXT, repeat TEXT NOT NULL, repeatAnchor INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS task_organization_list ON task_organization (listId);
+                CREATE TABLE IF NOT EXISTS task_tags (
+                    id TEXT PRIMARY KEY, tags TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS system_calendar (
                     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                     events TEXT NOT NULL, updatedAt TEXT NOT NULL
@@ -252,14 +279,20 @@ class Workspace:
         for row in db.execute("SELECT platform, revision, checkedAt FROM clients"):
             snapshot[row["platform"]] = {"revision": row["revision"], "checkedAt": row["checkedAt"]}
         if include_tasks:
-            snapshot["tasks"] = [
-                dict(row) for row in db.execute(
-                    """SELECT t.*, o.listId, COALESCE(o.repeat, 'none') AS repeat
-                       FROM tasks t LEFT JOIN task_organization o ON t.id=o.id
-                       WHERE t.id NOT IN (SELECT id FROM deleted_tasks)
-                       ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id"""
-                )
-            ]
+            tasks = []
+            for row in db.execute(
+                """SELECT t.*, o.listId, COALESCE(o.repeat, 'none') AS repeat,
+                          COALESCE(g.tags, '[]') AS tags
+                   FROM tasks t LEFT JOIN task_organization o ON t.id=o.id
+                   LEFT JOIN task_tags g ON t.id=g.id
+                   WHERE t.id NOT IN (SELECT id FROM deleted_tasks)
+                   ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id"""
+            ):
+                task = dict(row)
+                task["tags"] = json.loads(task["tags"])
+                tasks.append(task)
+            snapshot["tasks"] = tasks
+            snapshot["tagsSupported"] = True
             snapshot["lists"] = [dict(row) for row in db.execute("SELECT id, name FROM lists ORDER BY name, id")]
         return snapshot
 
@@ -342,6 +375,29 @@ class Workspace:
                             repeat=excluded.repeat, repeatAnchor=excluded.repeatAnchor""",
                        (identifier, list_id, repeat, anchor))
 
+    @staticmethod
+    def tags_for(db, identifier):
+        row = db.execute("SELECT tags FROM task_tags WHERE id=?", (identifier,)).fetchone()
+        return json.loads(row["tags"]) if row else []
+
+    @staticmethod
+    def save_tags(db, identifier, tags):
+        if not tags:
+            db.execute("DELETE FROM task_tags WHERE id=?", (identifier,))
+        else:
+            db.execute("""INSERT INTO task_tags (id,tags) VALUES (?,?)
+                          ON CONFLICT(id) DO UPDATE SET tags=excluded.tags""",
+                       (identifier, json.dumps(tags, ensure_ascii=False, separators=(",", ":"))))
+
+    @staticmethod
+    def ensure_unique_list_name(db, identifier, name):
+        # BEGIN IMMEDIATE already holds the write lock, so this check and the following
+        # write are atomic. Avoid a UNIQUE schema migration that could break legacy duplicates.
+        key = name_key(name)
+        if any(name_key(row["name"]) == key for row in
+               db.execute("SELECT name FROM lists WHERE id<>?", (identifier,))):
+            raise ApiError("409 Conflict", "已有同名清单，请换一个名称。", field="listName")
+
     def mutate_list(self, identifier, method, body=None):
         identifier = task_id(identifier)
         name = list_name(body) if method != "DELETE" else None
@@ -352,6 +408,7 @@ class Workspace:
                 if current is None:
                     if db.execute("SELECT 1 FROM deleted_lists WHERE id=?", (identifier,)).fetchone():
                         raise ApiError("409 Conflict", "这份清单已删除，请重新创建。")
+                    self.ensure_unique_list_name(db, identifier, name)
                     if db.execute("SELECT COUNT(*) FROM lists").fetchone()[0] >= 100:
                         raise ApiError("409 Conflict", "自定义清单最多 100 份。")
                     db.execute("INSERT INTO lists (id,name) VALUES (?,?)", (identifier, name))
@@ -360,6 +417,7 @@ class Workspace:
                 if current is None:
                     raise ApiError("404 Not Found", "这份清单不存在。")
                 if current["name"] != name:
+                    self.ensure_unique_list_name(db, identifier, name)
                     db.execute("UPDATE lists SET name=? WHERE id=?", (name, identifier))
                     changed = True
             elif current is not None:
@@ -390,6 +448,7 @@ class Workspace:
                               VALUES (?,?,?,NULL,?,?,?,?)""",
                            (identifier, data["title"], due, timestamp, timestamp, data["notes"], data["priority"]))
                 self.organize(db, identifier, self.valid_list(db, data["listId"]), repeat, anchor)
+                self.save_tags(db, identifier, data["tags"])
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
@@ -419,6 +478,8 @@ class Workspace:
             done = data.get("completed", current["completedAt"] is not None)
             notes = data.get("notes", current["notes"])
             priority = data.get("priority", current["priority"])
+            current_tags = self.tags_for(db, identifier)
+            tags = data.get("tags", current_tags)
             metadata = db.execute("SELECT * FROM task_organization WHERE id=?", (identifier,)).fetchone()
             current_list = metadata["listId"] if metadata else None
             current_repeat = metadata["repeat"] if metadata else "none"
@@ -434,9 +495,9 @@ class Workspace:
                 anchor = metadata["repeatAnchor"] if metadata and due_date == current["dueDate"] else None
                 anchor = anchor or date.fromisoformat(due_date).day
             was_done = current["completedAt"] is not None
-            if (title, due_date, done, notes, priority, list_id, repeat) != (
+            if (title, due_date, done, notes, priority, list_id, repeat, tags) != (
                 current["title"], current["dueDate"], was_done, current["notes"], current["priority"],
-                current_list, current_repeat
+                current_list, current_repeat, current_tags
             ):
                 timestamp = now()
                 completed = (current["completedAt"] or timestamp) if done else None
@@ -451,9 +512,12 @@ class Workspace:
                                       VALUES (?,?,?,NULL,?,?,?,?)""",
                                    (next_id, title, following, timestamp, timestamp, notes, priority))
                         self.organize(db, next_id, list_id, repeat, anchor)
+                        self.save_tags(db, next_id, tags)
                 db.execute("""UPDATE tasks SET title=?, dueDate=?, completedAt=?, updatedAt=?, notes=?, priority=? WHERE id=?""",
                            (title, due_date, completed, timestamp, notes, priority, identifier))
                 self.organize(db, identifier, list_id, repeat, anchor)
+                if tags != current_tags:
+                    self.save_tags(db, identifier, tags)
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
             return self.snapshot(db, include_tasks=True)
 
@@ -489,12 +553,12 @@ class Workspace:
                 imported_timestamp(entry.get("completedAt"), required=False),
                 imported_timestamp(entry.get("createdAt"), required=True),
                 imported_timestamp(entry.get("updatedAt"), required=True),
-                data["notes"], data["priority"], data["listId"], data["repeat"],
+                data["notes"], data["priority"], data["listId"], data["repeat"], data["tags"],
             ))
         with self.transaction(write=True) as db:
             changes = db.total_changes
             for row in rows:
-                identifier, _, due, _, _, _, _, _, list_id, repeat = row
+                identifier, _, due, _, _, _, _, _, list_id, repeat, tags = row
                 if repeat != "none" and not due:
                     raise ApiError("400 Bad Request", "重复待办须设置日期。")
                 inserted = db.execute("""INSERT OR IGNORE INTO tasks
@@ -503,6 +567,7 @@ class Workspace:
                 if inserted.rowcount:
                     anchor = date.fromisoformat(due).day if repeat == "monthly" else None
                     self.organize(db, identifier, self.valid_list(db, list_id), repeat, anchor)
+                    self.save_tags(db, identifier, tags)
             if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] > 3000:
                 raise ApiError("409 Conflict", "合并后待办数量超出工作区上限。")
             if db.total_changes > changes:
@@ -635,7 +700,8 @@ def create_application(path=None, token_hash=None):
             method = environ["REQUEST_METHOD"]
             if path == "/healthz" and method == "GET":
                 result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True,
-                          "systemCalendar": True, "systemCalendarMerge": True, "systemCalendarReceipts": True}
+                          "systemCalendar": True, "systemCalendarMerge": True, "systemCalendarReceipts": True,
+                          "tagsSupported": True, "uniqueListNames": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -651,7 +717,7 @@ def create_application(path=None, token_hash=None):
                 elif path == "/v1/tasks" and method == "GET":
                     result = workspace.get()
                 elif path == "/v1/tasks" and method == "POST":
-                    result = workspace.create(read_body(environ))
+                    result = workspace.create(read_body(environ, limit=16384))
                 elif path == "/v1/tasks/merge" and method == "POST":
                     result = workspace.merge(read_body(environ, limit=1024 * 1024))
                 elif re.fullmatch(r"/v1/tasks/[^/]+", path) and method == "DELETE":
@@ -685,6 +751,8 @@ def create_application(path=None, token_hash=None):
             status, result = error.status, {"message": str(error)}
             if error.conflicts:
                 result["conflicts"] = error.conflicts
+            if error.field:
+                result["field"] = error.field
         except sqlite3.OperationalError:
             status, result = "503 Service Unavailable", {"message": "存储暂时不可用。"}
         data = json.dumps(result, ensure_ascii=False).encode("utf-8")

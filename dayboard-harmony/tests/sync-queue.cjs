@@ -220,8 +220,9 @@ async function checkLocalEditOrder() {
 
 async function localListAndAsyncDate() {
   const store = new TaskStore('/async-list',account);
-  const source = {...row('local-test','test'),dueDate:'2026-12-22'};
-  store.accept({...snap(1,[source]),lists:[{id:'existing',name:'Work'}]});
+  const source = {...row('local-test','test'),dueDate:'2026-12-22',tags:['项目','工作'],listId:'existing'};
+  store.accept({...snap(1,[source]),lists:[{id:'existing',name:'Work'}],tagsSupported:true});
+  assert.equal(store.tagsSupport,true);
   await assert.rejects(()=>store.createList(' work '), /已有同名清单/);
   assert.equal(store.pendingCount,0);
   await store.createList('学习');
@@ -239,5 +240,48 @@ async function localListAndAsyncDate() {
   release(); await write; await waiting; io.fsync=original;
   assert.equal(store.visible()[0].dueDate,'2026-12-25');
   assert.equal(new TaskStore('/async-list',account).visible()[0].dueDate,'2026-12-25');
-  console.log('PASS: case/space duplicate prevention, durable offline list creation, async local date commit and sync barrier');
+
+  assert.deepEqual(store.visible()[0].tags,['项目','工作']);
+  await store.renameList('existing','项目');
+  assert.equal(store.lists.find(list=>list.id==='existing').name,'项目');
+  await assert.rejects(()=>store.renameList('existing','学习'),/已有同名清单/);
+  await store.removeList('existing');
+  assert.equal(store.lists.some(list=>list.id==='existing'),false);
+  assert.equal(store.visible()[0].listId,null);
+  await store.enqueueAsync({kind:'edit',taskId:source.id,time:'2026-12-22T08:00:10Z',fields:{tags:['家里','工作']}});
+  const restoredAgain=new TaskStore('/async-list',account);
+  assert.equal(restoredAgain.visible()[0].listId,null);
+  assert.deepEqual(restoredAgain.visible()[0].tags,['家里','工作']);
+  assert.equal(restoredAgain.tagsSupport,true);
+  const race = new TaskStore('/race-list',account);
+  race.accept({...snap(1,[]),lists:[],tagsSupported:true});
+  await race.createList('竞争');
+  const rejectedAdd=race.next();
+  race.reject(rejectedAdd,409,'listName');
+  assert.match(race.lists[0].name,/待处理/);
+  race.accept({...snap(2,[]),lists:[{id:'remote',name:'竞争'}],tagsSupported:true});
+  assert.equal(race.failedCount,1);
+  await assert.rejects(()=>race.renameList(rejectedAdd.taskId,'竞争'),/已有同名清单/);
+  await race.renameList(rejectedAdd.taskId,'新名字');
+  assert.equal(race.failedCount,0);
+  assert.equal(race.next().fields.title,'新名字');
+  assert.equal(race.lists.find(x=>x.id===rejectedAdd.taskId).name,'新名字');
+
+  const operations=[];
+  let cloudRows=[source], cloudLists=[{id:'existing',name:'Work'}], rev=1;
+  const snapshot=()=>({...snap(rev,cloudRows),lists:cloudLists,tagsSupported:true});
+  const api={
+    saveList:async(id,name,create)=>{ operations.push(create?'add-list':'rename-list');
+      cloudLists=create?cloudLists.concat({id,name}):cloudLists.map(x=>x.id===id?{id,name}:x); rev++;return snapshot(); },
+    removeList:async(id)=>{operations.push('remove-list');cloudLists=cloudLists.filter(x=>x.id!==id);
+      cloudRows=cloudRows.map(x=>x.listId===id?{...x,listId:null}:x);rev++;return snapshot();},
+    edit:async(id,fields)=>{operations.push(fields.tags?'tags':'date');cloudRows=cloudRows.map(x=>x.id===id?{...x,...fields}:x);rev++;return snapshot();},
+    tasks:async()=>snapshot(),seen:async()=>({revision:rev,harmony:{revision:rev},windows:{revision:rev}})
+  };
+  await SyncEngine.run(api,restoredAgain,()=>true,()=>{});
+  assert.deepEqual(operations,['add-list','date','rename-list','remove-list','tags']);
+  assert.equal(restoredAgain.pendingCount,0);
+  assert.equal(restoredAgain.visible()[0].listId,null);
+  assert.deepEqual(restoredAgain.visible()[0].tags,['家里','工作']);
+  console.log('PASS: local list operations upload in order, tags round-trip, duplicate collision recovery and date commit');
 }

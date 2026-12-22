@@ -33,7 +33,7 @@ const list = { id: '22222222-2222-4222-8222-222222222222', name: 'Work' };
 const timestamp = '2026-12-16T09:10:11.0000000+00:00';
 const task = {
   id: '11111111-1111-4111-8111-111111111111',
-  title: 'Finish', notes: 'Details', priority: 1, dueDate: '2026-12-30', listId: list.id, repeat: 'weekly',
+  title: 'Finish', notes: 'Details', priority: 1, tags: ['项目','工作'], dueDate: '2026-12-30', listId: list.id, repeat: 'weekly',
   createdAt: timestamp, updatedAt: timestamp, completedAt: timestamp
 };
 const backup = JSON.parse(JSON.stringify(makeBackup([task], [list])));
@@ -42,6 +42,7 @@ assert.deepEqual(planBackup(backup, [{ ...task, title: 'Changed' }], [list]).con
 const plan = planBackup(backup, [], []);
 assert.equal(plan.tasks[0].id, 'e6af5ebf-314e-429f-86a6-fc267207d23f');
 assert.equal(plan.tasks[0].listId, plan.lists[0].id);
+assert.deepEqual(plan.tasks[0].tags,['项目','工作']);
 assert.equal(plan.tasks[0].completedAt, timestamp);
 assert.equal(plan.tasks[0].repeat, 'weekly');
 assert.equal(planBackup(backup, plan.tasks, plan.lists).duplicates, 1);

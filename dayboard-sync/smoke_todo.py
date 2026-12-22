@@ -31,8 +31,10 @@ def verify(base, key, legacy_key, legacy_task):
 
     request("/v1/tasks", token="", status=401)
     request("/v1/tasks", token=legacy_key, status=401)
+    health = request("/healthz")
+    assert health["tagsSupported"] and health["uniqueListNames"]
     initial = request("/v1/tasks")
-    assert initial["revision"] == 0 and initial["tasks"] == []
+    assert initial["revision"] == 0 and initial["tasks"] == [] and initial["tagsSupported"]
     first = {"id": str(uuid.uuid4()), "title": "双端测试", "dueDate": "2027-01-05", "notes": "会议备忘", "priority": 2}
     saved = request("/v1/tasks", "POST", first)
     assert saved["revision"] == 1 and request("/v1/tasks", "POST", first)["revision"] == 1
@@ -92,6 +94,23 @@ def verify(base, key, legacy_key, legacy_task):
     assert conflict["conflicts"] == {"notes": "Phone edit"}
     request(task_path, "PATCH", {"notes": "PC edit", "base": {"notes": "Phone edit"}})
     assert next(row for row in request("/v1/tasks")["tasks"] if row["id"] == first["id"])["notes"] == "PC edit"
+    request(task_path, "PATCH", {"tags": [" 工作 ", "Urgent", "urgent"]}, platform="harmony")
+    updated = next(row for row in request("/v1/tasks")["tasks"] if row["id"] == first["id"])
+    assert updated["tags"] == ["工作", "Urgent"]
+    request(task_path, "PATCH", {"notes": "legacy client update"})
+    updated = next(row for row in request("/v1/tasks", platform="harmony")["tasks"] if row["id"] == first["id"])
+    assert updated["tags"] == ["工作", "Urgent"]
+    request("/v1/lists", "POST", {"id": str(uuid.uuid4()), "name": " Work "}, platform="harmony")
+    duplicate = request("/v1/lists", "POST", {"id": str(uuid.uuid4()), "name": "work"}, status=409)
+    assert duplicate == {"message": "已有同名清单，请换一个名称。", "field": "listName"}
+    assert len(request("/v1/tasks")["lists"]) == 1
+    # Max-length non-ASCII fields including tags fit in the bounded task POST body.
+    large = {"id": str(uuid.uuid4()), "title": "中" * 160, "notes": "笔" * 1000,
+             "tags": [str(index) + "签" * 19 for index in range(8)]}
+    sent = request("/v1/tasks", "POST", large, platform="windows")
+    assert next(task for task in sent["tasks"] if task["id"] == large["id"])["tags"] == large["tags"]
+
+
 
 
 def main():

@@ -16,6 +16,7 @@ function Get-Function([string]$source,[string]$name) {
     $node.Extent.Text
 }
 $source=Read-AppResource Dayboard.ps1
+. "$p\TaskBackup.ps1"
 foreach($name in 'Read-TaskDueDate','Read-HolidayCalendar','New-Brush','Show-Calendar') {
     . ([scriptblock]::Create((Get-Function $source $name)))
 }

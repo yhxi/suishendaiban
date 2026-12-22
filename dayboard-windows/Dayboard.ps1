@@ -1,4 +1,4 @@
-param([string]$SmokeDirectory)
+﻿param([string]$SmokeDirectory)
 
 $ErrorActionPreference = 'Stop'
 $script:smokeMode = [bool]$SmokeDirectory
@@ -807,10 +807,119 @@ function New-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority 
         dueDate = $dueDate
         notes = $notes
         priority = $priority
+        tags = @()
     }
 }
 
 function Can-UseLists { return (-not $script:syncState -or $script:supportsLists) }
+function Can-UseTags { return (-not $script:syncState -or $script:supportsTags) }
+function Assert-UniqueListName([string]$name,[string]$excludeId='') {
+    $clean=$name.Trim()
+    if (-not $clean -or $clean.Length -gt 40) { throw '清单名称须为 1–40 个字符。' }
+    if (@($script:lists | Where-Object { $_.id -ne $excludeId -and [string]::Equals(([string]$_.name).Trim(),$clean,[StringComparison]::OrdinalIgnoreCase) }).Count) { throw '已有同名清单，请换一个名称。' }
+    $clean
+}
+# Save first locally; request cloud upload only after the atomic profile write.
+function Save-CustomList([string]$id,[string]$name) {
+    if (-not (Can-UseLists)) { throw '云端尚未支持清单，请同步后再试。' }
+    $name=Assert-UniqueListName $name $id
+    if (-not $id) {
+        if ($script:lists.Count -ge 100) { throw '最多 100 个自定义清单。' }
+        $id=[guid]::NewGuid().ToString()
+        $rows=@($script:lists)+@([pscustomobject]@{id=$id;name=$name})
+        Save-Tasks $script:tasks (New-SyncOperation 'POST' '/v1/lists' @{id=$id;name=$name}) $rows
+    } else {
+        $current=$script:lists | Where-Object id -eq $id | Select-Object -First 1
+        if (-not $current) { throw '清单已不存在。' }
+        if ($name -ceq $current.name) { return $id }
+        $rows=@(foreach ($list in $script:lists) { if ($list.id -eq $id) { [pscustomobject]@{id=$id;name=$name} } else { $list } })
+        $failed=@($script:syncState.pending | Where-Object {
+            $_.failedStatus -eq 409 -and (($_.method -eq 'POST' -and $_.path -eq '/v1/lists' -and $_.body.id -eq $id) -or
+                ($_.method -eq 'PATCH' -and $_.path -eq ('/v1/lists/'+$id)))
+        })
+        if ($failed.Count -and $script:syncState) {
+            # Resolve a rejected creation/update without changing its stable ID.
+            $first=$failed[0]
+            $pending=@(foreach($op in $script:syncState.pending) {
+                if ([object]::ReferenceEquals($op,$first)) {
+                    $body=@{name=$name}; if ($op.method -eq 'POST') { $body.id=$id }
+                    New-SyncOperation $op.method $op.path $body
+                } elseif ($op.method -eq 'PATCH' -and $op.path -eq ('/v1/lists/'+$id)) { continue } else { $op }
+            })
+            Write-MainSyncState @{schemaVersion=1;owner=$script:syncState.owner;tasks=$script:tasks;lists=$rows;supportsLists=$script:supportsLists;pending=$pending;revision=$null}
+            $script:lists=$rows
+            Set-MainSyncStatus "已保存到本机 · $($pending.Count) 项待上传"
+            Request-MainSync
+        } else { Save-Tasks $script:tasks (New-SyncOperation 'PATCH' ('/v1/lists/'+$id) @{name=$name}) $rows }
+    }
+    $id
+}
+function Remove-CustomList([string]$id) {
+    if (-not ($script:lists | Where-Object id -eq $id)) { throw '清单已不存在。' }
+    if (@($script:syncState.pending | Where-Object { $_.failedStatus -and (($_.path -eq '/v1/lists' -and $_.body.id -eq $id) -or $_.path -eq ('/v1/lists/'+$id)) }).Count) { throw '此清单有未处理的同步冲突，请先重命名。' }
+    $rows=@($script:lists | Where-Object id -ne $id)
+    $tasks=@(foreach($task in $script:tasks) {
+        if ($task.listId -eq $id) {
+            $copy=$task.PSObject.Copy()
+            $copy | Add-Member -NotePropertyName listId -NotePropertyValue $null -Force
+            $copy.updatedAt=[DateTimeOffset]::UtcNow.ToString('o')
+            $copy
+        } else { $task }
+    })
+    Save-Tasks $tasks (New-SyncOperation 'DELETE' ('/v1/lists/'+$id) @{}) $rows
+}
+function Open-CustomListManager($owner) {
+    if (-not (Can-UseLists)) { Set-Status '云端尚未支持自定义清单，请同步后再试。';return }
+    $markup=@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="管理自定义清单" Width="390" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" Background="White">
+ <StackPanel Margin="20">
+  <TextBlock Text="自定义清单" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
+  <TextBlock Text="输入新名称创建，或选中清单后重命名。" TextWrapping="Wrap" Foreground="#536B60"/>
+  <ListBox x:Name="Lists" DisplayMemberPath="name" Height="160" Margin="0,10,0,10"/>
+  <TextBox x:Name="NameInput" MaxLength="40" Height="32" AutomationProperties.Name="清单名称"/>
+  <TextBlock x:Name="Hint" Foreground="#A4293E" TextWrapping="Wrap" Margin="0,6,0,6"/>
+  <WrapPanel HorizontalAlignment="Right">
+   <Button x:Name="Create" Content="新建" Margin="3" Padding="8,5" Style="{DynamicResource PrimaryButton}"/>
+   <Button x:Name="Rename" Content="重命名" Margin="3" Padding="8,5"/>
+   <Button x:Name="Remove" Content="删除" Margin="3" Padding="8,5"/>
+   <Button x:Name="Close" Content="关闭" Margin="3" Padding="8,5"/>
+  </WrapPanel>
+ </StackPanel>
+</Window>
+'@
+    $dialog=[Windows.Markup.XamlReader]::Parse($markup)
+    [void]$dialog.Resources.MergedDictionaries.Add((Read-Markup 'Theme.xaml'))
+    $dialog.Owner=$owner
+    $listBox=$dialog.FindName('Lists')
+    $listBox.ItemsSource=@($script:lists | Sort-Object name)
+    $listBox.Add_SelectionChanged({
+        param($sender,$e)
+        if($sender.SelectedItem){ [Windows.Window]::GetWindow($sender).FindName('NameInput').Text=$sender.SelectedItem.name }
+    })
+    $handler={
+        param($sender,$e)
+        $view=[Windows.Window]::GetWindow($sender)
+        $box=$view.FindName('Lists');$input=$view.FindName('NameInput');$hint=$view.FindName('Hint')
+        try {
+            $id=''
+            if($sender.Name -ne 'Create'){
+                if(-not $box.SelectedItem){throw '请先选择一个清单。'}
+                $id=$box.SelectedItem.id
+            }
+            if($sender.Name -eq 'Remove'){
+                if([Windows.MessageBox]::Show($view,'删除清单后，其中的待办会保留并归为未分类。','确认删除','YesNo','Question') -ne 'Yes'){return}
+                Remove-CustomList $id; $id=''; $input.Clear()
+            } else { $id=Save-CustomList $id $input.Text }
+            $box.ItemsSource=@($script:lists | Sort-Object name)
+            if($id){$box.SelectedItem=$script:lists | Where-Object id -eq $id | Select-Object -First 1}
+            $hint.Text='清单已保存到本机。'; Refresh-Views
+        } catch { $hint.Text=$_.Exception.Message }
+    }
+    foreach($key in @('Create','Rename','Remove')){$dialog.FindName($key).Add_Click($handler)}
+    $dialog.FindName('Close').Add_Click({param($sender,$e) [Windows.Window]::GetWindow($sender).Close()})
+    [void]$dialog.ShowDialog()
+}
 
 function Set-ListControls {
     $choices = @([pscustomobject]@{ id = ''; name = '未分类' }) + @($script:lists | Sort-Object name)
@@ -826,6 +935,9 @@ function Set-ListControls {
     $can = Can-UseLists
     $editorList.IsEnabled = $can
     $main.FindName('TaskRepeat').IsEnabled = $can
+    $main.FindName('ManageLists').IsEnabled=$can
+    $tagInput=$main.FindName('TaskTags')
+    $tagInput.IsEnabled=Can-UseTags
 }
 
 function Get-NextMonday([datetime]$today) {
@@ -838,12 +950,15 @@ function Find-Task([string]$id) {
     $script:tasks | Where-Object { $_.id -eq $id } | Select-Object -First 1
 }
 
-function Add-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0, $listId = $null, [string]$repeat = 'none') {
+function Add-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0, $listId = $null, [string]$repeat = 'none', [string[]]$tags = @()) {
+    $tags=@(Get-TaskTags $tags)
     $item = New-Task $title $dueDate $notes $priority
     $item | Add-Member -NotePropertyName listId -NotePropertyValue $listId
     $item | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
+    $item | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
     $body = @{ id = $item.id; title = $item.title; dueDate = $item.dueDate; notes = $item.notes; priority = $item.priority }
     if ($listId) { $body.listId = $listId }
+    if ($tags.Count) { $body.tags=$tags }
     if ($repeat -and $repeat -ne 'none') { $body.repeat = $repeat }
     $op = New-SyncOperation 'POST' '/v1/tasks' $body
     Save-Tasks (@($item) + $script:tasks) $op
@@ -857,7 +972,8 @@ function Read-TaskDueDate($task) {
     )) { $date }
 }
 
-function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDate, [string]$notes = $task.notes, [int]$priority = $task.priority, $listId = $task.listId, [string]$repeat = [string]$task.repeat) {
+function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDate, [string]$notes = $task.notes, [int]$priority = $task.priority, $listId = $task.listId, [string]$repeat = [string]$task.repeat, [string[]]$tags = @($task.tags)) {
+    $tags=@(Get-TaskTags $tags)
     if (-not $repeat) { $repeat = 'none' }
     if ($repeat -ne 'none' -and -not $dueDate) { throw '重复待办需要到期日期。' }
     $changes = @{}
@@ -868,6 +984,7 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
     if ([string]$task.notes -cne $notes) { $changes.notes = $notes }
     if ([int]$task.priority -ne $priority) { $changes.priority = $priority }
     if ([bool]$task.completedAt -ne [bool]$completedAt) { $changes.completed = [bool]$completedAt }
+    if ((Get-TaskTagKey $task.tags) -cne (Get-TaskTagKey $tags)) { $changes.tags=$tags }
     if ($changes.Count -eq 0) { return }
     $basis = @{}
     if ($changes.ContainsKey('dueDate')) { $basis.dueDate = $task.dueDate }
@@ -885,6 +1002,7 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
     }
     $replacement | Add-Member -NotePropertyName listId -NotePropertyValue $listId
     $replacement | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
+    $replacement | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
     $changed = @(
         foreach ($item in $script:tasks) {
             if ($item.id -eq $task.id) { $replacement } else { $item }
@@ -901,6 +1019,7 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
             }
             $follow = New-Task $title ($next.ToString('yyyy-MM-dd')) $notes $priority
             $follow | Add-Member -NotePropertyName listId -NotePropertyValue $listId
+            $follow | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
             $follow | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
             $follow | Add-Member -NotePropertyName repeatSource -NotePropertyValue $task.id
             $changed = @($follow) + $changed
@@ -1081,6 +1200,7 @@ function Get-FailedTaskFieldName([string]$field) {
         'dueDate' { '到期日期' }
         'priority' { '优先级' }
         'repeat' { '重复频率' }
+        'tags' { '标签' }
         { $_ -in @('missing-list','listId') } { '所属清单' }
     }
 }
@@ -1092,6 +1212,7 @@ function Focus-FailedTaskField([string]$field) {
         'dueDate' { $dateInput }
         'priority' { $priorityInput }
         'repeat' { $main.FindName('TaskRepeat') }
+        'tags' { $main.FindName('TaskTags') }
         { $_ -in @('missing-list','listId') } { $main.FindName('TaskList') }
     }
     if ($control) {
@@ -1194,6 +1315,7 @@ function Open-SyncFailures {
                 elseif ($editableId) { '修改' } else { '修改完成状态' }
             $field = Get-FailedTaskFieldName $op.failedField
             $reason = if ($op.conflicts) { '两端修改冲突' } elseif (Test-FailedTaskListMissing $op) { '目标清单已不存在' }
+                elseif ($op.failedField -eq 'duplicate-list') { '已有同名清单，请在管理自定义清单中重命名' }
                 elseif ($editableId -and $field) { "请检查$field" } else { "错误 $($op.failedStatus)" }
             @{ id=$op; label=("$action · $title · $reason") }
         }
@@ -1346,6 +1468,7 @@ function Add-TaskBatch([object[]]$entries, $due, $listId) {
             $task = New-Task $title.Trim() $due ([string]$entry.notes) ([int]$entry.priority)
             $task | Add-Member -NotePropertyName listId -NotePropertyValue $listId
             $task | Add-Member -NotePropertyName repeat -NotePropertyValue 'none'
+            $task | Add-Member -NotePropertyName tags -NotePropertyValue @(Get-TaskTags $entry.tags) -Force
             $task
         }
     )
@@ -1353,6 +1476,7 @@ function Add-TaskBatch([object[]]$entries, $due, $listId) {
         foreach ($task in $items) {
             $body = @{ id=$task.id; title=$task.title; dueDate=$task.dueDate; notes=$task.notes; priority=$task.priority }
             if ($listId) { $body.listId = $listId }
+            if ($task.tags) { $body.tags=@($task.tags) }
             New-SyncOperation 'POST' '/v1/tasks' $body
         }
     )
@@ -1580,8 +1704,9 @@ function Set-Editor($task) {
     $script:editingId = $null
     $inputBox.Text = ''
     $notesInput.Text = [string]$task.notes
+    $main.FindName('TaskTags').Text = @($task.tags) -join '、'
     $priorityInput.SelectedIndex = [int]$task.priority
-    $main.FindName('TaskDetails').Visibility = if ($task.notes -or $task.priority -or $task.listId -or $task.repeat -in @('daily','weekly','monthly')) { 'Visible' } else { 'Collapsed' }
+    $main.FindName('TaskDetails').Visibility = if ($task.notes -or @($task.tags | Where-Object { $_ }).Count -or $task.priority -or $task.listId -or $task.repeat -in @('daily','weekly','monthly')) { 'Visible' } else { 'Collapsed' }
     $dateInput.SelectedDate = if (-not $task -and $script:filter -eq 'CalendarFilter') {
         $script:calendarDate
     } else { Read-TaskDueDate $task }
@@ -1620,22 +1745,29 @@ function Submit-Task {
         $listId = $main.FindName('TaskList').SelectedValue
         if (-not $listId) { $listId = $null }
         $repeat = @('none','daily','weekly','monthly')[[Math]::Max(0, $main.FindName('TaskRepeat').SelectedIndex)]
+        $tagInput=$main.FindName('TaskTags')
+        $existing=if ($script:editingId) { Find-Task $script:editingId }
+        $tags=@(if (-not (Can-UseTags) -or $tagInput.Text -ceq (@($existing.tags) -join '、')) { $existing.tags } else {
+            Get-TaskTags @($tagInput.Text -split '[,，、;；]' | Where-Object { $_.Trim() })
+        })
+        $tags=@(Get-TaskTags $tags)
         if ($repeat -ne 'none' -and -not $dueDate) { throw '重复待办需要到期日期。' }
         if ($script:editingId) {
             $task = Find-Task $script:editingId
             if ($script:editingFailedOperation) {
                 if ($title.Length -gt 160 -or $notes.Length -gt 1000) { throw '标题最多 160 字，备注最多 1000 字。' }
                 $fields = @{ title=$title; dueDate=$dueDate; notes=$notes; priority=$priority; listId=$listId; repeat=$repeat }
+                if ((Can-UseTags) -and (Get-TaskTagKey $task.tags) -cne (Get-TaskTagKey $tags)) { $fields.tags=$tags }
                 $replacement = $task.PSObject.Copy()
                 foreach ($name in $fields.Keys) { $replacement | Add-Member -NotePropertyName $name -NotePropertyValue $fields[$name] -Force }
                 $replacement.updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
                 Repair-SyncOperation $script:editingFailedOperation $fields $replacement
             } else {
-                Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat
+                Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat -tags $tags
                 if ($task.dueDate -ne $dueDate) { Set-TaskUndo $task 'date' $dueDate }
             }
         } else {
-            Add-Task $title $dueDate $notes $priority $listId $repeat
+            Add-Task $title $dueDate $notes $priority $listId $repeat -tags $tags
             if ($script:filter -eq 'DoneFilter' -or
                 ($script:filter -eq 'TodayFilter' -and $dateInput.SelectedDate -ne [DateTime]::Today) -or
                 ($script:filter -eq 'OverdueFilter' -and (-not $dueDate -or $dateInput.SelectedDate -ge [DateTime]::Today))) {
@@ -1696,6 +1828,8 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     }
 
     $day=[datetime]::Today.ToString('yyyy-MM-dd')
+    $listNames=@{}
+    foreach($list in $script:lists){$listNames[[string]$list.id]=[string]$list.name}
     $editTask = {
         param($sender, $eventArgs)
         $item = Find-Task $sender.Tag
@@ -1703,15 +1837,17 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     }
     foreach ($task in $items) {
 
+        $tagKey=Get-TaskTagKey $task.tags
+        $listName=if($task.listId){$listNames[[string]$task.listId]}
         $reuse=$cached[[string]$task.id]
         if ($reuse -and $reuse.Tag.day -ceq $day -and $reuse.Tag.title -ceq $task.title -and
             $reuse.Tag.dueDate -ceq $task.dueDate -and $reuse.Tag.completed -eq [bool]$task.completedAt -and
-            $reuse.Tag.notes -ceq $task.notes -and $reuse.Tag.priority -eq $task.priority) {
+            $reuse.Tag.notes -ceq $task.notes -and $reuse.Tag.priority -eq $task.priority -and $reuse.Tag.tags -ceq $tagKey -and $reuse.Tag.listId -ceq $task.listId -and $reuse.Tag.listName -ceq $listName) {
             $wanted.Add($reuse)
             continue
         }
         $row = [Windows.Controls.Border]::new()
-        $row.Tag = @{ id=[string]$task.id; day=$day; title=$task.title; dueDate=$task.dueDate; completed=[bool]$task.completedAt; notes=$task.notes; priority=$task.priority }
+        $row.Tag = @{ id=[string]$task.id; day=$day; title=$task.title; dueDate=$task.dueDate; completed=[bool]$task.completedAt; notes=$task.notes; priority=$task.priority; tags=$tagKey; listId=$task.listId; listName=$listName }
         $row.Background = New-Brush '#FAFCFA'
         $row.BorderBrush = New-Brush '#E2EBE5'
         $row.BorderThickness = [Windows.Thickness]::new(1)
@@ -1757,11 +1893,40 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $edit.Tag = $task.id
             $edit.Add_Click($editTask)
             [void]$actions.ContextMenu.Items.Add($edit)
+            $move=[Windows.Controls.MenuItem]::new()
+            $move.Header='移到清单'
+            $move.Tag=$task.id
+            $move.IsEnabled=Can-UseLists
+            # Populate from live lists when opened so renamed/new categories do not require repainting every task.
+            [void]$move.Items.Add([Windows.Controls.MenuItem]::new())
+            $move.Add_SubmenuOpened({
+                param($sender,$e)
+                if($e.OriginalSource -ne $sender){return}
+                $sender.Items.Clear()
+                $item=Find-Task $sender.Tag
+                if(-not $item){return}
+                foreach($choice in @([pscustomobject]@{id=$null;name='未分类'})+@($script:lists | Sort-Object name)){
+                    $mi=[Windows.Controls.MenuItem]::new()
+                    $mi.Header=$choice.name; $mi.Tag=@{taskId=$item.id;listId=$choice.id}
+                    $mi.IsCheckable=$true;$mi.IsChecked=([string]$item.listId -eq [string]$choice.id)
+                    $mi.Add_Click({
+                        param($source,$eventArgs)
+                        $row=Find-Task $source.Tag.taskId
+                        $listId=$source.Tag.listId
+                        if(-not $row){return}
+                        if($listId -and -not ($script:lists | Where-Object id -eq $listId)){Set-Status '清单已不存在，请重新选择。';return}
+                        try { Update-Task $row $row.title $row.completedAt -listId $listId;Refresh-Views;Set-Status '归属清单已保存在本机。' }
+                        catch { Set-Status ('移动清单失败。'+$_.Exception.Message) }
+                    })
+                    [void]$sender.Items.Add($mi)
+                }
+            })
             $delete = [Windows.Controls.MenuItem]::new()
             $delete.Header = '删除待办…'
             $delete.Tag = $task.id
             $delete.Add_Click({ param($sender, $e) Confirm-TaskDeletion $sender.Tag })
             [void]$actions.ContextMenu.Items.Add($delete)
+            [void]$actions.ContextMenu.Items.Add($move)
             [Windows.Controls.DockPanel]::SetDock($actions, 'Right')
             [void]$layout.Children.Add($actions)
             if (-not $task.completedAt) {
@@ -1823,6 +1988,14 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         $checkbox.Padding = [Windows.Thickness]::new(9, 4, 10, 4)
         $label = [Windows.Controls.TextBlock]::new()
         $label.Text = $task.title
+        if($listName){
+            [void]$label.Inlines.Add([Windows.Documents.Run]::new('  '))
+            $category=[Windows.Documents.Run]::new((' '+$listName+' '))
+            $category.FontSize=11
+            $category.Foreground=New-Brush '#21614E'
+            $category.Background=New-Brush '#E1F0E6'
+            [void]$label.Inlines.Add($category)
+        }
         $label.FontSize = 15
         $label.TextWrapping = 'Wrap'
         if ($task.completedAt) {
@@ -1850,6 +2023,13 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $details.TextTrimming = 'CharacterEllipsis'
             $details.Foreground = New-Brush '#586F65'
             [void]$rowText.Children.Add($details)
+        }
+        if ($task.tags) {
+            $tagLabel=[Windows.Controls.TextBlock]::new()
+            $tagLabel.Text=@($task.tags | ForEach-Object { '#'+$_ }) -join '  '
+            $tagLabel.Foreground=New-Brush '#21614E'; $tagLabel.FontSize=11; $tagLabel.TextTrimming='CharacterEllipsis'
+            $tagLabel.Margin=[Windows.Thickness]::new(0,3,0,0)
+            [void]$rowText.Children.Add($tagLabel)
         }
         if ($compact) {
             $checkbox.Content = $rowText
@@ -1958,8 +2138,7 @@ function Refresh-Views([switch]$MainOnly) {
     if ($query) {
         $searchScope = if ($globalSearch) { @($pending + $done) } else { @($visibleTasks) }
         $visibleTasks = $searchScope | Where-Object {
-            ([string]$_.title).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-            ([string]$_.notes).IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            Test-TaskTagMatch $_ $query
         }
     }
     foreach ($name in $taskFilters) {
@@ -1977,10 +2156,10 @@ function Refresh-Views([switch]$MainOnly) {
     if ($query) { $main.FindName('ViewTitle').Text = if ($globalSearch) { '全部待办搜索结果' } else { '当前清单搜索结果' } }
     $visible = @($visibleTasks | Where-Object { $null -ne $_ })
     if ($browseOpen) {
-        $browseKey = "$($script:browseCards)|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+        $browseKey = "$( $script:browseCards )|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|$($script:listControlKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
         if ($main.FindName('BrowseRows').Tag -cne $browseKey) {
             Show-BrowseTasks $visible
-            $main.FindName('BrowseRows').Tag = "$($script:browseCards)|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
+            $main.FindName('BrowseRows').Tag = "$( $script:browseCards )|$($script:browseKey)|$($script:phoneCalendarRevision)|$query|$($script:listControlKey)|" + (@($visible | ForEach-Object { "$($_.id)/$($_.updatedAt)" }) -join '|')
         }
     }
     else { Add-TaskRows ($main.FindName('TaskRows')) $visible $false }
@@ -3144,6 +3323,7 @@ try {
     })
     $submit.Add_Click({ Submit-Task })
     $cancel.Add_Click({ Set-Editor $null })
+    $main.FindName('ManageLists').Add_Click({ Open-CustomListManager $main })
     $main.FindName('BulkRescheduleTasks').Add_Click({ Open-BulkReschedule })
     $main.FindName('TaskTemplates').Add_Click({ Open-TaskTemplates $main })
     $main.FindName('DeleteEditingTask').Add_Click({ Confirm-TaskDeletion $script:editingId })

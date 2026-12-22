@@ -15,6 +15,7 @@ interface ListMutation {
 export interface Todo {
   listId?: string | null;
   repeat?: RepeatRule;
+  tags?: string[];
   id: string;
   title: string;
   dueDate: string | null;
@@ -39,11 +40,13 @@ export interface SyncState {
 export interface Snapshot extends SyncState {
   tasks: Todo[];
   lists?: TodoList[];
+  tagsSupported?: boolean;
 }
 
 export interface TaskFields {
   listId?: string | null;
   repeat?: RepeatRule;
+  tags?: string[];
   title?: string;
   dueDate?: string | null;
   notes?: string;
@@ -126,6 +129,7 @@ interface EditRequest extends TaskFields {
 
 interface RejectionBody {
   message?: string;
+  field?: string;
   conflicts?: EditBasis;
 }
 
@@ -135,7 +139,7 @@ function rejectionDetails(body: string | null | undefined): RejectionBody {
     const value = JSON.parse(body) as RejectionBody;
     if (typeof value?.message !== 'string') { return {}; }
     const conflicts = value.conflicts;
-    return { message: value.message, conflicts: conflicts &&
+    return { message: value.message, field: typeof value.field === 'string' ? value.field : undefined, conflicts: conflicts &&
       (conflicts.dueDate === null || typeof conflicts.dueDate === 'string' || typeof conflicts.notes === 'string') ?
       { dueDate: conflicts.dueDate, notes: conflicts.notes } : undefined };
   } catch (_) {
@@ -206,7 +210,7 @@ export class Cloud {
       const json = response.toString();
       if (response.statusCode !== 200 || !json) {
         const reason = rejectionDetails(json);
-        throw new CloudHttpError(response.statusCode, !!reason.message, rejectionField(reason.message ?? ''),
+        throw new CloudHttpError(response.statusCode, !!reason.message, reason.field ?? rejectionField(reason.message ?? ''),
           response.statusCode === 409 ? reason.conflicts : undefined);
       }
       return json;
@@ -236,14 +240,14 @@ export class Cloud {
   async add(id: string, fields: TaskFields): Promise<Snapshot> {
     const body: NewTodo = {
       id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority,
-      listId: fields.listId, repeat: fields.repeat
+      listId: fields.listId, repeat: fields.repeat, tags: fields.tags
     };
     return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
   }
 
   async edit(id: string, changes: TaskFields, base?: EditBasis): Promise<Snapshot> {
     const body: EditRequest = { title: changes.title, notes: changes.notes, dueDate: changes.dueDate,
-      listId: changes.listId, repeat: changes.repeat, priority: changes.priority, base: base };
+      listId: changes.listId, repeat: changes.repeat, priority: changes.priority, tags: changes.tags, base: base };
     return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
   }
 

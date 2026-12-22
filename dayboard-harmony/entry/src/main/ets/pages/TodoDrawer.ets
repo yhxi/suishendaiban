@@ -1,4 +1,5 @@
 import { Todo, TodoList } from '../sync/Cloud';
+import { TagSummary } from './TaskViews';
 
 @Component
 export struct TodoDrawer {
@@ -6,6 +7,8 @@ export struct TodoDrawer {
   @Prop lists: TodoList[] = [];
   @Prop tasks: Todo[] = [];
   @Prop listSupport: boolean = false;
+  @Prop tagsSupport: boolean = false;
+  @Prop tagRows: TagSummary[] = [];
   @State private editing: boolean = false;
   @State private deleting: boolean = false;
   @State private draftId: string = '';
@@ -123,6 +126,12 @@ export struct TodoDrawer {
               if (this.error) { Text(this.error).fontSize(12).fontColor('#9A3C2A').width('100%') }
             }.width('100%').padding(8).backgroundColor('#FFFFFF').borderRadius(10)
           }
+        }
+        if (this.tagsSupport && this.tagRows.length > 0) {
+          Text('标签').fontSize(15).fontColor('#526F60').width('100%').margin({ top: 14 })
+          ForEach(this.tagRows, (tag: TagSummary) => {
+            this.category(tag.name, '#', tag.pending, 'tag:' + tag.name)
+          }, (tag: TagSummary) => tag.name.toLowerCase())
         }
       }.width('100%').padding({ left: 16, right: 16, top: 18, bottom: 24 })
     }.width('100%').height('100%').align(Alignment.TopStart)

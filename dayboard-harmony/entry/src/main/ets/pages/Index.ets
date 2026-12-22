@@ -32,7 +32,7 @@ import { lunarLabel } from './LunarCalendar';
 import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, quickRescheduleDays, RescheduleDay,
-  canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow } from './TaskViews';
+  canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow, parseTags, sameTags, reuseTaskRows } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
@@ -123,6 +123,8 @@ struct Index {
   private calendarReceiptClock: number = -1;
   @State private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
+  @State private tagsSupport: boolean = false;
+  @State private editorTags: string = '';
   @State private bulkMoveTarget: string = '';
   @State private selectedList: string = '';
   @State private editorList: string = '';
@@ -325,13 +327,14 @@ struct Index {
   private display(store: TaskStore, localEdit: boolean = false): void {
     const nextTasks = this.previewDates(store.visible());
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
-    if (changed) { this.tasks = nextTasks; }
+    if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); }
     const nextLists = store.lists;
     if (this.lists.length !== nextLists.length ||
       !this.lists.every((list: TodoList, index: number) => list.id === nextLists[index].id && list.name === nextLists[index].name)) {
       this.lists = nextLists;
     }
     this.listSupport = store.listSupport;
+    this.tagsSupport = store.tagsSupport;
     if (this.selectedList && !this.lists.some((list: TodoList) => list.id === this.selectedList)) {
       this.selectedList = '';
     }
@@ -587,6 +590,7 @@ struct Index {
     this.tasks = [];
     this.lists = [];
     this.listSupport = false;
+    this.tagsSupport = false;
     this.bulkMoveTarget = '';
     this.selectedList = '';
     this.syncState = null;
@@ -664,6 +668,7 @@ struct Index {
     this.original = task;
     this.editorTitle = task?.title ?? '';
     this.editorNotes = task?.notes ?? '';
+    this.editorTags = (task?.tags ?? (this.filter.startsWith('tag:') ? [this.filter.slice(4)] : [])).join('，');
     this.editorPriority = task?.priority ?? 0;
     this.editorDate = task ? task.dueDate ?? '' : this.newTaskDate() ?? '';
     this.editorList = task ? task.listId ?? '' : this.newTaskList();
@@ -705,7 +710,7 @@ struct Index {
     if (!store || !title) { return; }
     try {
       this.addLocal(store, { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
-        listId: this.newTaskList() || undefined });
+        listId: this.newTaskList() || undefined, tags: this.tagsSupport && this.filter.startsWith('tag:') ? [this.filter.slice(4)] : undefined });
       this.display(store, true);
       this.quickOpen = false;
       this.quickTitle = '';
@@ -801,15 +806,21 @@ struct Index {
       this.editorError = '请选择晚于现在的提醒时间，或关闭提醒。';
       return;
     }
+    let tags: string[] | undefined = undefined;
+    if (this.tagsSupport) {
+      try { tags = parseTags(this.editorTags); }
+      catch (error) { this.editorError = (error as Error).message; return; }
+    }
     const fields: TaskFields = {
-      title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority,
+      title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority, tags: tags,
       listId: this.listSupport ? this.editorList || null : undefined,
       repeat: this.listSupport ? this.editorRepeat : undefined
     };
     if (original && dueDate && dueDate !== original.dueDate && !this.editingFailure &&
       original.title === fields.title && (original.notes ?? '') === fields.notes &&
       original.priority === fields.priority && (fields.listId === undefined || (original.listId ?? null) === fields.listId) &&
-      (fields.repeat === undefined || (original.repeat ?? 'none') === fields.repeat) && reminder === previousReminder) {
+      (fields.repeat === undefined || (original.repeat ?? 'none') === fields.repeat) &&
+      (fields.tags === undefined || sameTags(original.tags, fields.tags)) && reminder === previousReminder) {
       if (this.rescheduleTo(original, dueDate)) { this.editorOpen = false; }
       return;
     }
@@ -827,6 +838,7 @@ struct Index {
         if (original.priority !== fields.priority) { changes.priority = fields.priority; }
         if (fields.listId !== undefined && (original.listId ?? null) !== fields.listId) { changes.listId = fields.listId; }
         if (fields.repeat !== undefined && (original.repeat ?? 'none') !== fields.repeat) { changes.repeat = fields.repeat; }
+        if (fields.tags !== undefined && !sameTags(original.tags, fields.tags)) { changes.tags = fields.tags; }
         if (this.editingFailure) {
           store.retryFailed(this.editingFailure, fields);
           this.editingFailure = null;
@@ -910,7 +922,7 @@ struct Index {
   private withQuickDate(task: Todo, due: string | null, time: string): Todo {
     return { id: task.id, title: task.title, notes: task.notes, priority: task.priority,
       dueDate: due, completedAt: task.completedAt, createdAt: task.createdAt, updatedAt: time,
-      listId: task.listId, repeat: task.repeat };
+      listId: task.listId, repeat: task.repeat, tags: task.tags };
   }
 
   private previewDates(rows: Todo[]): Todo[] {
@@ -979,41 +991,21 @@ struct Index {
   }
 
   private async changeList(id: string, name: string, removing: boolean): Promise<string> {
-    const cloud = this.cloud;
     const store = this.store;
     if (!store || this.busy) { return '本机正在保存，请稍后再试。'; }
     if (!removing) {
-      try { name = store.validateListName(id, name); } catch (error) { return (error as Error).message; }
+      try { name = store.validateListName(id, name); }
+      catch (error) { return (error as Error).message; }
     }
-    if (!id && !removing) {
-      this.busy = true;
-      try {
-        await store.createList(name);
-        this.display(store, true);
-        return '';
-      } catch (error) { return (error as Error).message || '无法保存清单，请重试。'; }
-      finally { this.busy = false; }
-    }
-    if (!cloud || this.syncAuthRequired) { return '请先登录并连接云端。'; }
     this.busy = true;
     try {
-      await this.loading;
-      if (this.cloud !== cloud) { return '账号已切换。'; }
-      const snapshot = removing ? await cloud.removeList(id) :
-        await cloud.saveList(id || util.generateRandomUUID(), name.trim(), !id);
-      if (this.cloud !== cloud || !Array.isArray(snapshot.lists)) { return '未能确认清单操作。'; }
-      store.accept(snapshot);
-      this.syncState = null;
-      this.display(store);
+      if (removing) { await store.removeList(id); }
+      else if (id) { await store.renameList(id, name); }
+      else { await store.createList(name); }
+      this.display(store, true);
       return '';
-    } catch (error) {
-      if (error instanceof CloudHttpError && error.status === 409) { return '清单重名或已达到数量上限。'; }
-      if ((error as Error).message === LOGIN_REQUIRED) { this.syncAuthRequired = true; return LOGIN_REQUIRED; }
-      return '未能确认清单操作，请联网刷新后再试。';
-    } finally {
-      this.busy = false;
-      this.refresh();
-    }
+    } catch (error) { return (error as Error).message || '无法保存清单，请重试。'; }
+    finally { this.busy = false; }
   }
 
   private removeTask(task: Todo): void {
@@ -1188,6 +1180,8 @@ struct Index {
       case 'remove': return '删除';
       case 'restore': return '恢复';
       case 'list-add': return '新建清单';
+      case 'list-rename': return '重命名清单';
+      case 'list-remove': return '删除清单';
       case 'import': return '恢复备份';
       default: return '修改';
     }
@@ -1224,7 +1218,7 @@ struct Index {
       ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
         Row({ space: 5 }) {
           Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
-            (failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
+            (failure.field === 'listName' ? '另一端已有同名清单，请在清单管理中改名。' : failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
             '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
             .fontSize(12).fontColor('#773D2D').layoutWeight(1).maxLines(4)
           if (!failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
@@ -1289,7 +1283,7 @@ struct Index {
   }
 
   private taskRowKey(task: Todo): string {
-    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId]);
+    return JSON.stringify([task.id, task.updatedAt, task.dueDate, task.listId, task.tags ?? []]);
   }
 
   private selectDay(day: CalendarDay): void {
@@ -1385,6 +1379,7 @@ struct Index {
     this.editorCopy = true;
     this.editorTitle = draft.title ?? '';
     this.editorNotes = draft.notes ?? '';
+    this.editorTags = (draft.tags ?? []).join('，');
     this.editorPriority = draft.priority ?? 0;
     this.editorDate = draft.dueDate ?? '';
     this.editorList = draft.listId ?? '';
@@ -1541,6 +1536,19 @@ struct Index {
                 Text(this.listName(task.listId)).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#89520D')
                   .maxLines(1).constraintSize({ maxWidth: '48%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
                   .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor('#FBECCD').borderRadius(5)
+              }
+            }.width('100%')
+          }
+          if ((task.tags ?? []).length) {
+            Row({ space: 5 }) {
+              ForEach((task.tags ?? []).slice(0, 2), (tag: string) => {
+                Button('#' + tag, { type: ButtonType.Normal }).height(25).fontSize(11)
+                  .fontColor('#21614E').backgroundColor('#EAF1E9').borderRadius(6)
+                  .padding({ left: 5, right: 5 }).constraintSize({ maxWidth: '43%' })
+                  .onClick(() => { this.showDrawerFilter('tag:' + tag); })
+              }, (tag: string) => tag)
+              if ((task.tags ?? []).length > 2) {
+                Text('+' + ((task.tags ?? []).length - 2).toString()).fontSize(11).fontColor('#526F60')
               }
             }.width('100%')
           }
@@ -1757,7 +1765,8 @@ struct Index {
         ListItem() {
           Row() {
             Text(section === '日历' ? dayTitle(this.selectedDay) + ' · 我的待办' : this.query.trim() ? '搜索结果' :
-              this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' : this.filter)
+              this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' :
+                 this.filter.startsWith('tag:') ? '#' + this.filter.slice(4) : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
             Text(this.visibleTasks().length.toString() + ' 项').fontSize(13).fontColor('#526F60')
             if (section === '清单' && this.selectedList && this.listSupport) {
@@ -1959,14 +1968,9 @@ struct Index {
       .fontSize(13).fontWeight(FontWeight.Medium).fontColor('#365D50').width('100%').padding(7)
   }
 
-  private browseKeyFor(day: BrowseDay): string {
-    return day.key + ':' + day.tasks.map((task: Todo) => task.id + task.updatedAt).join(',') + ':' +
-      day.events.map((event: SharedCalendarEvent) => event.id + event.title + event.endMs.toString()).join(',');
-  }
-
   @Builder
   private browseContent() {
-    TextInput({ placeholder: '搜索待办和系统日程', text: this.browseQuery })
+    TextInput({ placeholder: '搜索待办、标签和系统日程', text: this.browseQuery })
       .height(46).width('100%').borderRadius(12).backgroundColor('#FFFFFF')
       .fontSize(15).border({ width: 1, color: '#E1E7E0' })
       .onChange((value: string) => { this.browseQuery = value; })
@@ -1991,47 +1995,47 @@ struct Index {
     if (this.browseCards) {
       this.browseRail()
       Swiper() {
-        ForEach(this.browseDays(), (day: BrowseDay) => {
+        Repeat<BrowseDay>(this.browseDays()).each((entry: RepeatItem<BrowseDay>) => {
           Column() {
             Column({ space: 3 }) {
-              this.browseHeader(day)
-              if (day.tasks.length > 0 || day.events.length > 0) {
-                this.cardList(day, new Scroller())
+              this.browseHeader(entry.item)
+              if (entry.item.tasks.length > 0 || entry.item.events.length > 0) {
+                this.cardList(entry.item, new Scroller())
               } else {
                 Text('这一天没有到期待办或系统日程').fontSize(13).fontColor('#526F60')
                   .padding({ left: 16, right: 16, top: 8, bottom: 12 }).width('100%')
               }
-            }.width('100%').height(browseCardHeight(day.tasks.length + day.events.length +
-              (day.events.length ? 1 : 0)) + 12).constraintSize({ maxHeight: '100%' })
+            }.width('100%').height(browseCardHeight(entry.item.tasks.length + entry.item.events.length +
+              (entry.item.events.length ? 1 : 0)) + 12).constraintSize({ maxHeight: '100%' })
               .padding({ bottom: 8 }).borderRadius(16).backgroundColor('#FFFFFF')
               .border({ width: 1, color: '#E1E7E0' }).clip(true)
           }.width('100%').height('100%').justifyContent(FlexAlign.Start)
-        }, (day: BrowseDay) => this.browseKeyFor(day))
+        }).key((day: BrowseDay) => day.key)
       }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(12)
         .onChange((index: number) => { this.selectBrowseIndex(index); })
     } else {
       Refresh({ refreshing: $$this.refreshing }) {
         List({ space: 7, scroller: this.timelineScroller }) {
-          ForEach(this.browseDays(), (day: BrowseDay) => {
+          Repeat<BrowseDay>(this.browseDays()).each((entry: RepeatItem<BrowseDay>) => {
             ListItemGroup() {
-              ListItem() { this.timelineHeader(day) }
-              if (day.tasks.length === 0 && day.events.length === 0) {
+              ListItem() { this.timelineHeader(entry.item) }
+              if (entry.item.tasks.length === 0 && entry.item.events.length === 0) {
                 ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
               } else {
-                ForEach(day.tasks, (task: Todo) => {
+                ForEach(entry.item.tasks, (task: Todo) => {
                   ListItem() { this.taskRow(task, true) }
               .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
                 }, (task: Todo) => this.taskRowKey(task))
               }
-              if (day.events.length) {
-                ListItem() { this.browseEventHeading(day.events.length) }
-                ForEach(day.events, (event: SharedCalendarEvent) => {
-                  ListItem() { this.calendarEventRow(event, day.key) }
+              if (entry.item.events.length) {
+                ListItem() { this.browseEventHeading(entry.item.events.length) }
+                ForEach(entry.item.events, (event: SharedCalendarEvent) => {
+                  ListItem() { this.calendarEventRow(event, entry.item.key) }
                 }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
               }
             }.borderRadius(14).backgroundColor('#FFFFFF')
               .divider({ strokeWidth: 1, color: '#E5EBE6', startMargin: 12, endMargin: 12 })
-          }, (day: BrowseDay) => this.browseKeyFor(day))
+          }).key((day: BrowseDay) => day.key)
         }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
           .onAppear(() => { this.restoreOffset(this.timelineScroller, '浏览'); })
           .onScrollStop(() => { this.rememberOffset(this.timelineScroller, '浏览'); })
@@ -2820,6 +2824,11 @@ struct Index {
         Text('备注').fontSize(13).fontColor('#526F60').width('100%')
         TextArea({ placeholder: '补充细节', text: this.editorNotes }).id('repair-notes').maxLength(1000).height(90)
           .onChange((value: string) => { this.editorNotes = value; })
+        if (this.tagsSupport) {
+          Text('标签（可多个，逗号分隔）').fontSize(13).fontColor('#526F60').width('100%')
+          TextInput({ placeholder: '如：工作，学习，重要', text: this.editorTags }).maxLength(167).height(42)
+            .onChange((value: string) => { this.editorTags = value; })
+        }
         if (this.listSupport) {
           Text('重复 · 完成后安排下次；提醒仍只针对本次').fontSize(13).fontColor('#526F60').width('100%')
           Row({ space: 5 }) {
@@ -3519,6 +3528,8 @@ struct Index {
           selected: this.selectedList ? 'list:' + this.selectedList : this.filter,
           lists: this.lists,
           listSupport: this.listSupport,
+          tagsSupport: this.tagsSupport,
+          tagRows: this.viewCache.tags(this.tasks),
           tasks: this.tasks,
           onChangeList: (id: string, name: string, removing: boolean): Promise<string> => this.changeList(id, name, removing),
           allCount: pendingFilterCount(this.tasks, '全部', this.today),

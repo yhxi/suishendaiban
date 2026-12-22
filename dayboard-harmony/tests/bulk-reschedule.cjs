@@ -23,7 +23,7 @@ const {bulkSearch,bulkCandidates,validBulkDate}=load('sync/BulkReschedule');
 const {TaskStore}=load('sync/TaskStore');
 const account='00000000-0000-0000-0000-000000000001';
 const old='2026-12-16', date='2026-12-21';
-const t=(id,dueDate,completedAt=null)=>({id,title:id,notes:id+' notes',priority:1,repeat:'weekly',listId:null,dueDate,createdAt:'2026-12-01T00:00:00Z',updatedAt:'2026-12-16T00:00:00Z',completedAt});
+const t=(id,dueDate,completedAt=null)=>({id,title:id,notes:id+' notes',priority:1,repeat:'weekly',tags:['工作','学习'],listId:null,dueDate,createdAt:'2026-12-01T00:00:00Z',updatedAt:'2026-12-16T00:00:00Z',completedAt});
 const rows=[t('a',old),t('b',null),t('c',date),t('done',old,'2026-12-16T07:00:00Z')];
 assert.deepEqual(bulkSearch(rows,'NOTES').map(x=>x.id),['a','b','c']);
 assert.deepEqual(bulkCandidates(rows,['a','c','done','sys-calendar','a','b'],date).map(x=>x.id),['a','b']);

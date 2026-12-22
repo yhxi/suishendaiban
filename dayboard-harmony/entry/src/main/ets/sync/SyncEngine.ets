@@ -10,6 +10,8 @@ export class SyncEngine {
       case 'remove': return cloud.remove(change.taskId);
       case 'restore': return cloud.restore(change.taskId);
       case 'list-add': return cloud.saveList(change.taskId, change.fields.title ?? '', true);
+      case 'list-rename': return cloud.saveList(change.taskId, change.fields.title ?? '', false);
+      case 'list-remove': return cloud.removeList(change.taskId);
       case 'import': return cloud.merge(change.imported ?? []);
     }
     throw new Error('Unknown pending operation');

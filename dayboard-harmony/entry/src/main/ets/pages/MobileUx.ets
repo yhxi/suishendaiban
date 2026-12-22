@@ -40,5 +40,5 @@ export function syncFailureAdvice(status: number): string {
 export function copyTaskDraft(task: Todo): TaskFields {
   // Copy content, not identity, completion history, local reminder or recurring chain.
   return { title: task.title, notes: task.notes, priority: task.priority, dueDate: task.dueDate,
-    listId: task.listId ?? null, repeat: 'none' };
+    listId: task.listId ?? null, repeat: 'none', tags: task.tags };
 }

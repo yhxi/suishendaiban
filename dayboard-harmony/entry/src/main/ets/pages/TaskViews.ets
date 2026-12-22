@@ -125,11 +125,38 @@ export function canQuickReschedule(task: Todo, today: string): boolean {
   return !task.completedAt && !!task.dueDate && task.dueDate <= dateKey(dateAfterDays(today, QUICK_RESCHEDULE_DAYS));
 }
 
+export function parseTags(input: string): string[] {
+  const tags: string[] = [];
+  const names = new Set<string>();
+  for (const part of input.split(/[,，、;；\n]/)) {
+    const tag = part.trim();
+    if (!tag || names.has(tag.toLowerCase())) { continue; }
+    if (tag.length > 20) { throw new Error('每个标签最多 20 个字符。'); }
+    names.add(tag.toLowerCase());
+    tags.push(tag);
+  }
+  if (tags.length > 8) { throw new Error('每条待办最多 8 个标签。'); }
+  return tags;
+}
+
+export function sameTags(first: string[] | undefined, second: string[] | undefined): boolean {
+  const a = first ?? [];
+  const b = second ?? [];
+  return a.length === b.length && a.every((tag: string, index: number) => tag === b[index]);
+}
+
 export function matchingTasks(tasks: Todo[], filter: string, query: string, today: string): Todo[] {
   const keyword = query.trim().toLowerCase();
   return tasks.filter((task: Todo) => {
-    if (keyword && !task.title.toLowerCase().includes(keyword) && !(task.notes ?? '').toLowerCase().includes(keyword)) {
+    const tags = task.tags ?? [];
+    if (keyword.startsWith('#') && keyword.length > 1) {
+      if (!tags.some((tag: string) => tag.toLowerCase() === keyword.slice(1))) { return false; }
+    } else if (keyword && !task.title.toLowerCase().includes(keyword) && !(task.notes ?? '').toLowerCase().includes(keyword) &&
+      !tags.some((tag: string) => tag.toLowerCase().includes(keyword))) {
       return false;
+    }
+    if (filter.startsWith('tag:')) {
+      return tags.some((tag: string) => tag.toLowerCase() === filter.slice(4).toLowerCase());
     }
     switch (filter) {
       case '今天': return task.dueDate === today;
@@ -169,7 +196,16 @@ export function sameVisibleTasks(left: Todo[], right: Todo[]): boolean {
     const b = right[index];
     return a.id === b.id && a.title === b.title && a.dueDate === b.dueDate &&
       a.notes === b.notes && a.priority === b.priority && a.listId === b.listId && a.repeat === b.repeat &&
-      a.completedAt === b.completedAt && a.createdAt === b.createdAt;
+      a.completedAt === b.completedAt && a.createdAt === b.createdAt && sameTags(a.tags, b.tags);
+  });
+}
+
+export function reuseTaskRows(previous: Todo[], next: Todo[]): Todo[] {
+  const old = new Map<string, Todo>();
+  previous.forEach((task: Todo) => { old.set(task.id, task); });
+  return next.map((task: Todo) => {
+    const prior = old.get(task.id);
+    return prior && sameVisibleTasks([prior], [task]) ? prior : task;
   });
 }
 
@@ -187,7 +223,32 @@ function displayOrder(first: Todo, second: Todo): number {
   return Number(!!first.completedAt) - Number(!!second.completedAt) || compareTasks(first, second);
 }
 
+export interface TagSummary {
+  name: string;
+  pending: number;
+}
+
 export class TaskViewCache {
+  private tagSource: Todo[] | null = null;
+  private tagRows: TagSummary[] = [];
+
+  tags(tasks: Todo[]): TagSummary[] {
+    if (this.tagSource !== tasks) {
+      const rows = new Map<string, TagSummary>();
+      for (const task of tasks) {
+        for (const tag of task.tags ?? []) {
+          const key = tag.toLowerCase();
+          const item = rows.get(key);
+          if (item) { if (!task.completedAt) { item.pending++; } }
+          else { rows.set(key, { name: tag, pending: task.completedAt ? 0 : 1 }); }
+        }
+      }
+      this.tagRows = Array.from(rows.values()).sort((a: TagSummary, b: TagSummary) => a.name.localeCompare(b.name));
+      this.tagSource = tasks;
+    }
+    return this.tagRows;
+  }
+
   private listSource: Todo[] | null = null;
   private listKey: string = '';
   private rows: Todo[] = [];
@@ -220,7 +281,13 @@ export class TaskViewCache {
 
   browse(tasks: Todo[], query: string, today: string): TaskDay[] {
     if (this.browseSource !== tasks || this.browseQuery !== query || this.browseToday !== today) {
-      this.days = taskDays(matchingTasks(tasks, '全部', query, today).sort(displayOrder), today);
+      const previous = new Map<string, TaskDay>();
+      this.days.forEach((day: TaskDay) => { previous.set(day.key, day); });
+      this.days = taskDays(matchingTasks(tasks, '全部', query, today).sort(displayOrder), today)
+        .map((day: TaskDay) => {
+          const old = previous.get(day.key);
+          return old && old.completed === day.completed && sameVisibleTasks(old.tasks, day.tasks) ? old : day;
+        });
       this.browseSource = tasks;
       this.browseQuery = query;
       this.browseToday = today;

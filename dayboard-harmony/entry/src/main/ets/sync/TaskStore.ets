@@ -7,7 +7,7 @@ import { bulkCandidates, validBulkDate } from './BulkReschedule';
 import { BUILT_IN_TASK_TEMPLATES, TaskTemplate, TaskTemplateEntry } from './TaskTemplates';
 
 export interface PendingChange {
-  kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore' | 'list-add' | 'import';
+  kind: 'add' | 'edit' | 'complete' | 'remove' | 'restore' | 'list-add' | 'list-rename' | 'list-remove' | 'import';
   taskId: string;
   time: string;
   fields: TaskFields;
@@ -62,6 +62,7 @@ interface TaskDocument {
   backupReceipt?: BackupReceiptEntry[];
   backupHistory?: BackupBatch[];
   templates?: TaskTemplate[];
+  tagsSupported?: boolean;
 }
 
 export class TaskStore {
@@ -95,15 +96,23 @@ export class TaskStore {
   get lists(): TodoList[] {
     const lists = new Map<string, TodoList>();
     (this.document.lists ?? []).forEach((list: TodoList) => { lists.set(list.id, list); });
+    const rejectedLists = new Set<string>();
     for (const change of this.document.pending) {
+      if (change.kind === 'list-add' && change.rejectionStatus !== undefined) { rejectedLists.add(change.taskId); }
       if (change.kind === 'list-add' && !lists.has(change.taskId)) {
+        const label = change.fields.title ?? '';
+        lists.set(change.taskId, { id: change.taskId, name: change.rejectionStatus !== undefined ? label + '（待处理）' : label });
+      } else if (change.kind === 'list-rename' && lists.has(change.taskId) && change.rejectionStatus === undefined) {
         lists.set(change.taskId, { id: change.taskId, name: change.fields.title ?? '' });
+      } else if (change.kind === 'list-remove' && change.rejectionStatus === undefined && !rejectedLists.has(change.taskId)) {
+        lists.delete(change.taskId);
       }
     }
     return Array.from(lists.values());
   }
 
   get listSupport(): boolean { return Array.isArray(this.document.lists); }
+  get tagsSupport(): boolean { return this.document.tagsSupported === true; }
 
   get pendingCount(): number {
     return this.document.pending.length;
@@ -184,10 +193,11 @@ export class TaskStore {
           dueDate: fields.dueDate === undefined ? old.dueDate : undefined,
           priority: fields.priority === undefined ? old.priority : undefined,
           repeat: fields.repeat === undefined ? old.repeat : undefined,
-          listId: fields.listId === undefined ? old.listId : undefined
+          listId: fields.listId === undefined ? old.listId : undefined,
+          tags: fields.tags === undefined ? old.tags : undefined
         };
         if (remaining.title !== undefined || remaining.notes !== undefined || remaining.dueDate !== undefined ||
-          remaining.priority !== undefined || remaining.repeat !== undefined || remaining.listId !== undefined) {
+          remaining.priority !== undefined || remaining.repeat !== undefined || remaining.listId !== undefined || remaining.tags !== undefined) {
           pending.push({ kind: change.kind, taskId: change.taskId, time: change.time, fields: remaining,
             base: { dueDate: remaining.dueDate === undefined ? undefined : change.base?.dueDate,
               notes: remaining.notes === undefined ? undefined : change.base?.notes } });
@@ -199,7 +209,7 @@ export class TaskStore {
         changed = true;
         const replacement: TaskFields = clearList ? {
           title: change.fields.title, notes: change.fields.notes, dueDate: change.fields.dueDate,
-          priority: change.fields.priority, repeat: change.fields.repeat, listId: null
+          priority: change.fields.priority, repeat: change.fields.repeat, tags: change.fields.tags, listId: null
         } : fields ?? change.fields;
         pending.push({
           kind: change.kind, taskId: change.taskId, time: change.time, fields: replacement,
@@ -221,7 +231,7 @@ export class TaskStore {
       const remote = change.conflicts;
       const dueDate = !keepLocal && remote.dueDate !== undefined ? remote.dueDate : change.fields.dueDate;
       const fields: TaskFields = {
-        title: change.fields.title, priority: change.fields.priority, listId: change.fields.listId,
+        title: change.fields.title, priority: change.fields.priority, listId: change.fields.listId, tags: change.fields.tags,
         dueDate: dueDate, notes: !keepLocal && remote.notes !== undefined ? remote.notes : change.fields.notes,
         repeat: !keepLocal && remote.dueDate === null && change.fields.repeat ? 'none' : change.fields.repeat
       };
@@ -258,11 +268,16 @@ export class TaskStore {
   async enqueueAsync(change: PendingChange): Promise<void> {
     if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
     this.prepareChange(change);
+    await this.persistPendingAsync(this.document.pending.concat(change));
+  }
+
+  private async persistPendingAsync(pending: PendingChange[]): Promise<void> {
+    if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
     const doc: TaskDocument = {
-      version: 1, tasks: this.document.tasks, pending: this.document.pending.concat(change),
+      version: 1, tasks: this.document.tasks, pending: pending,
       lists: this.document.lists, lastSyncAt: this.lastSyncAt, revision: this.document.revision,
       deleted: this.document.deleted, backupReceipt: this.document.backupReceipt,
-      backupHistory: this.document.backupHistory, templates: this.document.templates
+      backupHistory: this.document.backupHistory, templates: this.document.templates, tagsSupported: this.document.tagsSupported
     };
     const write = this.writeAsync(doc);
     this.localWrite = write;
@@ -297,6 +312,34 @@ export class TaskStore {
     const title = this.validateListName('', name);
     await this.enqueueAsync({ kind: 'list-add', taskId: util.generateRandomUUID(),
       time: new Date().toISOString(), fields: { title: title } });
+  }
+
+  async renameList(id: string, name: string): Promise<void> {
+    const title = this.validateListName(id, name);
+    if (!this.lists.some((list: TodoList) => list.id === id)) { throw new Error('这份清单不存在。'); }
+    // Failed name collision can be corrected in place without stranding pending tasks.
+    const failed = this.document.pending.find((change: PendingChange) => change.taskId === id &&
+      (change.kind === 'list-add' || change.kind === 'list-rename') && change.rejectionStatus !== undefined);
+    if (failed) {
+      const replacement: PendingChange = { kind: failed.kind, taskId: id, time: new Date().toISOString(), fields: { title: title } };
+      await this.persistPendingAsync(this.document.pending.map((change: PendingChange) => change === failed ? replacement : change));
+      return;
+    }
+    await this.enqueueAsync({ kind: 'list-rename', taskId: id, time: new Date().toISOString(), fields: { title: title } });
+  }
+
+  async removeList(id: string): Promise<void> {
+    if (!this.lists.some((list: TodoList) => list.id === id)) { throw new Error('这份清单不存在。'); }
+    const failedAdd = this.document.pending.find((change: PendingChange) => change.taskId === id &&
+      change.kind === 'list-add' && change.rejectionStatus !== undefined);
+    if (failedAdd) {
+      // Never drop a failed offline list that may own pending tasks; rename and sync first.
+      throw new Error('这份清单尚未同步成功，请先改名或重试，再删除。');
+    }
+    const pending = this.document.pending.filter((change: PendingChange) =>
+      !(change.taskId === id && change.kind === 'list-rename' && change.rejectionStatus !== undefined));
+    pending.push({ kind: 'list-remove', taskId: id, time: new Date().toISOString(), fields: { title: this.lists.find((list: TodoList) => list.id === id)?.name } });
+    await this.persistPendingAsync(pending);
   }
 
   addTasks(fields: TaskFields[]): void {
@@ -497,7 +540,7 @@ export class TaskStore {
     const deleted = this.retainDeleted(Date.now()).filter((entry: DeletedTask) =>
       !live.has(entry.task.id) || removing.has(entry.task.id));
     this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists,
-      deleted);
+      deleted, undefined, undefined, undefined, snapshot.tagsSupported === true);
   }
 
   visible(): Todo[] {
@@ -505,8 +548,22 @@ export class TaskStore {
     for (const task of this.document.tasks) {
       tasks.set(task.id, task);
     }
+    const rejectedLists = new Set<string>();
     for (const change of this.document.pending) {
-      if (change.kind === 'list-add') { continue; }
+      if (change.kind === 'list-add' && change.rejectionStatus !== undefined) { rejectedLists.add(change.taskId); }
+      if (change.kind === 'list-add' || change.kind === 'list-rename') { continue; }
+      if (change.kind === 'list-remove') {
+        if (change.rejectionStatus === undefined && !rejectedLists.has(change.taskId)) {
+          for (const row of tasks.values()) {
+            if (row.listId === change.taskId) {
+              tasks.set(row.id, { id: row.id, title: row.title, notes: row.notes, priority: row.priority,
+                dueDate: row.dueDate, createdAt: row.createdAt, updatedAt: change.time, completedAt: row.completedAt,
+                listId: null, repeat: row.repeat, tags: row.tags });
+            }
+          }
+        }
+        continue;
+      }
       if (change.kind === 'import') {
         (change.imported ?? []).forEach((task: Todo) => {
           if (!tasks.has(task.id)) { tasks.set(task.id, task); }
@@ -527,7 +584,7 @@ export class TaskStore {
         tasks.set(change.taskId, {
           id: change.taskId, title: fields.title ?? '', completedAt: null, createdAt: change.time,
           updatedAt: change.time, dueDate: fields.dueDate ?? null, notes: fields.notes ?? '',
-          priority: fields.priority ?? 0, listId: fields.listId ?? null, repeat: fields.repeat ?? 'none'
+          priority: fields.priority ?? 0, listId: fields.listId ?? null, repeat: fields.repeat ?? 'none', tags: fields.tags
         });
       } else if (original && change.kind !== 'add') {
         const completedAt = change.kind === 'complete'
@@ -539,7 +596,7 @@ export class TaskStore {
           dueDate: fields.dueDate === undefined ? original.dueDate : fields.dueDate,
           priority: fields.priority ?? original.priority,
           listId: fields.listId === undefined ? original.listId : fields.listId,
-          repeat: fields.repeat ?? original.repeat
+          repeat: fields.repeat ?? original.repeat, tags: fields.tags === undefined ? original.tags : fields.tags
         });
       }
     }
@@ -550,11 +607,12 @@ export class TaskStore {
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,
     revision: number = this.revision, lists: TodoList[] | undefined = this.document.lists,
     deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt,
-    backupHistory: BackupBatch[] | undefined = this.document.backupHistory, templates: TaskTemplate[] | undefined = this.document.templates): void {
+    backupHistory: BackupBatch[] | undefined = this.document.backupHistory, templates: TaskTemplate[] | undefined = this.document.templates,
+    tagsSupported: boolean | undefined = this.document.tagsSupported): void {
     if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
       lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined,
-      backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates };
+      backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates, tagsSupported: tagsSupported };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

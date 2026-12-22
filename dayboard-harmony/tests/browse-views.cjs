@@ -8,8 +8,11 @@ const compiled = ts.transpileModule(source, {compilerOptions: {module: ts.Module
 const m = {exports:{}};
 new Function('module','exports','require',compiled)(m,m.exports,require);
 const {browseCardHeight,cardDateLabel,dateKey,matchingTasks,pendingFilterCount,taskDays,quickRescheduleDate,quickRescheduleDays,
-  canQuickReschedule,TaskViewCache,sameVisibleTasks,compareTasks,browseRailWindow} = m.exports;
+  canQuickReschedule,TaskViewCache,sameVisibleTasks,compareTasks,browseRailWindow,parseTags,sameTags,reuseTaskRows} = m.exports;
 const today = '2026-12-15';
+assert.deepEqual(parseTags(' 工作，Study, study；学习 '), ['工作','Study','学习']);
+assert.throws(()=>parseTags('a,b,c,d,e,f,g,h,i'), /最多/);
+assert.equal(sameTags(undefined,[]),true);
 assert.deepEqual([browseRailWindow(0,0),browseRailWindow(3,2),browseRailWindow(12,0),browseRailWindow(12,5),browseRailWindow(12,11)],[0,0,0,3,7]);
 const t = (id, dueDate, priority, completedAt = null) => ({id,dueDate,priority,completedAt,title:id,notes:''});
 const tasks = [
@@ -25,9 +28,13 @@ assert.equal(cardDateLabel(today,today),'今天 · 周二 · 2026年');
 assert.equal(cardDateLabel('~',today),'未设到期日');
 assert(browseCardHeight(0)<browseCardHeight(1) && browseCardHeight(1)<browseCardHeight(4));
 assert.equal(browseCardHeight(12),browseCardHeight(5));
-const named = [{...tasks[0], title:'报销', listId:'work'}, {...tasks[1], notes:'出差报销'}, ...tasks.slice(2)];
+const named = [{...tasks[0], title:'报销', listId:'work',tags:['项目','工作']}, {...tasks[1], notes:'出差报销'}, ...tasks.slice(2)];
 assert.deepEqual(matchingTasks(named,'全部','报销',today).map(x=>x.id),['a','b']);
 assert(!matchingTasks(named,'未分类','',today).some(x=>x.id==='a'));
+assert.deepEqual(matchingTasks(named,'tag:项目','',today).map(x=>x.id),['a']);
+assert.deepEqual(matchingTasks(named,'全部','#工作',today).map(x=>x.id),['a']);
+const reused=reuseTaskRows(named,named.map((task,index)=>index===0?{...task,dueDate:'2026-12-25'}:{...task}));
+assert.notStrictEqual(reused[0],named[0]); assert.strictEqual(reused[1],named[1]);
 assert.equal(quickRescheduleDate('2026-12-27', 2), '2026-12-28');
 assert.equal(quickRescheduleDate('2026-12-28', 2), '2027-01-04');
 assert.equal(quickRescheduleDate('2026-12-31', 1), '2027-01-01');
@@ -110,6 +117,14 @@ async function checkQuick() {
   console.log('PASS: immediate date before frame/disk, stale snapshot protection, durable completion and failure rollback.');
 }
 checkQuick().catch(error=>{console.error(error);process.exitCode=1;});
+const groupedView=new TaskViewCache();
+const summaries=groupedView.tags(named);
+assert.equal(summaries.find(row=>row.name==='工作').pending,1);
+assert.strictEqual(groupedView.tags(named),summaries);
+const groupedBefore=groupedView.browse(named,'',today);
+const groupedAfter=groupedView.browse(reused,'',today);
+assert.strictEqual(groupedBefore.find(day=>day.key==='2026-12-14'),groupedAfter.find(day=>day.key==='2026-12-14'));
+assert.notStrictEqual(groupedBefore.find(day=>day.key===today),groupedAfter.find(day=>day.key===today));
 const todayView = new TaskViewCache();
 assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['c', 'a', 'd']);
 assert.deepEqual(todayView.list(tasks, today, '全部', '', today, '').map(x => x.id), ['a', 'b']);

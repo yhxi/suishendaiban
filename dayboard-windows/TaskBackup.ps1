@@ -1,4 +1,25 @@
-﻿function Get-BackupId([string]$kind, [string]$id) {
+﻿# Labels are ordered; one task retains its single main list.
+function Get-TaskTags($values) {
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($value in @($values | Where-Object { $null -ne $_ })) {
+        if ($value -isnot [string]) { throw '标签必须为文字。' }
+        $tag=$value.Trim()
+        if (-not $tag -or $tag.Length -gt 20) { throw '每个标签须为 1–20 个字符。' }
+        if ($seen.Add($tag)) { if($seen.Count -gt 8){throw '每条待办最多 8 个标签。'}; $tag }
+    }
+}
+function Get-TaskTagKey($tags) { ConvertTo-Json -InputObject @(Get-TaskTags $tags) -Compress }
+function Test-TaskTagMatch($task,[string]$query) {
+    $q=$query.Trim()
+    if ($q.StartsWith('#')) {
+        $name=$q.Substring(1).Trim()
+        return [bool]$name -and [bool](@($task.tags | Where-Object { [string]::Equals([string]$_,$name,[StringComparison]::OrdinalIgnoreCase) }).Count)
+    }
+    return ([string]$task.title).IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        ([string]$task.notes).IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        [bool](@($task.tags | Where-Object { ([string]$_).IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count)
+}
+function Get-BackupId([string]$kind, [string]$id) {
     $hash = [Security.Cryptography.SHA256]::Create()
     try {
         $bytes = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("suishen-backup-v1:$kind`:$($id.ToLowerInvariant())"))
@@ -25,6 +46,7 @@ function Get-TaskBackup {
             @{
                 id=$task.id; title=$task.title; dueDate=$task.dueDate; completedAt=$task.completedAt
                 createdAt=$task.createdAt; updatedAt=$task.updatedAt; notes=[string]$task.notes; priority=[int]$task.priority
+                tags=@(Get-TaskTags $task.tags)
                 repeat=$(if ($task.repeat) { $task.repeat } else { 'none' })
                 listId=$(if ($task.listId -in $listIds) { $task.listId } else { $null })
             }
@@ -45,7 +67,7 @@ function Get-TaskBackupPlan($backup) {
         if (-not (Test-BackupId $list.id) -or $listMap.ContainsKey([string]$list.id) -or
             $list.name -isnot [string] -or -not $list.name.Trim() -or $list.name.Length -gt 40) { throw '备份中的清单无效。' }
         $name = $list.name.Trim()
-        $mapped = ($existingLists + $newLists | Where-Object { $_.name -ceq $name } | Select-Object -First 1)
+        $mapped = ($existingLists + $newLists | Where-Object { [string]::Equals(([string]$_.name).Trim(),$name,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
         if (-not $mapped) {
             $mapped = [pscustomobject]@{ id=(Get-BackupId 'list' $list.id); name=$name }
             if ($mapped.id -in @($existingLists | ForEach-Object { $_.id })) { throw '目标账号中的同一清单已改名，请先核对该清单。' }
@@ -73,6 +95,8 @@ function Get-TaskBackupPlan($backup) {
             ($null -ne $task.listId -and -not $listMap.ContainsKey([string]$task.listId)) -or
             -not (Test-BackupTimestamp $task.createdAt) -or -not (Test-BackupTimestamp $task.updatedAt) -or
             ($null -ne $task.completedAt -and -not (Test-BackupTimestamp $task.completedAt))) { throw '备份中的待办无效。' }
+        if ($null -ne $task.tags -and $task.tags -isnot [array]) { throw '备份中的标签无效。' }
+        $tags = @(Get-TaskTags $task.tags)
         $seen[[string]$task.id] = $true
         $restoredId = Get-BackupId 'task' $task.id
         $current = $live[[string]$task.id]
@@ -84,7 +108,8 @@ function Get-TaskBackupPlan($backup) {
             if ($current.title -ceq $task.title -and [string]$current.notes -ceq $task.notes -and
                 [string]$current.dueDate -eq [string]$task.dueDate -and [bool]$current.completedAt -eq [bool]$task.completedAt -and
                 [int]$current.priority -eq $task.priority -and $(if ($current.repeat) { $current.repeat } else { 'none' }) -eq $task.repeat -and
-                [string]$currentList -ceq [string]$backupList) {
+                [string]::Equals([string]$currentList,[string]$backupList,[StringComparison]::OrdinalIgnoreCase) -and
+                (Get-TaskTagKey $current.tags) -ceq (Get-TaskTagKey $tags)) {
                 $duplicates++
                 $skipped.Add([pscustomobject]@{ id=$current.id; kind='task'; title=$task.title; outcome='duplicate' })
             } else {
@@ -95,7 +120,7 @@ function Get-TaskBackupPlan($backup) {
         }
         $newTasks += [pscustomobject]@{
             id=$restoredId; title=$task.title.Trim(); notes=$task.notes; dueDate=$task.dueDate; priority=[int]$task.priority
-            completedAt=$task.completedAt; createdAt=$task.createdAt; updatedAt=$task.updatedAt; repeat=$task.repeat; listId=$listId
+            completedAt=$task.completedAt; createdAt=$task.createdAt; updatedAt=$task.updatedAt; repeat=$task.repeat; listId=$listId; tags=$tags
         }
     }
     if ($existingLists.Count + $newLists.Count -gt 100 -or $script:tasks.Count + $newTasks.Count -gt 3000) {

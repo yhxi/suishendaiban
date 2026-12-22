@@ -1,5 +1,5 @@
 import { BrowseDay, CalendarCoverage, SharedCalendarEvent, browseCalendarDays, eventsForDay } from '../sync/CalendarEvents';
-import { CalendarDay, TaskDay, calendarWeeks } from './TaskViews';
+import { CalendarDay, TaskDay, calendarWeeks, sameVisibleTasks } from './TaskViews';
 import { nextTimedEvent } from './UpcomingEvent';
 
 export type CalendarLocalPhase = 'unread' | 'reading' | 'ready' | 'partial' | 'failed';
@@ -72,7 +72,13 @@ export class CalendarReadView {
       this.browseTasks = tasks;
       this.browseSource = events;
       this.browseKey = key;
-      this.grouped = browseCalendarDays(tasks, events, today, query, range);
+      const previous = new Map<string, BrowseDay>();
+      this.grouped.forEach((day: BrowseDay) => { previous.set(day.key, day); });
+      this.grouped = browseCalendarDays(tasks, events, today, query, range).map((day: BrowseDay) => {
+        const old = previous.get(day.key);
+        return old && old.completed === day.completed && sameVisibleTasks(old.tasks, day.tasks) &&
+          JSON.stringify(old.events) === JSON.stringify(day.events) ? old : day;
+      });
     }
     return this.grouped;
   }

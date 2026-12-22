@@ -98,6 +98,8 @@ function Write-CloudSession($session) {
 function Get-SyncRejectionField([string]$message) {
     switch -Regex ($message) {
         '清单(?:已删除|不存在)' { return 'missing-list' }
+        '同名清单' { return 'duplicate-list' }
+        '标签' { return 'tags' }
         '标题' { return 'title' }
         '备注' { return 'notes' }
         '到期|设置日期' { return 'dueDate' }
@@ -174,6 +176,7 @@ function Disconnect-CloudAccount {
 }
 
 function Write-MainSyncState($state) {
+    if (-not $state.ContainsKey('supportsTags')) { $state.supportsTags=[bool]$script:supportsTags }
     if (-not $state.ContainsKey('recentlyDeleted')) { $state.recentlyDeleted=@(Get-RecentDeleted $script:recentlyDeleted) }
     if (-not $state.ContainsKey('backupReceipt')) { $state.backupReceipt = $script:backupReceipt }
     if (-not $state.ContainsKey('backupHistory')) { $state.backupHistory = $script:backupHistory }
@@ -200,6 +203,7 @@ function Open-TaskProfile([string]$path) {
     $script:lists = @()
     $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists
+    $script:supportsTags = [bool]$state.supportsTags
     $script:backupReceipt = $state.backupReceipt
     $script:backupHistory = @($state.backupHistory | Where-Object { $_ })
     $script:backupCloudSnapshot = $null
@@ -347,7 +351,7 @@ function Merge-PendingSyncSnapshot($snapshot, [object[]]$pending, [object[]]$loc
         $lists=@(foreach ($list in $snapshot.lists) { if (-not $listIds.ContainsKey([string]$list.id)) { $list } })
         $lists+=@(foreach ($list in $localLists) { if ($listIds.ContainsKey([string]$list.id)) { $list } })
     }
-    @{ tasks=$tasks; lists=$lists; supportsLists=$supports }
+    @{ tasks=$tasks; lists=$lists; supportsLists=$supports; supportsTags=[bool]$snapshot.tagsSupported }
 }
 
 function Repair-SyncOperation($failed, $fields, $replacement, [switch]$KeepLaterEdits) {
@@ -545,10 +549,11 @@ function Complete-MainSync {
         if ($remaining.Count -and $result.snapshot -and $script:syncOverlayRevision -ne $result.snapshot.revision) {
             $overlay=Merge-PendingSyncSnapshot $result.snapshot $remaining $script:tasks $script:lists
             if ($overlay) {
-                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$overlay.tasks; lists=$overlay.lists; supportsLists=$overlay.supportsLists; pending=$remaining; revision=$null }
+                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$overlay.tasks; lists=$overlay.lists; supportsLists=$overlay.supportsLists; supportsTags=$overlay.supportsTags; pending=$remaining; revision=$null }
                 $script:tasks=$overlay.tasks
                 $script:lists=$overlay.lists
                 $script:supportsLists=$overlay.supportsLists
+                $script:supportsTags=$overlay.supportsTags
                 $script:syncOverlayRevision=$result.snapshot.revision
                 Refresh-Views
             }
@@ -556,14 +561,16 @@ function Complete-MainSync {
         if (-not $remaining.Count -and $result.snapshot) {
             $snap=$result.snapshot
             if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snap.revision -or
-                ($null -ne $snap.PSObject.Properties['lists'] -and -not $script:supportsLists)) {
+                ($null -ne $snap.PSObject.Properties['lists'] -and -not $script:supportsLists) -or
+                ([bool]$snap.tagsSupported -ne [bool]$script:supportsTags)) {
                 $tasks=@($snap.tasks)
                 $supports=$null -ne $snap.PSObject.Properties['lists']
                 $lists=if ($supports) { @($snap.lists | Where-Object { $_ }) } else { @($script:lists) }
-                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$tasks; lists=@($lists); supportsLists=$supports; pending=@(); revision=$snap.revision }
+                Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$tasks; lists=@($lists); supportsLists=$supports; supportsTags=[bool]$snap.tagsSupported; pending=@(); revision=$snap.revision }
                 $script:tasks=$tasks
                 $script:lists=@($lists)
                 $script:supportsLists=$supports
+                $script:supportsTags=[bool]$snap.tagsSupported
                 $script:syncNeedsRefresh=$false
                 Refresh-Views
             }
@@ -618,7 +625,7 @@ function Start-MainSync($session) {
                         id = $task.id; title = $task.title; dueDate = $task.dueDate
                         createdAt = $task.createdAt; updatedAt = $task.updatedAt; completedAt = $task.completedAt
                         notes = [string]$task.notes; priority = [int]$task.priority
-                        listId = $task.listId; repeat = $(if ($task.repeat) { $task.repeat } else { 'none' })
+                        listId = $task.listId; repeat = $(if ($task.repeat) { $task.repeat } else { 'none' }); tags=@(Get-TaskTags $task.tags)
                     }
                 }
             )
