@@ -155,6 +155,10 @@ export function cardDateLabel(key: string, today: string): string {
   return (key === today ? '今天 · ' : '') + '周' + weekday + ' · ' + day.getFullYear().toString() + '年';
 }
 
+export function browseRailWindow(count: number, selected: number): number {
+  return Math.max(0, Math.min(Math.max(0, count - 5), Math.max(0, selected - 2)));
+}
+
 export function browseCardHeight(count: number): number {
   return count === 0 ? 165 : 132 + Math.min(count, 5) * 74;
 }

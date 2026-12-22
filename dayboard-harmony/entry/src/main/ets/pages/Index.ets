@@ -32,7 +32,7 @@ import { lunarLabel } from './LunarCalendar';
 import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, quickRescheduleDays, RescheduleDay,
-  canQuickReschedule, TaskViewCache, sameVisibleTasks } from './TaskViews';
+  canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow } from './TaskViews';
 
 enum AppSection {
   Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
@@ -199,6 +199,7 @@ struct Index {
   private clock: number = -1;
   private store: TaskStore | null = null;
   private localFollowup: TaskStore | null = null;
+  private quickDatePreview: Todo | null = null;
   private reminders: LocalReminders | null = null;
   private reminderApplying: boolean = false;
   private original: Todo | null = null;
@@ -322,7 +323,7 @@ struct Index {
   }
 
   private display(store: TaskStore, localEdit: boolean = false): void {
-    const nextTasks = store.visible();
+    const nextTasks = this.previewDates(store.visible());
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
     if (changed) { this.tasks = nextTasks; }
     const nextLists = store.lists;
@@ -345,6 +346,7 @@ struct Index {
     if (this.screen === AppSection.Backup) { this.loadBackupHistory(store); }
     const wasReady = this.ready;
     this.ready = true;
+    if (this.quickDatePreview) { return; }
     if (localEdit) {
       this.scheduleLocalFollowup(store);
     } else if (this.localFollowup !== store) {
@@ -581,6 +583,7 @@ struct Index {
     this.signedIn = false;
     this.ready = false;
     this.drawerOpen = false;
+    this.quickDatePreview = null;
     this.tasks = [];
     this.lists = [];
     this.listSupport = false;
@@ -803,6 +806,13 @@ struct Index {
       listId: this.listSupport ? this.editorList || null : undefined,
       repeat: this.listSupport ? this.editorRepeat : undefined
     };
+    if (original && dueDate && dueDate !== original.dueDate && !this.editingFailure &&
+      original.title === fields.title && (original.notes ?? '') === fields.notes &&
+      original.priority === fields.priority && (fields.listId === undefined || (original.listId ?? null) === fields.listId) &&
+      (fields.repeat === undefined || (original.repeat ?? 'none') === fields.repeat) && reminder === previousReminder) {
+      if (this.rescheduleTo(original, dueDate)) { this.editorOpen = false; }
+      return;
+    }
     this.busy = true;
     this.reminderApplying = true;
     let taskId = original?.id ?? '';
@@ -897,7 +907,20 @@ struct Index {
     this.rescheduleTo(task, quickRescheduleDate(dateKey(new Date()), choice));
   }
 
-  private async rescheduleTo(task: Todo, due: string): Promise<boolean> {
+  private withQuickDate(task: Todo, due: string | null, time: string): Todo {
+    return { id: task.id, title: task.title, notes: task.notes, priority: task.priority,
+      dueDate: due, completedAt: task.completedAt, createdAt: task.createdAt, updatedAt: time,
+      listId: task.listId, repeat: task.repeat };
+  }
+
+  private previewDates(rows: Todo[]): Todo[] {
+    const preview = this.quickDatePreview;
+    if (!preview) { return rows; }
+    return rows.map((row: Todo) => row.id === preview.id && !row.completedAt ?
+      this.withQuickDate(row, preview.dueDate, preview.updatedAt) : row);
+  }
+
+  private rescheduleTo(task: Todo, due: string): boolean {
     const store = this.store;
     const current = this.tasks.find((row: Todo) => row.id === task.id);
     if (!store || this.busy) { return false; }
@@ -907,20 +930,41 @@ struct Index {
     }
     if (current.dueDate === due) { return true; }
     this.busy = true;
+    const time = new Date().toISOString();
+    this.quickDatePreview = this.withQuickDate(current, due, time);
+    // Render the chosen date in the same click, before any file I/O or network work.
+    this.tasks = this.previewDates(this.tasks);
+    this.finishQuickDate(store, current, due, time);
+    return true;
+  }
+
+  private async finishQuickDate(store: TaskStore, current: Todo, due: string, time: string): Promise<void> {
+    let saved = false;
     try {
-      await store.enqueueAsync({ kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: { dueDate: due } });
+      await this.afterLocalFrame();
+      if (this.store !== store) { return; }
+      await store.waitForLocalWrite();
+      const latest = store.visible().find((row: Todo) => row.id === current.id);
+      if (!latest || latest.completedAt) { throw new Error('待办已变更'); }
+      await store.enqueueAsync({ kind: 'edit', taskId: current.id, time: time, fields: { dueDate: due } });
+      saved = true;
       this.undoExpectedDate = due;
       this.offerUndo(current, 'date');
-      this.display(store, true);
-      const reminder = this.reminders?.timeFor(task.id) ?? '';
+      const reminder = this.reminders?.timeFor(current.id) ?? '';
       if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
         this.reminderMessage = '已改期；原提醒时刻已过，可在待办中重新设置。';
       }
-      return true;
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: '改期未保存，请重试。' });
-      return false;
-    } finally { this.busy = false; }
+      if (this.store === store) {
+        this.getUIContext().getPromptAction().showToast({ message: '改期未保存，已恢复原日期，请重试。' });
+      }
+    } finally {
+      if (this.store === store) {
+        this.quickDatePreview = null;
+        this.busy = false;
+        this.display(store, saved);
+      }
+    }
   }
 
   private openQuickReschedule(taskId: string): void {
@@ -1407,9 +1451,7 @@ struct Index {
             .accessibilityText(day.caption + '，' + dayTitle(day.date) + '，' + day.weekday +
               (task.dueDate === day.date ? '，当前到期日' : ''))
             .onClick(() => {
-              this.rescheduleTo(task, day.date).then((saved: boolean) => {
-                if (saved && this.quickRescheduleTask?.id === task.id) { this.quickRescheduleTask = null; }
-              });
+              if (this.rescheduleTo(task, day.date)) { this.quickRescheduleTask = null; }
             });
         }, (day: RescheduleDay) => day.date)
       }.width('100%')
@@ -1466,7 +1508,7 @@ struct Index {
   }
 
   @Builder
-  private taskRow(task: Todo) {
+  private taskRow(task: Todo, browse: boolean = false) {
     Row({ space: 2 }) {
       Checkbox({ name: task.id }).select(!!task.completedAt).selectedColor('#21614E')
         .width(25).height(25).margin({ left: 11, right: 8 }).enabled(!this.busy)
@@ -1520,13 +1562,14 @@ struct Index {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         .padding({ top: 12, bottom: 12, right: 13 })
       if (canQuickReschedule(task, this.today)) {
-        Button('改期', { type: ButtonType.Normal }).height(38).fontSize(11).margin({ right: 8 })
+        Button('改期', { type: ButtonType.Normal }).height(40).fontSize(12).borderRadius(9).margin({ right: 8 })
           .constraintSize({ minWidth: 48 }).padding({ left: 8, right: 8 })
           .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
           .accessibilityText('为 ' + task.title + ' 选择新的到期日')
           .onClick(() => { this.openQuickReschedule(task.id); })
       }
-    }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(12).backgroundColor('#FFFFFF')
+    }.width('100%').constraintSize({ minHeight: 60 }).borderRadius(browse ? 0 : 12)
+      .backgroundColor(browse ? Color.Transparent : '#FFFFFF')
   }
 
   @Builder
@@ -1773,37 +1816,99 @@ struct Index {
 
   @Builder
   private timelineHeader(day: TaskDay) {
-    Column({ space: 4 }) {
-      Text(taskDayTitle(day.key)).fontSize(16).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
-      Text((day.tasks.length - day.completed).toString() + ' 项待完成 · 已完成 ' +
-        day.completed.toString() + '/' + day.tasks.length.toString())
-        .fontSize(12).fontColor('#526F60').width('100%')
-    }.width('100%').padding(7)
+    Row({ space: 12 }) {
+      Column({ space: 3 }) {
+        Text(day.key === '~' ? '未设到期日' : dayTitle(day.key))
+          .fontSize(20).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        if (day.key !== '~') {
+          Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor('#526F60').width('100%')
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Column({ space: 4 }) {
+        Text((day.tasks.length - day.completed).toString() + ' 项待完成')
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor('#21614E')
+        Text('已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
+          .fontSize(11).fontColor('#526F60')
+      }.alignItems(HorizontalAlign.End)
+    }.width('100%').padding({ left: 12, right: 12, top: 14, bottom: 10 })
   }
 
   @Builder
   private browseHeader(day: TaskDay) {
-    Column({ space: 7 }) {
-      if (day.key !== '~') {
-        Text(cardDateLabel(day.key, this.today)).fontSize(13).fontColor('#526F60').width('100%')
-        Text(dayTitle(day.key)).fontSize(31).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
-      } else {
-        Text('未设到期日').fontSize(24).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
-      }
-      Row({ space: 8 }) {
-        Text(day.tasks.length === 0 ? '暂无待办' : '已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
-          .fontSize(14).fontColor('#21614E').fontWeight(FontWeight.Medium).layoutWeight(1)
+    Column({ space: 14 }) {
+      Row({ space: 12 }) {
+        Column({ space: 5 }) {
+          if (day.key !== '~') {
+            Text(dayTitle(day.key)).fontSize(27).fontWeight(FontWeight.Medium)
+              .fontColor('#17392D').width('100%').maxLines(1)
+            Text(cardDateLabel(day.key, this.today)).fontSize(12).fontColor('#526F60').width('100%')
+          } else {
+            Text('未设到期日').fontSize(23).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Column({ space: 5 }) {
+          Text((day.tasks.length - day.completed).toString()).fontSize(28)
+            .fontWeight(FontWeight.Medium).fontColor('#21614E')
+          Text('待完成').fontSize(12).fontColor('#526F60')
+        }.alignItems(HorizontalAlign.End)
+      }.width('100%')
+      Row({ space: 10 }) {
         if (day.tasks.length > 0) {
-          Text((day.tasks.length - day.completed).toString() + ' 项待完成').fontSize(12).fontColor('#526F60')
+          Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
+            .layoutWeight(1).color('#21614E').backgroundColor('#E6ECE6').style({ strokeWidth: 4 })
+            .accessibilityText('完成进度 ' + day.completed.toString() + ' / ' + day.tasks.length.toString())
+          Text('已完成 ' + day.completed.toString() + '/' + day.tasks.length.toString())
+            .fontSize(12).fontColor('#526F60')
+        } else {
+          Text('暂无待办').fontSize(13).fontColor('#526F60').layoutWeight(1)
         }
       }.width('100%')
-      if (day.tasks.length > 0) {
-        Progress({ value: day.completed, total: day.tasks.length, type: ProgressType.Linear })
-          .width('100%').color('#21614E').style({ strokeWidth: 5 })
-          .accessibilityText('完成进度 ' + day.completed.toString() + ' / ' + day.tasks.length.toString())
-      }
-    }.width('100%').padding({ left: 13, right: 13, top: 12, bottom: 10 })
-      .borderRadius(11).backgroundColor(day.key === this.today ? '#E1EFE4' : '#F2F6F0')
+      Divider().color('#E5EBE6').strokeWidth(1)
+    }.width('100%').padding({ left: 16, right: 16, top: 18, bottom: 4 })
+  }
+
+  private railLabel(day: BrowseDay): string {
+    if (day.key === '~') { return '未定'; }
+    if (day.key === this.today) { return '今天'; }
+    return '周' + '日一二三四五六'.charAt(fromDateKey(day.key).getDay());
+  }
+
+  private railDate(day: BrowseDay): string {
+    if (day.key === '~') { return '—'; }
+    const date = fromDateKey(day.key);
+    return (date.getMonth() + 1).toString() + '/' + date.getDate().toString();
+  }
+
+  private railDays(): BrowseDay[] {
+    const days = this.browseDays();
+    const start = browseRailWindow(days.length, this.browseIndex());
+    return days.slice(start, start + 5);
+  }
+
+  @Builder
+  private browseRail() {
+    Row({ space: 4 }) {
+      Button('‹', { type: ButtonType.Normal }).width(32).height(50).padding(0).borderRadius(10)
+        .fontSize(24).fontColor('#21614E').backgroundColor('#EEF2EE').accessibilityText('上一组')
+        .enabled(this.browseIndex() > 0).onClick(() => { this.selectBrowseIndex(this.browseIndex() - 1); })
+      ForEach(this.railDays(), (day: BrowseDay) => {
+        Button({ type: ButtonType.Normal }) {
+          Column({ space: 4 }) {
+            Text(this.railLabel(day)).fontSize(11)
+              .fontColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#FFFFFF' : '#526F60')
+            Text(this.railDate(day)).fontSize(15).fontWeight(FontWeight.Medium).maxLines(1)
+              .fontColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#FFFFFF' : '#17392D')
+          }.width('100%')
+        }.layoutWeight(1).height(50).padding(0).borderRadius(10)
+          .backgroundColor(day.key === this.browseDays()[this.browseIndex()]?.key ? '#21614E' : '#FFFFFF')
+          .accessibilityText(this.railLabel(day) + ' ' + this.railDate(day))
+          .onClick(() => { this.browseKey = day.key; })
+      }, (day: BrowseDay) => day.key)
+      Button('›', { type: ButtonType.Normal }).width(32).height(50).padding(0).borderRadius(10)
+        .fontSize(24).fontColor('#21614E').backgroundColor('#EEF2EE').accessibilityText('下一组')
+        .enabled(this.browseIndex() + 1 < this.browseDays().length)
+        .onClick(() => { this.selectBrowseIndex(this.browseIndex() + 1); })
+    }.width('100%')
   }
 
   private restoreCardOffset(key: string, scroller: Scroller): void {
@@ -1831,9 +1936,9 @@ struct Index {
 
   @Builder
   private cardList(day: BrowseDay, scroller: Scroller) {
-    List({ space: 6, scroller: scroller }) {
+    List({ space: 0, scroller: scroller }) {
       ForEach(day.tasks, (task: Todo) => {
-        ListItem() { this.taskRow(task) }
+        ListItem() { this.taskRow(task, true) }
           .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
       }, (task: Todo) => this.taskRowKey(task))
       if (day.events.length) {
@@ -1843,6 +1948,7 @@ struct Index {
         }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
       }
     }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+      .divider({ strokeWidth: 1, color: '#E5EBE6', startMargin: 12, endMargin: 12 })
       .onAppear(() => { this.restoreCardOffset(day.key, scroller); })
       .onScrollStop(() => { this.rememberCardOffset(day.key, scroller); })
   }
@@ -1861,48 +1967,47 @@ struct Index {
   @Builder
   private browseContent() {
     TextInput({ placeholder: '搜索待办和系统日程', text: this.browseQuery })
-      .height(43).width('100%').borderRadius(11).backgroundColor('#FFFFFF')
+      .height(46).width('100%').borderRadius(12).backgroundColor('#FFFFFF')
+      .fontSize(15).border({ width: 1, color: '#E1E7E0' })
       .onChange((value: string) => { this.browseQuery = value; })
-    Row({ space: 6 }) {
-      ForEach(['卡片', '时间轴'], (label: string) => {
-        Button(label, { type: ButtonType.Normal }).height(37).borderRadius(9)
-          .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#21614E')
-          .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : '#EAF1E9')
-          .onClick(() => {
-            if (!this.browseCards) { this.rememberOffset(this.timelineScroller, '浏览'); }
-            this.browseCards = label === '卡片';
-          })
-      }, (label: string) => label)
+    Row({ space: 8 }) {
+      Row({ space: 3 }) {
+        ForEach(['卡片', '时间轴'], (label: string) => {
+          Button(label, { type: ButtonType.Normal }).height(36).borderRadius(9).fontSize(14)
+            .fontColor(this.browseCards === (label === '卡片') ? '#FFFFFF' : '#526F60')
+            .backgroundColor(this.browseCards === (label === '卡片') ? '#21614E' : Color.Transparent)
+            .onClick(() => {
+              if (!this.browseCards) { this.rememberOffset(this.timelineScroller, '浏览'); }
+              this.browseCards = label === '卡片';
+            })
+        }, (label: string) => label)
+      }.padding(3).borderRadius(12).backgroundColor('#E8EDE8')
       Blank()
       if (this.browseCards) {
-        Button('‹', { type: ButtonType.Normal }).width(36).height(37).borderRadius(9)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('上一组')
-          .enabled(this.browseIndex() > 0).onClick(() => { this.selectBrowseIndex(this.browseIndex() - 1); })
-        Button('今天', { type: ButtonType.Normal }).height(37).borderRadius(9)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.browseKey = this.today; })
-        Button('›', { type: ButtonType.Normal }).width(36).height(37).borderRadius(9)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('下一组')
-          .enabled(this.browseIndex() + 1 < this.browseDays().length)
-          .onClick(() => { this.selectBrowseIndex(this.browseIndex() + 1); })
+        Button('回到今天', { type: ButtonType.Normal }).height(40).borderRadius(10).fontSize(13)
+          .fontColor('#21614E').backgroundColor('#FFFFFF').onClick(() => { this.browseKey = this.today; })
       }
     }.width('100%')
     if (this.browseCards) {
+      this.browseRail()
       Swiper() {
         ForEach(this.browseDays(), (day: BrowseDay) => {
           Column() {
-            Column({ space: 6 }) {
+            Column({ space: 3 }) {
               this.browseHeader(day)
               if (day.tasks.length > 0 || day.events.length > 0) {
                 this.cardList(day, new Scroller())
+              } else {
+                Text('这一天没有到期待办或系统日程').fontSize(13).fontColor('#526F60')
+                  .padding({ left: 16, right: 16, top: 8, bottom: 12 }).width('100%')
               }
             }.width('100%').height(browseCardHeight(day.tasks.length + day.events.length +
-              (day.events.length ? 1 : 0))).constraintSize({ maxHeight: '100%' })
-              .padding(8).borderRadius(15).backgroundColor('#EAF1E9').clip(true)
+              (day.events.length ? 1 : 0)) + 12).constraintSize({ maxHeight: '100%' })
+              .padding({ bottom: 8 }).borderRadius(16).backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#E1E7E0' }).clip(true)
           }.width('100%').height('100%').justifyContent(FlexAlign.Start)
         }, (day: BrowseDay) => this.browseKeyFor(day))
-      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(7)
-        .prevMargin(this.browseDays().length > 1 ? 13 : 0, true)
-        .nextMargin(this.browseDays().length > 1 ? 13 : 0, true)
+      }.width('100%').layoutWeight(1).loop(false).indicator(false).index(this.browseIndex()).itemSpace(12)
         .onChange((index: number) => { this.selectBrowseIndex(index); })
     } else {
       Refresh({ refreshing: $$this.refreshing }) {
@@ -1914,7 +2019,7 @@ struct Index {
                 ListItem() { Text('这一天暂无到期待办').fontSize(14).fontColor('#526F60').padding(12) }
               } else {
                 ForEach(day.tasks, (task: Todo) => {
-                  ListItem() { this.taskRow(task) }
+                  ListItem() { this.taskRow(task, true) }
               .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
                 }, (task: Todo) => this.taskRowKey(task))
               }
@@ -1924,7 +2029,8 @@ struct Index {
                   ListItem() { this.calendarEventRow(event, day.key) }
                 }, (event: SharedCalendarEvent) => event.id + ':' + event.title + ':' + event.endMs.toString())
               }
-            }
+            }.borderRadius(14).backgroundColor('#FFFFFF')
+              .divider({ strokeWidth: 1, color: '#E5EBE6', startMargin: 12, endMargin: 12 })
           }, (day: BrowseDay) => this.browseKeyFor(day))
         }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
           .onAppear(() => { this.restoreOffset(this.timelineScroller, '浏览'); })
@@ -3317,7 +3423,9 @@ struct Index {
               .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('打开待办筛选')
               .enabled(!this.busy).onClick(() => { this.drawerOpen = true; })
           }
-          Text(this.headerTitle()).fontSize(29).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+          Text(this.headerTitle()).fontSize(this.page === '浏览' && this.screen === AppSection.Main ? 25 : 29)
+            .fontWeight(this.page === '浏览' && this.screen === AppSection.Main ? FontWeight.Medium : FontWeight.Bold)
+            .fontColor('#17392D').layoutWeight(1)
           Button(this.screen === AppSection.Main ? '设置' : '返回', { type: ButtonType.Normal })
             .borderRadius(10).fontColor('#21614E').backgroundColor('#EAF1E9').height(38)
             .enabled(!this.busy).onClick(() => {
