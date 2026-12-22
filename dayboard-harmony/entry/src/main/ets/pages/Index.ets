@@ -6,6 +6,7 @@ import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_RE
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, calendarUploadConfirmed, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
+import { WidgetSettings } from './WidgetSettings';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
@@ -31,7 +32,7 @@ import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, TaskViewCache, sameVisibleTasks } from './TaskViews';
 
 enum AppSection {
-  Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup
+  Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
 }
 
 @Entry
@@ -161,6 +162,8 @@ struct Index {
   @State private syncPage: number = 0;
   @State private editorCopy: boolean = false;
   @State private lastSyncAt: string = '';
+  @State private lastSyncProblem: string = '';
+  @State private syncNowRunning: boolean = false;
   @State private syncState: SyncState | null = null;
   @State private deletedTasks: DeletedTask[] = [];
   @State private deletedError: string = '';
@@ -290,6 +293,7 @@ struct Index {
     this.syncAuthRequired = false;
     this.uploadError = '';
     this.consecutiveSyncFailures = 0;
+    this.lastSyncProblem = '';
     this.display(store);
   }
 
@@ -341,19 +345,28 @@ struct Index {
       if (this.cloud !== cloud) { return; }
       this.consecutiveSyncFailures = 0;
       this.uploadError = '';
+      this.lastSyncProblem = '';
     } catch (error) {
       if (this.cloud !== cloud) { return; }
       const message = (error as Error).message;
       if (message === LOGIN_REQUIRED) {
+        this.lastSyncProblem = '账号登录已过期，请重新登录。';
         this.syncState = null;
         this.syncAuthRequired = true;
       } else if (message?.startsWith('服务器未确认操作')) {
+        this.lastSyncProblem = message;
         this.consecutiveSyncFailures = 0;
         this.syncState = null;
         this.uploadError = message;
-      } else if (++this.consecutiveSyncFailures >= 3) {
-        this.syncState = null;
-        this.uploadError = '暂未连接云端';
+      } else {
+        const code = (error as BusinessError).code;
+        this.lastSyncProblem = /^HTTP \d{3}$/.test(message) ? '同步请求返回 ' + message + '。' :
+          message?.startsWith('云端请求过于频繁') ? '云端请求过于频繁，请稍后再试。' :
+            Number.isInteger(code) ? '同步请求失败（错误 ' + code.toString() + '）。' : '这次同步没有得到云端确认。';
+        if (++this.consecutiveSyncFailures >= 3) {
+          this.syncState = null;
+          this.uploadError = '暂未连接云端';
+        }
       }
     }
   }
@@ -517,6 +530,7 @@ struct Index {
     this.selectedList = '';
     this.syncState = null;
     this.lastSyncAt = '';
+    this.lastSyncProblem = '';
     this.deletedTasks = [];
     this.deletedError = '';
     this.undoTask = null;
@@ -1855,7 +1869,7 @@ struct Index {
     this.calendarRetry = false;
   }
 
-  private calendarTime(value: string | null | undefined): string {
+  private localTimeLabel(value: string | null | undefined): string {
     if (!value) { return ''; }
     const stamp = new Date(value);
     if (Number.isNaN(stamp.getTime())) { return ''; }
@@ -1864,8 +1878,8 @@ struct Index {
   }
 
   private showCalendarDelivery(snapshot: CalendarDelivery): void {
-    const uploaded = this.calendarTime(snapshot.updatedAt);
-    const received = this.calendarTime(snapshot.windowsReceivedAt);
+    const uploaded = this.localTimeLabel(snapshot.updatedAt);
+    const received = this.localTimeLabel(snapshot.windowsReceivedAt);
     this.calendarCloudSummary = uploaded ? '快照最后变更 · ' + uploaded : '云端未确认';
     this.calendarReceiptPending = !!snapshot.snapshotId && !received;
     this.calendarWindowsSummary = !snapshot.snapshotId ? '电脑接收确认待开通' :
@@ -1916,7 +1930,7 @@ struct Index {
       this.calendarLocalPhase = partial ? 'partial' : 'ready';
       this.calendarLocalReadAt = Date.now();
       this.upcomingNow = this.calendarLocalReadAt;
-      const readTime = this.calendarTime(new Date(this.calendarLocalReadAt).toISOString());
+      const readTime = this.localTimeLabel(new Date(this.calendarLocalReadAt).toISOString());
       this.calendarReadSummary = readTime + ' · 已读取 ' + events.length.toString() + ' 条' +
         (partial ? '（' + share.readIssue + '）' : '');
       if (share.shared && (!cloud || this.syncAuthRequired)) {
@@ -2226,19 +2240,47 @@ struct Index {
   }
 
   @Builder
+  private syncStatusSettings() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Column({ space: 9 }) {
+          Text('最近成功同步 · ' + (this.localTimeLabel(this.lastSyncAt) || '本机暂无记录'))
+            .fontSize(15).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+          Text('待上传 ' + Math.max(0, this.pending - this.failed).toString() + ' 项 · 失败 ' + this.failed.toString() + ' 项')
+            .fontSize(13).fontColor('#526F60').width('100%')
+          if (this.lastSyncProblem) {
+            Text('最近一次 · ' + this.lastSyncProblem).fontSize(13).fontColor('#8E4338').width('100%')
+          }
+          this.syncBar()
+          Button(this.syncNowRunning ? '正在同步…' : '立即同步', { type: ButtonType.Normal })
+            .width('100%').backgroundColor('#21614E').enabled(!this.syncNowRunning && !this.busy && !this.syncAuthRequired)
+            .onClick(async () => {
+              this.syncNowRunning = true;
+              try { await this.refresh(true); } finally { this.syncNowRunning = false; }
+            });
+        }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
+      }.width('100%')
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
+  }
+
+  @Builder
   private settings() {
-    Column({ space: 9 }) {
-      this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
-        this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
-      if (this.signedIn) {
-        this.settingRow('最近删除', '恢复本机 7 天内删除的待办', AppSection.RecentlyDeleted)
-        this.settingRow('联动系统日历', this.calendarSharing ? '已共享到 Windows' :
-          this.calendarDisplay ? '已在手机显示' : '选择日历和显示范围',
-          AppSection.CalendarShare)
-      }
-      if (this.signedIn) { this.settingRow('备份与恢复', '导出清单与待办，预览后恢复', AppSection.Backup) }
-      this.settingRow('版本更新', this.versionLabel ? '当前版本 ' + this.versionLabel : '检查 GitHub 更新', AppSection.Updates)
-    }.width('100%')
+    Scroll() {
+      Column({ space: 9 }) {
+        this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
+          this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
+        if (this.signedIn) {
+          this.settingRow('同步状态', '上次同步、待上传和失败详情', AppSection.SyncStatus)
+          this.settingRow('最近删除', '恢复本机 7 天内删除的待办', AppSection.RecentlyDeleted)
+          this.settingRow('联动系统日历', this.calendarSharing ? '已共享到 Windows' :
+            this.calendarDisplay ? '已在手机显示' : '选择日历和显示范围',
+            AppSection.CalendarShare)
+        }
+        this.settingRow('负一屏卡片', '三种尺寸预览、显示与隐私', AppSection.WidgetSettings)
+        if (this.signedIn) { this.settingRow('备份与恢复', '导出清单与待办，预览后恢复', AppSection.Backup) }
+        this.settingRow('版本更新', this.versionLabel ? '当前版本 ' + this.versionLabel : '检查 GitHub 更新', AppSection.Updates)
+      }.width('100%')
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
   @Builder
@@ -2611,7 +2653,8 @@ struct Index {
       this.editorOpen = false;
       return true;
     }
-    if (this.screen === AppSection.CalendarShare || this.screen === AppSection.RecentlyDeleted ||
+    if (this.screen === AppSection.CalendarShare || this.screen === AppSection.SyncStatus ||
+      this.screen === AppSection.WidgetSettings || this.screen === AppSection.RecentlyDeleted ||
       this.screen === AppSection.Backup || this.screen === AppSection.Updates) {
       this.screen = AppSection.Settings;
       return true;
@@ -2632,6 +2675,8 @@ struct Index {
       return '设置';
     }
     if (this.screen === AppSection.CalendarShare) { return '联动系统日历'; }
+    if (this.screen === AppSection.SyncStatus) { return '同步状态'; }
+    if (this.screen === AppSection.WidgetSettings) { return '负一屏卡片'; }
     if (this.screen === AppSection.RecentlyDeleted) { return '最近删除'; }
     if (this.screen === AppSection.Backup) { return '备份与恢复'; }
     if (this.screen === AppSection.Account) {
@@ -3057,6 +3102,10 @@ struct Index {
           this.settings()
         } else if (this.screen === AppSection.CalendarShare) {
           this.calendarSharingSettings()
+        } else if (this.screen === AppSection.SyncStatus && this.signedIn) {
+          this.syncStatusSettings()
+        } else if (this.screen === AppSection.WidgetSettings) {
+          WidgetSettings()
         } else if (this.screen === AppSection.RecentlyDeleted && this.signedIn) {
           this.recentlyDeletedPage()
         } else if (this.screen === AppSection.Backup && this.signedIn) {

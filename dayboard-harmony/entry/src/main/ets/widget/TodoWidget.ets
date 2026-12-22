@@ -9,11 +9,18 @@ class Snapshot {
   pendingByDate: Record<string, number> = {};
 }
 
+export interface WidgetOptions {
+  countOnly: boolean;
+  showOverdue: boolean;
+  showEmptyMessage: boolean;
+}
+
 export class TodoWidget {
   static onQuickEntry: (() => void) | null = null;
   private static quick: boolean = false;
   private static overdue: boolean = false;
   private static last: string = '';
+  private static updates: Promise<boolean> = Promise.resolve(true);
 
   static requestQuickEntry(): void {
     TodoWidget.quick = true;
@@ -46,6 +53,47 @@ export class TodoWidget {
   static rowsForForm(name: string): number {
     return name === 'today_todo_2' ? 2 : name === 'today_todo_4' ? 4 : 3;
   }
+  static options(context: common.Context): WidgetOptions {
+    const path = TodoWidget.dir(context) + '/options.json';
+    try {
+      if (!fs.accessSync(path)) { return { countOnly: false, showOverdue: true, showEmptyMessage: false }; }
+      const saved = JSON.parse(fs.readTextSync(path)) as WidgetOptions;
+      return { countOnly: saved.countOnly !== false, showOverdue: saved.showOverdue !== false,
+        showEmptyMessage: saved.showEmptyMessage === true };
+    } catch (_) {
+      return { countOnly: true, showOverdue: true, showEmptyMessage: false };
+    }
+  }
+
+  static saveOptions(context: common.Context, options: WidgetOptions): Promise<boolean> {
+    TodoWidget.writeJson(TodoWidget.ensure(context), 'options', JSON.stringify(options));
+    return TodoWidget.refreshForms(context);
+  }
+
+  private static writeJson(dir: string, name: string, data: string): void {
+    const tmp = dir + '/' + name + '.tmp';
+    const file = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try { fs.writeSync(file.fd, data); } finally { fs.closeSync(file.fd); }
+    fs.renameSync(tmp, dir + '/' + name + '.json');
+  }
+
+  static refreshForms(context: common.Context): Promise<boolean> {
+    TodoWidget.updates = TodoWidget.updates.then(async () => {
+      try {
+        const names = fs.listFileSync(TodoWidget.dir(context)).filter((name: string) => /^f-\d+$/.test(name));
+        const results = await Promise.all(names.map(async (name: string) => {
+          const id = name.slice(2);
+          try {
+            await formProvider.updateForm(id, TodoWidget.binding(context, TodoWidget.rowsForId(context, id)));
+            return true;
+          } catch (_) { return false; }
+        }));
+        return results.every((success: boolean) => success);
+      } catch (_) { return false; }
+    });
+    return TodoWidget.updates;
+  }
+
   static rowsForId(context: common.Context, id: string): number {
     if (!/^\d+$/.test(id)) { return 3; }
     try {
@@ -58,24 +106,29 @@ export class TodoWidget {
     try {
       snapshot = JSON.parse(fs.readTextSync(TodoWidget.dir(context) + '/snapshot.json')) as Snapshot;
     } catch (_) {}
-    const lines = snapshot.day === new Date().toDateString() && typeof snapshot.lines === 'string' ? snapshot.lines : '';
+    const options = TodoWidget.options(context);
+    const current = snapshot.day === new Date().toDateString();
+    const lines = current && typeof snapshot.lines === 'string' ? snapshot.lines : '';
     const available = lines ? lines.split('\n') : [];
-    const total = lines && Number.isInteger(snapshot.total) ? Math.max(available.length, snapshot.total) : available.length;
+    const total = current && Number.isInteger(snapshot.total) ? Math.max(available.length, snapshot.total) : available.length;
     const now = new Date();
     const today = now.getFullYear().toString() + '-' + (now.getMonth() + 1).toString().padStart(2, '0') +
       '-' + now.getDate().toString().padStart(2, '0');
     const counts = snapshot.pendingByDate ?? {};
     let overdue = 0;
     for (const day of Object.keys(counts)) {
-      if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < today && Number.isInteger(counts[day]) && counts[day] > 0) {
+      if (options.showOverdue && /^\d{4}-\d{2}-\d{2}$/.test(day) && day < today && Number.isInteger(counts[day]) && counts[day] > 0) {
         overdue += counts[day];
       }
     }
     return formBindingData.createFormBindingData({
-      lines: available.slice(0, rows).join('\n'),
-      extra: Math.max(0, total - rows),
+      lines: options.countOnly ? '' : available.slice(0, rows).join('\n'),
+      extra: options.countOnly ? 0 : Math.max(0, total - rows),
       overdue: overdue,
-      rows: rows
+      rows: rows,
+      total: total,
+      countOnly: options.countOnly,
+      emptyLabel: options.showEmptyMessage && current ? '今天没有待办' : '打开应用查看'
     });
   }
   static register(context: common.Context, id: string, rows: number = 3): void {
@@ -88,7 +141,7 @@ export class TodoWidget {
     if (!/^\d+$/.test(id)) { return; }
     try { fs.unlinkSync(TodoWidget.dir(context) + '/f-' + id); } catch (_) {}
   }
-  static update(context: common.Context, titles: string[], pendingDates: string[] = []): void {
+  static async update(context: common.Context, titles: string[], pendingDates: string[] = []): Promise<void> {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
     snapshot.total = titles.length;
@@ -97,17 +150,9 @@ export class TodoWidget {
     const data = JSON.stringify(snapshot);
     if (TodoWidget.last === data) { return; }
     try {
-      const dir = TodoWidget.ensure(context);
-      const target = dir + '/snapshot.tmp';
-      const file = fs.openSync(target, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try { fs.writeSync(file.fd, data); } finally { fs.closeSync(file); }
-      fs.renameSync(target, dir + '/snapshot.json');
+      TodoWidget.writeJson(TodoWidget.ensure(context), 'snapshot', data);
       TodoWidget.last = data;
-      fs.listFileSync(dir).filter((name: string) => /^f-\d+$/.test(name)).forEach((name: string) => {
-        const id = name.slice(2);
-        const rows = TodoWidget.rowsForId(context, id);
-        formProvider.updateForm(id, TodoWidget.binding(context, rows)).catch(() => { if (TodoWidget.last === data) { TodoWidget.last = ''; } });
-      });
+      if (!await TodoWidget.refreshForms(context) && TodoWidget.last === data) { TodoWidget.last = ''; }
     } catch (_) { if (TodoWidget.last === data) { TodoWidget.last = ''; } }
   }
 }

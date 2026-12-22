@@ -61,6 +61,7 @@ async function checkOfflineNotice() {
   await Promise.all([index.refresh(), index.refresh(true), index.refresh()]);
   assert.equal(pulls, 1);
   assert.equal(index.syncState, state);
+  assert.match(index.lastSyncProblem, /没有得到云端确认/);
   await index.refresh();
   assert.equal(index.uploadError, '');
   await index.refresh();
@@ -69,6 +70,7 @@ async function checkOfflineNotice() {
   await index.refresh();
   assert.equal(index.uploadError, '');
   assert.equal(index.syncState, state);
+  assert.equal(index.lastSyncProblem, '');
   failure = new Error('offline');
   await index.refresh();
   assert.equal(index.uploadError, '');
