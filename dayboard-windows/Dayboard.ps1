@@ -1555,6 +1555,7 @@ function Set-Editor($task) {
     $main.FindName('TaskRepeat').SelectedIndex = [Math]::Max(0, [array]::IndexOf(@('none','daily','weekly','monthly'), [string]$task.repeat))
     $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
     $submit.Content = '添加'
+    $main.FindName('TaskTemplates').Visibility = if ($task) { 'Collapsed' } else { 'Visible' }
     $cancel.Visibility = 'Collapsed'
     $main.FindName('DeleteEditingTask').Visibility='Collapsed'
     if ($task) {
@@ -1619,6 +1620,25 @@ function New-Brush([string]$color) {
     [Windows.Media.BrushConverter]::new().ConvertFromString($color)
 }
 
+function Open-ButtonMenu($button) {
+    $button.ContextMenu.PlacementTarget = $button
+    $button.ContextMenu.IsOpen = $true
+}
+
+function Confirm-TaskDeletion([string]$id) {
+    $task = Find-Task $id
+    if (-not $task) { return }
+    if ([Windows.MessageBox]::Show($main,'删除这项待办？7 天内可在设置中恢复。','删除待办','YesNo','Question') -ne 'Yes') { return }
+    try {
+        if (Move-TaskToRecentlyDeleted $id) {
+            Set-TaskUndo $task 'delete' $null
+            if ($script:editingId -eq $id) { Set-Editor $null }
+            Refresh-Views
+            Set-Status '已在本机删除，可在「设置 → 最近删除」恢复。'
+        }
+    } catch { Set-Status '无法保存删除操作，请重试。' }
+}
+
 function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     $cached = @{}
     foreach ($child in $panel.Children) {
@@ -1640,6 +1660,11 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     }
 
     $day=[datetime]::Today.ToString('yyyy-MM-dd')
+    $editTask = {
+        param($sender, $eventArgs)
+        $item = Find-Task $sender.Tag
+        if ($item) { Set-Editor $item }
+    }
     foreach ($task in $items) {
 
         $reuse=$cached[[string]$task.id]
@@ -1655,8 +1680,8 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         $row.BorderBrush = New-Brush '#E2EBE5'
         $row.BorderThickness = [Windows.Thickness]::new(1)
         $row.CornerRadius = [Windows.CornerRadius]::new(8)
-        $row.Padding = [Windows.Thickness]::new(12, 8, 10, 8)
-        $row.Margin = [Windows.Thickness]::new(0, 0, 0, 7)
+        $row.Padding = [Windows.Thickness]::new(10, 4, 7, 4)
+        $row.Margin = [Windows.Thickness]::new(0, 0, 0, 5)
         if ($compact) {
             $row.Background = New-Brush 'Transparent'
             $row.BorderBrush = New-Brush '#3C789284'
@@ -1666,23 +1691,53 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $row.Margin = [Windows.Thickness]::new(0)
         }
         $layout = [Windows.Controls.DockPanel]::new()
+        $date = Read-TaskDueDate $task
+        $dateText = '设日期'
+        $dateColor = '#536B60'
+        if ($date) {
+            $dateText = '到期 ' + $date.ToString('yyyy-MM-dd')
+            if (-not $task.completedAt -and $date -lt [DateTime]::Today) {
+                $dateText = '已逾期 · ' + $date.ToString('yyyy-MM-dd')
+                $dateColor = '#A4293E'
+            } elseif (-not $task.completedAt -and $date -eq [DateTime]::Today) {
+                $dateText = '今天到期'
+                $dateColor = '#17604E'
+            }
+        }
 
         if (-not $compact) {
-            $edit = [Windows.Controls.Button]::new()
-            $edit.Content = '编辑'
-            $edit.Background = New-Brush '#EDF3EF'
+            $actions = [Windows.Controls.Button]::new()
+            $actions.Name = 'TaskRowMenu'
+            $actions.Content = '⋯'
+            $actions.FontSize = 16
+            $actions.ToolTip = '更多待办操作'
+            [Windows.Automation.AutomationProperties]::SetName($actions, "更多操作：$($task.title)")
+            $actions.SetResourceReference([Windows.FrameworkElement]::StyleProperty, 'TaskRowAction')
+            $actions.ContextMenu = [Windows.Controls.ContextMenu]::new()
+            $actions.ContextMenu.Placement = 'Bottom'
+            $actions.Add_Click({ param($sender, $e) Open-ButtonMenu $sender })
+            $edit = [Windows.Controls.MenuItem]::new()
+            $edit.Header = '编辑待办'
             $edit.Tag = $task.id
-            $edit.VerticalAlignment = 'Center'
-            $edit.Add_Click({ param($sender, $eventArgs) Set-Editor (Find-Task $sender.Tag) })
-            [Windows.Controls.DockPanel]::SetDock($edit, 'Right')
-            [void]$layout.Children.Add($edit)
+            $edit.Add_Click($editTask)
+            [void]$actions.ContextMenu.Items.Add($edit)
+            $delete = [Windows.Controls.MenuItem]::new()
+            $delete.Header = '删除待办…'
+            $delete.Tag = $task.id
+            $delete.Add_Click({ param($sender, $e) Confirm-TaskDeletion $sender.Tag })
+            [void]$actions.ContextMenu.Items.Add($delete)
+            [Windows.Controls.DockPanel]::SetDock($actions, 'Right')
+            [void]$layout.Children.Add($actions)
             if (-not $task.completedAt) {
                 $reschedule = [Windows.Controls.Button]::new()
-                $reschedule.Content = '改期'
-                $reschedule.Margin = [Windows.Thickness]::new(0,0,5,0)
-                $reschedule.Background = New-Brush '#EDF3EF'
+                $reschedule.Name = 'TaskRowDate'
+                $reschedule.Content = $dateText
+                $reschedule.Foreground = New-Brush $dateColor
+                $reschedule.SetResourceReference([Windows.FrameworkElement]::StyleProperty, 'TaskRowAction')
+                [Windows.Automation.AutomationProperties]::SetName($reschedule, "改期：$($task.title) · $dateText")
                 $reschedule.ContextMenu = [Windows.Controls.ContextMenu]::new()
-                $reschedule.Add_Click({ param($sender,$e) $sender.ContextMenu.PlacementTarget = $sender; $sender.ContextMenu.IsOpen = $true })
+                $reschedule.ContextMenu.Placement = 'Bottom'
+                $reschedule.Add_Click({ param($sender,$e) Open-ButtonMenu $sender })
                 foreach ($labelText in @('今天','明天','下周一')) {
                     $mi = [Windows.Controls.MenuItem]::new()
                     $mi.Header = $labelText
@@ -1707,7 +1762,19 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
                     })
                     [void]$reschedule.ContextMenu.Items.Add($mi)
                 }
-                $reschedule.ToolTip = '改到今天、明天或下周一'
+                $otherDate = [Windows.Controls.MenuItem]::new()
+                $otherDate.Header = '选择其他日期…'
+                $otherDate.Tag = $task.id
+                $otherDate.Add_Click({
+                    param($sender, $eventArgs)
+                    $item = Find-Task $sender.Tag
+                    if ($item) {
+                        Set-Editor $item
+                        $main.FindName('DueDate').IsDropDownOpen = $true
+                    }
+                })
+                [void]$reschedule.ContextMenu.Items.Add($otherDate)
+                $reschedule.ToolTip = '选择到期日期'
                 [Windows.Controls.DockPanel]::SetDock($reschedule, 'Right')
                 [void]$layout.Children.Add($reschedule)
             }
@@ -1727,21 +1794,14 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $label.TextDecorations = [Windows.TextDecorations]::Strikethrough
         }
         $rowText = [Windows.Controls.StackPanel]::new()
+        $rowText.VerticalAlignment = 'Center'
         [void]$rowText.Children.Add($label)
-        $date = Read-TaskDueDate $task
-        if ($date) {
+        if ($date -and ($compact -or $task.completedAt)) {
             $dateLabel = [Windows.Controls.TextBlock]::new()
-            $dateLabel.Text = '到期 ' + $date.ToString('yyyy-MM-dd')
+            $dateLabel.Text = $dateText
             $dateLabel.FontSize = 11
-            $dateLabel.Foreground = New-Brush '#586F65'
+            $dateLabel.Foreground = New-Brush $dateColor
             $dateLabel.Margin = [Windows.Thickness]::new(0, 2, 0, 0)
-            if (-not $task.completedAt -and $date -lt [DateTime]::Today) {
-                $dateLabel.Text = '已逾期 · ' + $date.ToString('yyyy-MM-dd')
-                $dateLabel.Foreground = New-Brush '#A4293E'
-            } elseif (-not $task.completedAt -and $date -eq [DateTime]::Today) {
-                $dateLabel.Text = '今天到期'
-                $dateLabel.Foreground = New-Brush '#17604E'
-            }
             [void]$rowText.Children.Add($dateLabel)
         }
         if (-not $compact -and ([int]$task.priority -gt 0 -or $task.notes)) {
@@ -1752,11 +1812,18 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $details.Text = $metadata -join ' · '
             $details.FontSize = 12
             $details.TextTrimming = 'CharacterEllipsis'
-            $details.MaxWidth = 290
             $details.Foreground = New-Brush '#586F65'
             [void]$rowText.Children.Add($details)
         }
-        $checkbox.Content = $rowText
+        if ($compact) {
+            $checkbox.Content = $rowText
+        } else {
+            $checkbox.VerticalAlignment = 'Center'
+            $checkbox.Margin = [Windows.Thickness]::new(0,0,7,0)
+            $operation = if ($task.completedAt) { '重新打开' } else { '完成' }
+            [Windows.Automation.AutomationProperties]::SetName($checkbox, "$operation $($task.title)")
+            [Windows.Controls.DockPanel]::SetDock($checkbox, 'Left')
+        }
         $checkbox.Add_Click({
             param($sender, $eventArgs)
             $task = Find-Task $sender.Tag
@@ -1776,6 +1843,17 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             Refresh-Views
         })
         [void]$layout.Children.Add($checkbox)
+        if (-not $compact) {
+            $titleButton = [Windows.Controls.Button]::new()
+            $titleButton.Name = 'TaskRowTitle'
+            $titleButton.Content = $rowText
+            $titleButton.Tag = $task.id
+            $titleButton.ToolTip = '编辑这条待办'
+            $titleButton.SetResourceReference([Windows.FrameworkElement]::StyleProperty, 'TaskRowTitle')
+            [Windows.Automation.AutomationProperties]::SetName($titleButton, "编辑：$($task.title)")
+            $titleButton.Add_Click($editTask)
+            [void]$layout.Children.Add($titleButton)
+        }
         $row.Child = $layout
         $wanted.Add($row)
     }
@@ -2973,6 +3051,7 @@ try {
         })
     }
     $main.FindName('Preferences').Add_Click({ Open-Preferences })
+    $main.FindName('SyncActions').Add_Click({ param($sender, $e) Open-ButtonMenu $sender })
     $main.FindName('UploadCloudTasks').Add_Click({ Invoke-ManualSync 'Upload' })
     $main.FindName('DownloadCloudTasks').Add_Click({ Invoke-ManualSync 'Download' })
     $main.FindName('RetryFailedTasks').Add_Click({ Open-SyncFailures })
@@ -3016,19 +3095,7 @@ try {
     $cancel.Add_Click({ Set-Editor $null })
     $main.FindName('BulkRescheduleTasks').Add_Click({ Open-BulkReschedule })
     $main.FindName('TaskTemplates').Add_Click({ Open-TaskTemplates $main })
-    $main.FindName('DeleteEditingTask').Add_Click({
-        if (-not $script:editingId) { return }
-        if ([Windows.MessageBox]::Show($main,'删除这项待办？7 天内可在设置中恢复。','删除待办','YesNo','Question') -ne 'Yes') { return }
-        try {
-            $task = Find-Task $script:editingId
-            if (Move-TaskToRecentlyDeleted $script:editingId) {
-                Set-TaskUndo $task 'delete' $null
-                Set-Editor $null
-                Refresh-Views
-                Set-Status '已在本机删除，可在「设置 → 最近删除」恢复。'
-            }
-        } catch { Set-Status '无法保存删除操作，请重试。' }
-    })
+    $main.FindName('DeleteEditingTask').Add_Click({ Confirm-TaskDeletion $script:editingId })
     $inputBox.Add_KeyDown({
         param($sender, $eventArgs)
         if ($eventArgs.Key -eq 'Return') {
@@ -3122,6 +3189,19 @@ try {
 
     if ($SmokeDirectory) {
         $main.Show()
+        $main.UpdateLayout()
+        if ($main.FindName('Overview').ActualHeight -gt 36 -or
+            $main.FindName('TaskTemplates').Parent -ne $submit.Parent) {
+            throw '主窗口的一行概览或添加区模板入口布局错误。'
+        }
+        $syncActions = $main.FindName('SyncActions')
+        $syncActions.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not $syncActions.ContextMenu.IsOpen -or
+            -not $syncActions.ContextMenu.Items.Contains($main.FindName('UploadCloudTasks')) -or
+            -not $syncActions.ContextMenu.Items.Contains($main.FindName('DownloadCloudTasks'))) {
+            throw '同步状态未打开同步操作菜单。'
+        }
+        $syncActions.ContextMenu.IsOpen = $false
         $script:templateSmokePassed = $false
         $templateSmokeTimer = [Windows.Threading.DispatcherTimer]::new()
         $templateSmokeTimer.Interval = [TimeSpan]::FromMilliseconds(100)
@@ -3129,15 +3209,23 @@ try {
             $dialog = $main.OwnedWindows | Where-Object { $_.IsVisible -and $_.Title -eq '待办模板' } | Select-Object -First 1
             if (-not $dialog) { return }
             try {
-                $script:templateSmokePassed = $dialog.FindName('TemplateList').Items.Count -ge 2 -and
-                    $dialog.FindName('TemplatePreview').Items.Count -gt 0
+                $list = $dialog.FindName('TemplateList')
+                $preview = $dialog.FindName('TemplatePreview')
+                $expectedTitles = @('确认出差行程、会面时间和地点', '回顾本周目标和已完成事项')
+                if ($list.Items.Count -lt $expectedTitles.Count) { return }
+                for ($index = 0; $index -lt $expectedTitles.Count; $index++) {
+                    $list.SelectedIndex = $index
+                    if ($preview.Items.Count -ne 4) { return }
+                    if ($preview.Items[0].Content.Text -cne $expectedTitles[$index]) { return }
+                }
+                $script:templateSmokePassed = $true
             } finally { $dialog.Close() }
         })
         $templateSmokeTimer.Start()
         try {
             $main.FindName('TaskTemplates').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         } finally { $templateSmokeTimer.Stop() }
-        if (-not $script:templateSmokePassed) { throw '安装包内的待办模板窗口未载入内置模板。' }
+        if (-not $script:templateSmokePassed) { throw '安装包内的内置模板预览未显示待办标题。' }
         $settingsSmoke = Open-Window 'Settings.xaml'
         if (-not $settingsSmoke.FindName('CheckUpdate') -or -not $settingsSmoke.FindName('OpenUpdate') -or -not $settingsSmoke.FindName('SettingsSignIn') -or -not $settingsSmoke.FindName('SettingsSignOut') -or $main.FindName('Account').Visibility -ne 'Collapsed') { throw '更新按钮未加载。' }
         $settingsSmoke.Close()
@@ -3155,8 +3243,12 @@ try {
         $main.FindName('TodayFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $row = $main.FindName('TaskRows').Children[0]
         if ($row.Child.Children[$main.FindName('TaskRows').Children[0].Child.Children.Count - 1].Tag -ne $task.id) { throw '今天到期视图未找到对应待办。' }
-        $row.Child.Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-        if ($dateInput.SelectedDate -ne [DateTime]::Today) { throw '编辑未读回到期日期。' }
+        $titleButton = $row.Child.Children | Where-Object Name -eq 'TaskRowTitle'
+        $titleButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if ($dateInput.SelectedDate -ne [DateTime]::Today -or $inputBox.Text -ne $task.title -or
+            (Find-Task $task.id).completedAt -or $main.FindName('TaskTemplates').Visibility -ne 'Collapsed') {
+            throw '点击任务标题未打开编辑，或意外更改了完成状态。'
+        }
         $inputBox.Text = '验收已修改'
         $dateInput.SelectedDate = [DateTime]::Today.AddDays(-1)
         $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
@@ -3209,7 +3301,13 @@ try {
             throw '重新打开待办或筛选验证失败。'
         }
         $main.FindName('OverdueFilter').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-        $main.FindName('TaskRows').Children[0].Child.Children[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $rowMenu = $main.FindName('TaskRows').Children[0].Child.Children | Where-Object Name -eq 'TaskRowMenu'
+        $rowMenu.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        if (-not $rowMenu.ContextMenu.IsOpen -or $rowMenu.ContextMenu.Items[1].Header -ne '删除待办…') {
+            throw '待办更多操作菜单未打开。'
+        }
+        $rowMenu.ContextMenu.Items[0].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
+        $rowMenu.ContextMenu.IsOpen = $false
         $clearDate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         $submit.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
         if ((Read-Tasks).dueDate) { throw '无法清除已经保存的到期日期。' }
@@ -3457,7 +3555,7 @@ try {
         $activeRow = $main.FindName('TaskRows').Children | Where-Object {
             $_ -is [Windows.Controls.Border] -and $_.Child.Children[-1].Tag -eq $follow.id
         } | Select-Object -First 1
-        $move = $activeRow.Child.Children | Where-Object { $_ -is [Windows.Controls.Button] -and $_.Content -eq '改期' } | Select-Object -First 1
+        $move = $activeRow.Child.Children | Where-Object Name -eq 'TaskRowDate' | Select-Object -First 1
         $move.ContextMenu.Items[1].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
         if ((Find-Task $follow.id).dueDate -ne [datetime]::Today.AddDays(1).ToString('yyyy-MM-dd')) { throw '一键改期失败。' }
         $main.FindName('UndoTaskChange').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
@@ -3512,7 +3610,7 @@ try {
         $uploadId = $script:tasks[0].id
         if (-not $script:quickSyncTimer.IsEnabled) { throw '保存后没有触发自动上传。' }
         $uploadButton = $main.FindName('UploadCloudTasks')
-        $uploadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $uploadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
         if ((Invoke-CloudTasks $testKey 'GET' '/v1/tasks').tasks.id -notcontains $uploadId -or $script:syncState.pending.Count) {
             throw '手动上传没有清空待上传队列。'
         }
@@ -3520,7 +3618,7 @@ try {
         $phone = Invoke-RestMethod -Uri ($testUrl + '/v1/tasks/' + $offlineId) -Headers $phoneHeaders -Method Patch -ContentType 'application/json' -Body '{"completed":true}'
         [void](Invoke-RestMethod -Uri ($testUrl + '/v1/sync/ack') -Headers $phoneHeaders -Method Post -ContentType 'application/json' -Body (@{ revision = $phone.revision } | ConvertTo-Json))
         $downloadButton = $main.FindName('DownloadCloudTasks')
-        $downloadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+        $downloadButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.MenuItem]::ClickEvent))
         if (-not (Find-Task $offlineId).completedAt -or $main.FindName('MainSyncStatus').Text -ne '已从云端拉取最新待办') {
             throw '手动拉取没有更新鸿蒙任务。'
         }

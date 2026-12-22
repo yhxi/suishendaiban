@@ -77,7 +77,18 @@ function Open-TaskTemplates($owner) {
         param($sender, $eventArgs)
         $dialog = [Windows.Window]::GetWindow($sender)
         $entries = $sender.SelectedItem.entries
-        $dialog.FindName('TemplatePreview').ItemsSource = $entries
+        $preview = $dialog.FindName('TemplatePreview')
+        $preview.Items.Clear()
+        foreach ($entry in $entries) {
+            $title = [Windows.Controls.TextBlock]::new()
+            $title.Text = [string]$entry.title
+            $title.TextWrapping = 'Wrap'
+            $row = [Windows.Controls.ListBoxItem]::new()
+            $row.Padding = [Windows.Thickness]::new(7,4,7,4)
+            $row.Content = $title
+            if ($entry.notes) { $row.ToolTip = [string]$entry.notes }
+            [void]$preview.Items.Add($row)
+        }
         $apply = $dialog.FindName('ApplyTemplate')
         $apply.IsEnabled = $entries.Count -gt 0
         $apply.Content = if ($apply.IsEnabled) { "添加 $($entries.Count) 条待办" } else { '添加待办' }

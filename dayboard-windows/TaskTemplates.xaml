@@ -27,13 +27,8 @@
                     </DockPanel>
                     <DockPanel Grid.Column="2">
                         <Label DockPanel.Dock="Top" Content="待办预览" Padding="0,0,0,5"/>
-                        <ListBox x:Name="TemplatePreview" AutomationProperties.Name="待办预览" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding title}" TextWrapping="Wrap" ToolTip="{Binding notes}"/>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
+                        <ListBox x:Name="TemplatePreview" AutomationProperties.Name="待办预览"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
                     </DockPanel>
                 </Grid>
             </DockPanel>
