@@ -5,6 +5,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 class Snapshot {
   day: string = '';
   lines: string = '';
+  taskIds: string = '';
   total: number = 0;
   pendingByDate: Record<string, number> = {};
 }
@@ -19,6 +20,7 @@ export class TodoWidget {
   static onQuickEntry: (() => void) | null = null;
   private static quick: boolean = false;
   private static overdue: boolean = false;
+  private static taskId: string = '';
   private static last: string = '';
   private static updates: Promise<boolean> = Promise.resolve(true);
   private static retryTimer: number = -1;
@@ -26,14 +28,27 @@ export class TodoWidget {
   private static generation: number = 0;
 
   static requestQuickEntry(): void {
+    TodoWidget.taskId = '';
     TodoWidget.quick = true;
     TodoWidget.overdue = false;
     TodoWidget.onQuickEntry?.();
   }
   static requestOverdue(): void {
+    TodoWidget.taskId = '';
     TodoWidget.overdue = true;
     TodoWidget.quick = false;
     TodoWidget.onQuickEntry?.();
+  }
+  static requestTask(id: string): void {
+    TodoWidget.quick = false;
+    TodoWidget.overdue = false;
+    TodoWidget.taskId = /^[a-zA-Z0-9_-]{1,100}$/.test(id) ? id : '';
+    TodoWidget.onQuickEntry?.();
+  }
+  static takeTask(): string {
+    const id = TodoWidget.taskId;
+    TodoWidget.taskId = '';
+    return id;
   }
   static takeOverdue(): boolean {
     const open = TodoWidget.overdue;
@@ -126,6 +141,7 @@ export class TodoWidget {
     }
     return formBindingData.createFormBindingData({
       lines: options.countOnly ? '' : available.slice(0, rows).join('\n'),
+      taskIds: options.countOnly || !current || !snapshot.taskIds ? '' : snapshot.taskIds.split('\n').slice(0, rows).join('\n'),
       extra: options.countOnly ? 0 : Math.max(0, total - rows),
       overdue: overdue,
       rows: rows,
@@ -159,10 +175,11 @@ export class TodoWidget {
     }, 800 * TodoWidget.retryCount);
   }
 
-  static async update(context: common.Context, titles: string[], pendingDates: string[] = []): Promise<void> {
+  static async update(context: common.Context, titles: string[], pendingDates: string[] = [], ids: string[] = []): Promise<void> {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
     snapshot.total = titles.length;
+    snapshot.taskIds = titles.slice(0, 4).map((_title: string, index: number) => /^[a-zA-Z0-9_-]{1,100}$/.test(ids[index] ?? '') ? ids[index] : '').join('\n');
     for (const day of pendingDates) { snapshot.pendingByDate[day] = (snapshot.pendingByDate[day] ?? 0) + 1; }
     snapshot.lines = titles.slice(0, 4).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
     const data = JSON.stringify(snapshot);

@@ -65,6 +65,8 @@ struct Index {
   private backupDocument: BackupDocument | null = null;
   private editingFailure: FailedTaskChange | null = null;
   @State private bulkOpen: boolean = false;
+  @State private bulkMode: string = 'date';
+  @State private bulkTargetList: string = '';
   @State private bulkQuery: string = '';
   @State private bulkIds: string[] = [];
   @State private bulkDate: string | null = null;
@@ -158,6 +160,7 @@ struct Index {
   @State private browseCards: boolean = true;
   @State private browseKey: string = dateKey(new Date());
   @State private quickOpen: boolean = false;
+  @State private quickSaving: boolean = false;
   @State private quickTitle: string = '';
   @State private quickError: string = '';
   @State private smartOpen: boolean = false;
@@ -213,24 +216,20 @@ struct Index {
   private retryClock: number = -1;
   private store: TaskStore | null = null;
   private localFollowup: TaskStore | null = null;
-  private quickDatePreview: Todo | null = null;
   private localChangePreview: PendingChange | null = null;
+  private localChangePreviews: PendingChange[] = [];
+  @State private localSavingCount: number = 0;
+  private localSaveTail: Promise<void> = Promise.resolve();
   private reminders: LocalReminders | null = null;
   private reminderApplying: boolean = false;
   private original: Todo | null = null;
   private loading: Promise<void> | null = null;
   private syncAgain: boolean = false;
-  private holidays: HolidayCalendar | null = null;
+  @State private holidays: HolidayCalendar | null = null;
 
   async aboutToAppear(): Promise<void> {
     TodoWidget.onQuickEntry = () => { this.openWidgetQuick(); };
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    try {
-      this.holidays = new HolidayCalendar(context.resourceManager.getRawFileContentSync('holidays-cn.json'));
-      this.versionLabel = 'v' + installedVersion();
-    } catch (_) {
-      // Account and task screens remain available if an optional resource cannot be loaded.
-    }
     const session = await loadSession();
     if (session) {
       try {
@@ -243,11 +242,27 @@ struct Index {
     } else {
       TodoWidget.update(context, []);
     }
+    this.afterLocalFrame().then(() => {
+      try {
+        this.holidays = new HolidayCalendar(context.resourceManager.getRawFileContentSync('holidays-cn.json'));
+        this.versionLabel = 'v' + installedVersion();
+      } catch (_) {}
+    }).catch(() => {});
   }
 
   private openWidgetQuick(): void {
-    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen || this.bulkMoveTarget ||
+    if (!this.signedIn || this.busy || this.quickSaving || this.editorOpen || this.journalOpen || this.bulkOpen || this.bulkMoveTarget ||
       this.quickRescheduleTask) { return; }
+    const taskId = TodoWidget.takeTask();
+    if (taskId) {
+      this.screen = AppSection.Main;
+      this.drawerOpen = false;
+      this.quickOpen = false;
+      const task = this.tasks.find((row: Todo) => row.id === taskId);
+      if (task) { this.openEditor(task); }
+      else { this.showDrawerFilter('今天'); }
+      return;
+    }
     if (TodoWidget.takeOverdue()) {
       this.screen = AppSection.Main;
       this.quickOpen = false;
@@ -324,7 +339,6 @@ struct Index {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const store = new TaskStore(context.filesDir, session.accountId);
     this.store = store;
-    this.loadFocus(context.filesDir, session.accountId);
     this.flushJournal();
     this.journal = new LocalJournal(context.filesDir, session.accountId);
     this.journalOpen = false;
@@ -338,7 +352,6 @@ struct Index {
     this.username = session.username;
     this.signedIn = true;
     this.syncState = null;
-    this.openWidgetQuick();
     this.syncAuthRequired = false;
     this.uploadError = '';
     this.consecutiveSyncFailures = 0;
@@ -346,13 +359,14 @@ struct Index {
     this.lastSyncDiagnostic = '';
     this.showSyncDiagnostic = false;
     this.display(store);
+    this.openWidgetQuick();
     this.afterLocalFrame().then(() => {
-      if (this.store === store) { this.refreshCalendar(false); }
+      if (this.store === store) { this.loadFocus(context.filesDir, session.accountId); this.refreshCalendar(false); }
     }).catch(() => {});
   }
 
   private display(store: TaskStore, localEdit: boolean = false): void {
-    const nextTasks = this.previewDates(store.visible(this.localChangePreview ?? undefined));
+    const nextTasks = store.visible(this.localChangePreview ?? undefined, this.localChangePreviews);
     const changed = !sameVisibleTasks(this.tasks, nextTasks);
     if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
     const nextLists = store.visibleLists(this.localChangePreview ?? undefined);
@@ -377,7 +391,7 @@ struct Index {
     if (this.screen === AppSection.Backup) { this.loadBackupHistory(store); }
     const wasReady = this.ready;
     this.ready = true;
-    if (this.quickDatePreview || this.localChangePreview) { return; }
+    if (this.localChangePreview || this.localChangePreviews.length > 0) { return; }
     if (localEdit) {
       // Persisted local data drives every registered widget, independent of network or page lifecycle.
       this.updateWidget();
@@ -402,7 +416,7 @@ struct Index {
   }
 
   private scheduleLocalFollowup(store: TaskStore): void {
-    if (this.localFollowup === store) { return; }
+    if (this.localFollowup === store || this.localChangePreviews.length || this.localChangePreview) { return; }
     this.localFollowup = store;
     this.afterLocalFrame().then(() => {
       if (this.localFollowup !== store) { return; }
@@ -410,19 +424,18 @@ struct Index {
       if (this.store !== store) { return; }
       if (this.loading) { this.syncAgain = true; }
       else { this.refresh(); }
-      this.updateWidget();
-      this.reconcileReminders();
+      if (this.localChangePreviews.length === 0 && !this.localChangePreview) { this.updateWidget(); this.reconcileReminders(); }
     }).catch(() => {});
   }
 
   private updateWidget(): void {
+    if (this.localChangePreviews.length || this.localChangePreview) { return; }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const today = dateKey(new Date());
-    const titles = this.tasks.filter((task: Todo) => !task.completedAt && task.dueDate === today)
-      .sort(compareTasks).map((task: Todo) => task.title);
+    const todayRows = this.tasks.filter((task: Todo) => !task.completedAt && task.dueDate === today).sort(compareTasks);
     const dates = this.tasks.filter((task: Todo) => !task.completedAt && !!task.dueDate)
       .map((task: Todo) => task.dueDate as string);
-    TodoWidget.update(context, titles, dates);
+    TodoWidget.update(context, todayRows.map((task: Todo) => task.title), dates, todayRows.map((task: Todo) => task.id));
   }
 
   private async sync(cloud: Cloud, store: TaskStore): Promise<void> {
@@ -624,8 +637,11 @@ struct Index {
     this.signedIn = false;
     this.ready = false;
     this.drawerOpen = false;
-    this.quickDatePreview = null;
     this.localChangePreview = null;
+    this.localChangePreviews = [];
+    this.localSavingCount = 0;
+    this.quickSaving = false;
+    this.localSaveTail = Promise.resolve();
     this.tasks = [];
     this.refreshTaskRows();
     this.lists = [];
@@ -689,6 +705,7 @@ struct Index {
     this.busy = true;
     try {
       const reminders = this.reminders;
+      await this.localSaveTail;
       await clearSession();
       this.resetAccount();
       this.message = '';
@@ -751,7 +768,7 @@ struct Index {
   private async saveQuick(): Promise<void> {
     const store = this.store;
     const title = this.quickTitle.trim();
-    if (!store || !title || this.busy) { return; }
+    if (!store || !title || this.busy || this.quickSaving) { return; }
     const drafts = organizeTaskDrafts(title, new Date());
     if (drafts.some((draft: SmartTaskDraft) => !!draft.dueDate && draft.title !== title || !!draft.reminderTime)) {
       this.smartOpen = true;
@@ -760,12 +777,12 @@ struct Index {
     const change: PendingChange = { kind: 'add', taskId: util.generateRandomUUID(), time: new Date().toISOString(),
       fields: { title: title, dueDate: this.newTaskDate(), notes: '', priority: 0,
         listId: this.newTaskList() || undefined, tags: this.tagsSupport && this.filter.startsWith('tag:') ? [this.filter.slice(4)] : undefined } };
-    this.busy = true;
+    this.quickSaving = true;
     this.quickOpen = false;
     this.quickTitle = '';
     const saved = await this.commitLocalChange(store, change);
     if (this.store !== store) { return; }
-    this.busy = false;
+    this.quickSaving = false;
     if (saved) { this.scheduleLocalFollowup(store); }
     else {
       this.quickOpen = true;
@@ -777,25 +794,34 @@ struct Index {
   // The durable queue remains authoritative. Overlay one in-flight edit on any
   // arriving snapshot, render before I/O, then reconcile or rollback after fsync.
   private async commitLocalChange(store: TaskStore, change: PendingChange): Promise<boolean> {
-    this.localChangePreview = change;
+    this.localChangePreviews = this.localChangePreviews.concat(change);
+    this.localSavingCount = this.localChangePreviews.length;
     this.display(store);
-    let saved = false;
-    try {
-      await this.afterLocalFrame();
-      if (this.store !== store) { return false; }
-      await store.waitForLocalWrite();
-      if (this.store !== store) { return false; }
-      await store.enqueueAsync(change);
-      saved = true;
-    } catch (_) {
-      // The caller restores input or reports failure; display rolls back to disk.
-    } finally {
-      if (this.store === store) {
-        this.localChangePreview = null;
-        this.display(store, saved);
+    const prior = this.localSaveTail;
+    const work = prior.then(async (): Promise<boolean> => {
+      let saved = false;
+      try {
+        await this.afterLocalFrame();
+        if (this.store !== store) { return false; }
+        await store.waitForLocalWrite();
+        if (this.store !== store) { return false; }
+        const current = store.visible().find((task: Todo) => task.id === change.taskId);
+        if ((change.kind === 'edit' || change.kind === 'complete') && !current) { return false; }
+        await store.enqueueAsync(change);
+        saved = true;
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        if (this.store === store) {
+          this.localChangePreviews = this.localChangePreviews.filter((pending: PendingChange) => pending !== change);
+          this.localSavingCount = this.localChangePreviews.length;
+          this.display(store, true);
+        }
       }
-    }
-    return saved;
+    });
+    this.localSaveTail = work.then(() => {}).catch(() => {});
+    return work;
   }
 
   private expandQuick(): void {
@@ -1001,11 +1027,9 @@ struct Index {
     const current = this.tasks.find((row: Todo) => row.id === task.id);
     if (!current || !!current.completedAt !== !!task.completedAt) { return; }
     const completed = !current.completedAt;
-    this.busy = true;
     const saved = await this.commitLocalChange(store, { kind: 'complete', taskId: current.id,
       time: new Date().toISOString(), fields: {}, completed: completed });
     if (this.store !== store) { return; }
-    this.busy = false;
     if (saved) {
       this.undoExpectedDone = completed;
       this.offerUndo(current, 'completion');
@@ -1036,64 +1060,34 @@ struct Index {
     this.rescheduleTo(task, quickRescheduleDate(dateKey(new Date()), choice));
   }
 
-  private withQuickDate(task: Todo, due: string | null, time: string): Todo {
-    return { id: task.id, title: task.title, notes: task.notes, priority: task.priority,
-      dueDate: due, completedAt: task.completedAt, createdAt: task.createdAt, updatedAt: time,
-      listId: task.listId, repeat: task.repeat, repeatWorkdays: task.repeatWorkdays, repeatAnchor: due === task.dueDate ? task.repeatAnchor : undefined, tags: task.tags };
-  }
-
-  private previewDates(rows: Todo[]): Todo[] {
-    const preview = this.quickDatePreview;
-    if (!preview) { return rows; }
-    return rows.map((row: Todo) => row.id === preview.id && !row.completedAt ?
-      this.withQuickDate(row, preview.dueDate, preview.updatedAt) : row);
-  }
-
   private rescheduleTo(task: Todo, due: string): boolean {
     const store = this.store;
     const current = this.tasks.find((row: Todo) => row.id === task.id);
-    if (!store || this.busy) { return false; }
-    if (!current || current.completedAt) {
-      this.getUIContext().getPromptAction().showToast({ message: '这条待办已变更，请关闭面板后刷新。' });
-      return false;
-    }
+    if (!store || this.busy || !current || current.completedAt) { return false; }
     if (current.dueDate === due) { return true; }
-    this.busy = true;
-    const time = new Date().toISOString();
-    this.quickDatePreview = this.withQuickDate(current, due, time);
-    // Render the chosen date in the same click, before any file I/O or network work.
-    this.tasks = this.previewDates(this.tasks);
-    this.refreshTaskRows();
-    this.finishQuickDate(store, current, due, time);
+    this.finishQuickDate(store, current, due, new Date().toISOString());
     return true;
   }
 
   private async finishQuickDate(store: TaskStore, current: Todo, due: string, time: string): Promise<void> {
-    let saved = false;
-    try {
-      await this.afterLocalFrame();
-      if (this.store !== store) { return; }
-      await store.waitForLocalWrite();
-      const latest = store.visible().find((row: Todo) => row.id === current.id);
-      if (!latest || latest.completedAt) { throw new Error('待办已变更'); }
-      await store.enqueueAsync({ kind: 'edit', taskId: current.id, time: time, fields: { dueDate: due } });
-      saved = true;
-      this.undoExpectedDate = due;
-      this.offerUndo(current, 'date');
-      const reminder = this.reminders?.timeFor(current.id) ?? '';
-      if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
-        this.reminderMessage = '已改期；原提醒时刻已过，可在待办中重新设置。';
-      }
-    } catch (_) {
-      if (this.store === store) {
-        this.getUIContext().getPromptAction().showToast({ message: '改期未保存，已恢复原日期，请重试。' });
-      }
-    } finally {
-      if (this.store === store) {
-        this.quickDatePreview = null;
-        this.busy = false;
-        this.display(store, saved);
-      }
+    const change: PendingChange = { kind: 'edit', taskId: current.id, time: time, fields: { dueDate: due } };
+    const saved = await this.commitLocalChange(store, change);
+    if (this.store !== store) { return; }
+    if (!saved) {
+      this.getUIContext().getPromptAction().showToast({ message: '改期未保存，已恢复，请重试。' });
+      return;
+    }
+    this.undoExpectedDate = due;
+    const prior = change.base?.dueDate;
+    if (prior !== undefined) {
+      const undo: Todo = { id: current.id, title: current.title, notes: current.notes, priority: current.priority,
+        dueDate: prior, completedAt: current.completedAt, createdAt: current.createdAt, updatedAt: current.updatedAt,
+        listId: current.listId, repeat: current.repeat, repeatWorkdays: current.repeatWorkdays, repeatAnchor: current.repeatAnchor, tags: current.tags };
+      this.offerUndo(undo, 'date');
+    }
+    const reminder = this.reminders?.timeFor(current.id) ?? '';
+    if (reminder && new Date(due + 'T' + reminder + ':00').getTime() <= Date.now()) {
+      this.reminderMessage = '已改期；原提醒时间已过期，请在待办中重新设置。';
     }
   }
 
@@ -1125,7 +1119,9 @@ struct Index {
     try {
       await this.afterLocalFrame();
       if (this.store !== store) { return '账号已变更，请重试。'; }
+      await this.localSaveTail;
       await store.waitForLocalWrite();
+      if (this.store !== store) { return '账号已变更，请重试。'; }
       if (removing) { await store.removeList(id); }
       else if (id) { await store.renameList(id, name); }
       else { await store.createList(name, newId); }
@@ -1142,11 +1138,15 @@ struct Index {
     }
   }
 
-  private removeTask(task: Todo): void {
+  private async removeTask(task: Todo): Promise<void> {
     const store = this.store;
     if (!store || this.busy) { return; }
     try {
-      store.removeTasks([task]);
+      await this.localSaveTail;
+      if (this.store !== store) { return; }
+      const latest = store.visible().find((row: Todo) => row.id === task.id);
+      if (!latest) { return; }
+      store.removeTasks([latest]);
       this.offerUndo(task, 'delete');
       this.editorOpen = false;
       this.display(store, true);
@@ -1162,10 +1162,12 @@ struct Index {
     this.undoTimer = setTimeout(() => { this.undoTask = null; }, 8000);
   }
 
-  private undoLastChange(): void {
+  private async undoLastChange(): Promise<void> {
     const task = this.undoTask;
     const store = this.store;
     if (!task || !store || this.busy) { return; }
+    await this.localSaveTail;
+    if (this.store !== store || this.undoTask !== task) { return; }
     const current = this.tasks.find((row: Todo) => row.id === task.id);
     try {
       let changed = false;
@@ -1194,6 +1196,7 @@ struct Index {
   }
 
   private syncLabel(): string {
+    if (this.localSavingCount > 0) { return '正在保存到本机 · ' + this.localSavingCount.toString() + ' 项'; }
     const notice = this.currentSyncNotice();
     if (notice === 'signin') { return '登录过期 · 待办保留在本机'; }
     if (notice === 'failed') { return '已存本机 · ' + this.failed.toString() + ' 项同步失败' +
@@ -1428,8 +1431,15 @@ struct Index {
     if (this.page === '日历') {
       const agenda: AgendaRow[] = [];
       const dates = this.calendarWeek ? rollingWeek(this.calendarWeekStart).map((day: CalendarDay) => day.date) : [this.selectedDay];
+      const groups = new Map<string, Todo[]>();
+      if (this.calendarWeek) {
+        dates.forEach((date: string) => groups.set(date, []));
+        this.tasks.forEach((task: Todo) => {
+          if (task.dueDate) { groups.get(task.dueDate)?.push(task); }
+        });
+      }
       for (const date of dates) {
-        const tasks = this.calendarWeek ? this.tasks.filter((task: Todo) => task.dueDate === date).sort(compareTasks) : rows;
+        const tasks = this.calendarWeek ? (groups.get(date) ?? []).sort(compareTasks) : rows;
         agenda.push(...dayAgenda(tasks, this.calendarDisplay ? this.calendarView.day(this.calendarEvents, date) : [], date, this.reminderTimes));
       }
       this.agendaRowsSource.replace(agenda, property === 'today' || property === 'lists');
@@ -1558,10 +1568,8 @@ struct Index {
   }
 
   private async quickEdit(store: TaskStore, task: Todo, fields: TaskFields, label: string): Promise<void> {
-    this.busy = true;
     const saved = await this.commitLocalChange(store, { kind: 'edit', taskId: task.id, time: new Date().toISOString(), fields: fields });
     if (this.store !== store) { return; }
-    this.busy = false;
     if (saved) { this.scheduleLocalFollowup(store); }
     else { this.getUIContext().getPromptAction().showToast({ message: label + '未保存，已恢复，请重试。' }); }
   }
@@ -1687,7 +1695,7 @@ struct Index {
       if (this.listSupport) {
         MenuItem({ content: '移动清单', builder: () => { this.listChoices(task); } }).enabled(!this.busy)
       }
-      MenuItem({ content: '专注计时' }).enabled(!this.busy).onClick(() => { this.focusPanelTask = task; })
+      MenuItem({ content: '专注计时' }).enabled(!this.busy && this.focusStorage !== null).onClick(() => { this.focusPanelTask = task; })
       MenuItem({ content: '复制' }).enabled(!this.busy).onClick(() => { this.copyTask(task); })
     }
   }
@@ -1964,7 +1972,7 @@ struct Index {
             ListItem() {
               Row() {
                 Blank()
-                Button('批量改期', { type: ButtonType.Normal }).height(34).fontSize(12).borderRadius(9)
+                Button('批量操作', { type: ButtonType.Normal }).height(34).fontSize(12).borderRadius(9)
                   .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
                   .onClick(() => { this.openBulkReschedule(); })
               }.width('100%')
@@ -1984,7 +1992,7 @@ struct Index {
                 .onClick(() => {
                   this.rememberOffset(this.listScroller, this.page);
                   this.quickOpen = false;
-                  this.bulkMoveTarget = this.selectedList;
+                  this.openBulkReschedule(false, 'move');
                 });
             }
           }.width('100%').padding({ top: 8, bottom: 3 })
@@ -3357,11 +3365,13 @@ struct Index {
     }.width('100%')
   }
 
-  private openBulkReschedule(overdue: boolean = false): void {
+  private openBulkReschedule(overdue: boolean = false, mode: string = 'date'): void {
     if (this.busy || !this.store) { return; }
     if (this.page === '清单') { this.rememberOffset(this.listScroller, this.page); }
     this.quickOpen = false;
     this.bulkOpen = true;
+    this.bulkMode = mode;
+    this.bulkTargetList = this.selectedList || this.lists[0]?.id || '';
     this.bulkOverdue = overdue;
     this.bulkIds = [];
     this.bulkConfirmed = [];
@@ -3386,19 +3396,40 @@ struct Index {
   }
 
   private bulkRows(): Todo[] {
-    const key = JSON.stringify([this.bulkQuery, this.bulkOverdue, this.today, this.selectedList]);
+    const key = JSON.stringify([this.bulkQuery, this.bulkOverdue, this.today, this.selectedList, this.bulkMode]);
     if (this.bulkSource !== this.tasks || this.bulkFilter !== key) {
       this.bulkSource = this.tasks;
       this.bulkFilter = key;
       const candidates = this.bulkOverdue ? this.tasks.filter((task: Todo) => isOverdue(task, this.today) &&
         (!this.selectedList || task.listId === this.selectedList)) : this.tasks;
-      this.bulkVisible = bulkSearch(candidates, this.bulkQuery);
+      const query = this.bulkQuery.trim().toLowerCase();
+      this.bulkVisible = this.bulkMode === 'move' ? candidates.filter((task: Todo) =>
+        !query || task.title.toLowerCase().includes(query) || (task.notes ?? '').toLowerCase().includes(query)) :
+        bulkSearch(candidates, this.bulkQuery);
     }
     return this.bulkVisible;
   }
 
-  private bulkCount(): number {
-    return bulkCandidates(this.tasks, this.bulkIds, this.bulkDate).length;
+  private bulkEligible(task: Todo): boolean {
+    if (this.bulkMode === 'move') {
+      return !!this.bulkTargetList && this.lists.some((list: TodoList) => list.id === this.bulkTargetList) && task.listId !== this.bulkTargetList;
+    }
+    return !task.completedAt && (this.bulkMode === 'complete' || task.dueDate !== this.bulkDate);
+  }
+
+  private bulkSelection(): Todo[] {
+    const selected = new Set<string>(this.bulkIds);
+    return this.tasks.filter((task: Todo) => selected.has(task.id) && this.bulkEligible(task));
+  }
+
+  private bulkCount(): number { return this.bulkSelection().length; }
+
+  private bulkActionLabel(): string {
+    return this.bulkMode === 'move' ? '移动' : this.bulkMode === 'complete' ? '完成' : '改期';
+  }
+
+  private bulkListOptions(): SelectOption[] {
+    return this.lists.map((list: TodoList): SelectOption => ({ value: list.name }));
   }
 
   private toggleBulkTask(id: string, checked: boolean): void {
@@ -3409,99 +3440,118 @@ struct Index {
 
   private prepareBulkReschedule(): void {
     this.bulkError = '';
-    this.bulkConfirmed = bulkCandidates(this.tasks, this.bulkIds, this.bulkDate).map((row: Todo) => row.id);
+    this.bulkConfirmed = this.bulkSelection().map((row: Todo) => row.id);
   }
 
-  private saveBulkReschedule(): void {
+  private async saveBulkReschedule(): Promise<void> {
     const store = this.store;
     if (!store || this.busy || this.bulkConfirmed.length === 0) { return; }
-    let count: number;
+    this.busy = true;
+    let count: number = 0;
+    const action = this.bulkActionLabel();
     try {
-      count = store.bulkReschedule(this.bulkConfirmed, this.bulkDate);
+      await this.localSaveTail;
+      if (this.store !== store) { return; }
+      if (this.bulkMode === 'move') { count = store.bulkMoveToList(this.bulkConfirmed, this.bulkTargetList); }
+      else if (this.bulkMode === 'complete') { count = store.bulkComplete(this.bulkConfirmed); }
+      else { count = store.bulkReschedule(this.bulkConfirmed, this.bulkDate); }
     } catch (_) {
-      this.bulkError = '保存失败，未提交这批改期。可重试。';
+      this.bulkError = '保存失败，未提交任何批量操作。请重试。';
       return;
-    }
+    } finally { this.busy = false; }
     if (count === 0) {
       this.bulkConfirmed = [];
-      this.bulkError = '有待办状态已变化，请重新核对确认。';
+      this.bulkError = '待办状态已变化，请重新核对确认。';
       return;
     }
     this.closeBulkReschedule();
     this.display(store, true);
-    this.getUIContext().getPromptAction().showToast({ message: '已在本机改期 ' + count.toString() + ' 项。' });
+    this.getUIContext().getPromptAction().showToast({ message: action + '已保存 ' + count.toString() + ' 项。' });
   }
 
   @Builder
   private bulkReschedulePage() {
     Row({ space: 8 }) {
-      Text('批量改期').fontSize(26).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+      Text('批量操作').fontSize(26).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
       Button('返回', { type: ButtonType.Normal }).borderRadius(9).backgroundColor('#EAF1E9').fontColor('#21614E')
-        .onClick(() => {
+        .enabled(!this.busy).onClick(() => {
           if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; this.bulkError = ''; }
           else { this.closeBulkReschedule(); }
         })
     }.width('100%')
     if (this.bulkConfirmed.length > 0) {
       Column({ space: 9 }) {
-        Text('确认将 ' + this.bulkConfirmed.length.toString() + ' 项待办改到 ' + (this.bulkDate ? dayTitle(this.bulkDate) : '无到期日') + '？')
+        Text('确认' + this.bulkActionLabel() + ' ' + this.bulkConfirmed.length.toString() + ' 项待办' +
+          (this.bulkMode === 'move' ? '至「' + this.listName(this.bulkTargetList) + '」' :
+          this.bulkMode === 'date' ? '至 ' + (this.bulkDate ? dayTitle(this.bulkDate) : '无到期日') : '') + '？')
           .fontSize(18).fontColor('#17392D').width('100%')
-        Text(this.bulkDate ? '先保存在本机，再按原同步队列上传。' :
-          '清除日期后，涉及的重复待办会停止重复，本机提醒也会取消。')
+        Text(this.bulkMode === 'complete' ? '完成重复待办会按原规则生成下一次任务。' :
+          this.bulkMode === 'date' && !this.bulkDate ? '清除日期后涉及的重复任务将停止重复，提醒也会取消。' : '先保存在本地，再按原同步队列上传。')
           .fontSize(13).fontColor('#526F60').width('100%')
       }.width('100%').padding(14).borderRadius(12).backgroundColor('#FFFFFF')
       Blank().layoutWeight(1)
     } else {
-      Row({ space: 8 }) {
-        Button('今天', { type: ButtonType.Normal }).height(36)
-          .fontColor(this.bulkDayChoice === 0 ? '#FFFFFF' : '#21614E')
-          .backgroundColor(this.bulkDayChoice === 0 ? '#21614E' : '#EAF1E9')
-          .onClick(() => { this.setBulkDay(0); })
-        Button('明天', { type: ButtonType.Normal }).height(36)
-          .fontColor(this.bulkDayChoice === 1 ? '#FFFFFF' : '#21614E')
-          .backgroundColor(this.bulkDayChoice === 1 ? '#21614E' : '#EAF1E9')
-          .onClick(() => { this.setBulkDay(1); })
-        Button('下周一', { type: ButtonType.Normal }).height(36)
-          .fontColor(this.bulkDayChoice === 2 ? '#FFFFFF' : '#21614E')
-          .backgroundColor(this.bulkDayChoice === 2 ? '#21614E' : '#EAF1E9')
-          .onClick(() => { this.setBulkDay(2); })
-        Button('清除日期', { type: ButtonType.Normal }).height(36)
-          .fontColor(this.bulkDayChoice === 3 ? '#FFFFFF' : '#21614E')
-          .backgroundColor(this.bulkDayChoice === 3 ? '#21614E' : '#EAF1E9')
-          .onClick(() => { this.setBulkDay(3); })
+      Row({ space: 6 }) {
+        ForEach(['date', 'move', 'complete'], (mode: string) => {
+          Button(mode === 'date' ? '改期' : mode === 'move' ? '移动' : '完成', { type: ButtonType.Normal })
+            .layoutWeight(1).height(35).fontColor(this.bulkMode === mode ? '#FFFFFF' : '#21614E')
+            .backgroundColor(this.bulkMode === mode ? '#21614E' : '#EAF1E9')
+            .enabled(mode !== 'move' || this.listSupport)
+            .onClick(() => { this.bulkMode = mode; this.bulkIds = []; this.bulkError = ''; })
+        }, (mode: string) => mode)
       }.width('100%')
-      TextInput({ placeholder: '搜索未完成的待办', text: this.bulkQuery }).height(41).backgroundColor('#FFFFFF')
+      if (this.bulkMode === 'move') {
+        if (this.lists.length) {
+          Select(this.bulkListOptions()).selected(Math.max(0, this.lists.findIndex((list: TodoList) => list.id === this.bulkTargetList)))
+            .value(this.bulkTargetList ? this.listName(this.bulkTargetList) : '选择目标清单')
+            .onSelect((index: number) => { this.bulkTargetList = this.lists[index]?.id ?? ''; this.bulkIds = []; })
+        } else { Text('请先创建目标清单').fontSize(13).fontColor('#526F60') }
+      }
+      if (this.bulkMode === 'date') {
+        Row({ space: 8 }) {
+          ForEach(['今天', '明天', '下周一', '清除日期'], (label: string, index: number) => {
+            Button(label, { type: ButtonType.Normal }).height(36).fontSize(13)
+              .fontColor(this.bulkDayChoice === index ? '#FFFFFF' : '#21614E')
+              .backgroundColor(this.bulkDayChoice === index ? '#21614E' : '#EAF1E9')
+              .onClick(() => { this.setBulkDay(index); })
+          }, (label: string) => label)
+        }.width('100%')
+      }
+      Row({ space: 8 }) {
+        Button('全选当前结果', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+          .onClick(() => { this.bulkIds = Array.from(new Set<string>(this.bulkIds.concat(this.bulkRows().filter((task: Todo) => this.bulkEligible(task)).map((task: Todo) => task.id)))); })
+        Button('清空选择', { type: ButtonType.Normal }).height(32).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.bulkIds = []; })
+      }.width('100%')
+      TextInput({ placeholder: '搜索待办', text: this.bulkQuery }).height(41).backgroundColor('#FFFFFF')
         .onChange((value: string) => { this.bulkQuery = value; })
       if (this.bulkRows().length === 0) {
-        Text('没有符合条件的未完成待办').fontSize(13).fontColor('#526F60').padding(10)
+        Text('没有符合条件的待办').fontSize(13).fontColor('#526F60').padding(10)
       }
       List({ space: 6 }) {
-        Repeat<Todo>(this.bulkRows())
-          .each((entry: RepeatItem<Todo>) => {
-            ListItem() {
-              Row({ space: 8 }) {
-                Checkbox({ name: 'bulk:' + entry.item.id }).select(this.bulkIds.includes(entry.item.id))
-                  .enabled(entry.item.dueDate !== this.bulkDate).selectedColor('#21614E')
-                  .accessibilityText('选择 ' + entry.item.title)
-                  .onChange((checked: boolean) => { this.toggleBulkTask(entry.item.id, checked); })
-                Column({ space: 4 }) {
-                  Text(entry.item.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(2)
-                  Text(entry.item.dueDate === this.bulkDate ? '已在目标日期' :
-                    entry.item.dueDate ? dueLabel(entry.item, this.today) : '无截止日期')
-                    .fontSize(12).fontColor('#526F60').width('100%')
-                }.layoutWeight(1)
-              }.width('100%').padding(8).borderRadius(10).backgroundColor('#FFFFFF')
-            }
-          }).key((task: Todo) => task.id + ':' + task.updatedAt).virtualScroll()
+        Repeat<Todo>(this.bulkRows()).each((entry: RepeatItem<Todo>) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Checkbox({ name: 'bulk:' + entry.item.id }).select(this.bulkIds.includes(entry.item.id))
+                .enabled(this.bulkEligible(entry.item)).selectedColor('#21614E')
+                .accessibilityText('选择 ' + entry.item.title)
+                .onChange((checked: boolean) => { this.toggleBulkTask(entry.item.id, checked); })
+              Column({ space: 4 }) {
+                Text(entry.item.title).fontSize(15).fontColor('#17392D').width('100%').maxLines(2)
+                Text(!this.bulkEligible(entry.item) ? '无需操作' : entry.item.dueDate ? dueLabel(entry.item, this.today) : '无截止日期')
+                  .fontSize(12).fontColor('#526F60').width('100%')
+              }.layoutWeight(1).onClick(() => {
+                if (this.bulkEligible(entry.item)) { this.toggleBulkTask(entry.item.id, !this.bulkIds.includes(entry.item.id)); }
+              })
+            }.width('100%').padding(8).borderRadius(10).backgroundColor('#FFFFFF')
+          }
+        }).key((task: Todo) => task.id + ':' + task.updatedAt).virtualScroll()
       }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
     }
-    if (this.bulkError) {
-      Text(this.bulkError).fontSize(13).fontColor('#9A3C2A').width('100%')
-    }
-    Button(this.bulkConfirmed.length > 0 ? '确认改期 ' + this.bulkConfirmed.length.toString() + ' 项' :
+    if (this.bulkError) { Text(this.bulkError).fontSize(13).fontColor('#9A3C2A').width('100%') }
+    Button(this.bulkConfirmed.length > 0 ? '确认' + this.bulkActionLabel() + ' ' + this.bulkConfirmed.length.toString() + ' 项' :
       '下一步 · 已选 ' + this.bulkCount().toString() + ' 项', { type: ButtonType.Normal })
       .width('100%').height(44).borderRadius(10).backgroundColor('#21614E')
-      .enabled(!this.busy && this.bulkCount() > 0).onClick(() => {
+      .enabled(!this.busy && (this.bulkConfirmed.length > 0 || this.bulkCount() > 0)).onClick(() => {
         if (this.bulkConfirmed.length > 0) { this.saveBulkReschedule(); }
         else { this.prepareBulkReschedule(); }
       })
@@ -3766,7 +3816,7 @@ struct Index {
                 }.width('100%').height('100%')
               }.width(55).height(55).padding(0).backgroundColor('#21614E')
                 .margin({ right: 4, bottom: 8 }).accessibilityText('快速新建待办')
-                .enabled(!this.busy).onClick(() => { this.quickError = ''; this.quickOpen = true; })
+                .enabled(!this.busy && !this.quickSaving).onClick(() => { this.quickError = ''; this.quickOpen = true; })
             }
           }.width('100%').layoutWeight(1)
           if (this.quickOpen) {

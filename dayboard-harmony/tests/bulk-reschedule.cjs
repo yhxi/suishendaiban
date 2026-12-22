@@ -92,3 +92,23 @@ for (const original of moving.filter(row => ['unclassified','completed'].include
 }
 assert.deepEqual(moveStore.next().fields,{listId:project.id});
 console.log('PASS: bulk move respects destination, is atomic, preserves task fields, and retains tasks in All.');
+
+// Unified completion must be exact and atomic, including reload after failure.
+const completeStore=new TaskStore('/complete',account);
+completeStore.accept({revision:1,tasks:moving,lists:[project,other],windows:null,harmony:null});
+assert.equal(completeStore.bulkComplete(['unclassified','completed']),0);
+assert.equal(completeStore.bulkComplete(['unclassified','missing']),0);
+assert.equal(completeStore.bulkComplete(['unclassified','unclassified']),0);
+failRename=true;
+assert.throws(()=>completeStore.bulkComplete(['unclassified','untouched']));
+assert.equal(completeStore.pendingCount,0);
+failRename=false;
+const priorWrites=writes;
+assert.equal(completeStore.bulkComplete(['unclassified','untouched']),2);
+assert.equal(writes,priorWrites+1);
+const completeReload=new TaskStore('/complete',account);
+assert.equal(completeReload.visible().filter(t=>t.completedAt).length,3);
+assert.equal(completeReload.pendingCount,2);
+assert.equal(completeReload.next().kind,'complete');
+assert.equal(completeReload.bulkComplete(['unclassified','untouched']),0);
+console.log('PASS: unified completion exact selection, one write, failed write rollback, durable restart and idempotence.');

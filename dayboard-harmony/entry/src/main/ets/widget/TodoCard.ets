@@ -5,6 +5,7 @@ const ACCENT = '#345A80';
 @Component
 export struct TodoCard {
   @Prop lines: string = '';
+  @Prop taskIds: string = '';
   @Prop extra: number = 0;
   @Prop overdue: number = 0;
   @Prop rows: number = 3;
@@ -12,6 +13,7 @@ export struct TodoCard {
   @Prop countOnly: boolean = false;
   @Prop emptyLabel: string = '打开应用查看';
   onOpen: () => void = () => {};
+  onTask: (id: string) => void = (_id: string) => {};
   onAdd: () => void = () => {};
   onOverdue: () => void = () => {};
 
@@ -31,13 +33,16 @@ export struct TodoCard {
           Text(this.total.toString()).fontSize(this.rows === 4 ? 48 : 31).fontWeight(FontWeight.Bold).fontColor(INK)
           Text('项待办').fontSize(13).fontColor(MUTED)
         } else if (this.lines) {
-          ForEach(this.lines.split('\n'), (line: string) => {
+          ForEach(this.lines.split('\n'), (line: string, index: number) => {
             Row({ space: 7 }) {
               Text('•').fontSize(13).fontColor(ACCENT).width(8).textAlign(TextAlign.Center)
               Text(line.startsWith('• ') ? line.slice(2) : line).fontSize(this.rows === 4 ? 16 : 13)
                 .fontColor(INK).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             }.width('100%').height(this.rows === 4 ? 33 : this.rows === 3 ? 19 : 22)
-              .onClick(() => this.onOpen());
+              .onClick(() => {
+                const id = this.taskIds.split('\n')[index] ?? '';
+                if (id) { this.onTask(id); } else { this.onOpen(); }
+              });
           }, (line: string, index: number) => index.toString() + line)
         } else {
           Text(this.emptyLabel).fontSize(this.rows === 4 ? 15 : 13).fontColor(MUTED)

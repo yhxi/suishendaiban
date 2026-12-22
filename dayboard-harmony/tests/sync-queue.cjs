@@ -119,7 +119,7 @@ async function checkLocalEditOrder() {
     seen: async () => ({ revision, harmony: { revision }, windows: { revision } })
   };
   Object.assign(index, {
-    store: localStore, afterLocalFrame: () => frame, updateWidget() {}, reconcileReminders() {},
+    store: localStore, localChangePreviews: [], afterLocalFrame: () => frame, updateWidget() {}, reconcileReminders() {},
     refresh: () => { upload = SyncEngine.run(api, localStore, () => true, () => {
       assert.equal(localStore.visible()[0].dueDate, '2026-12-23');
     }); }
@@ -297,8 +297,8 @@ async function immediateOperations() {
   const Index=new Function(compiled+'\nreturn Index;')();
   const index=new Index();
   let frame;
-  index.store=store;
-  index.display=()=>{index.tasks=store.visible(index.localChangePreview??undefined);};
+  index.store=store; index.localChangePreviews=[]; index.localSaveTail=Promise.resolve();
+  index.display=()=>{index.tasks=store.visible(undefined,index.localChangePreviews);};
   const ops=[
     {kind:'add',taskId:'new',time:'2026-12-22T08:00:00Z',fields:{title:'新增',listId:'work'}},
     {kind:'edit',taskId:'new',time:'2026-12-22T08:00:01Z',fields:{dueDate:'2026-12-24',priority:2,listId:null}},
@@ -316,7 +316,7 @@ async function immediateOperations() {
     store.accept({...snap(store.revision+1,[base]),lists:[{id:'work',name:'工作'}]});
     index.display();
     assert.deepEqual(index.tasks.find(x=>x.id==='new'),preview,'older remote snapshot must not revert preview');
-    frame(); assert.equal(await result,true);
+    await Promise.resolve(); frame(); assert.equal(await result,true);
     assert.equal(store.pendingCount,count+1);
     assert.deepEqual(new TaskStore('/instant-operations',account).visible(),index.tasks);
   }
@@ -349,5 +349,47 @@ async function immediateOperations() {
   assert.equal(new TaskStore('/workdays',account).repeatWorkdaysSupport,true);
   workdays.enqueue({kind:'edit',taskId:base.id,time:'2026-12-22T12:02:00Z',fields:{repeat:'weekly'}});
   assert.equal(workdays.visible()[0].repeatWorkdays,undefined);
+  const stress=new TaskStore('/stress-queued',account);
+  let remote=Array.from({length:12},(_,i)=>({...row('stress-'+i,'task '+i),dueDate:'2026-12-22'}));
+  let rev=1;
+  stress.accept({...snap(rev,remote),lists:[]});
+  const busyIndex=new Index();
+  busyIndex.store=stress; busyIndex.localChangePreviews=[]; busyIndex.localSaveTail=Promise.resolve();
+  busyIndex.display=()=>{busyIndex.tasks=stress.visible(undefined,busyIndex.localChangePreviews);};
+  let firstFrame;
+  const firstGate=new Promise(resolve=>firstFrame=resolve);
+  busyIndex.afterLocalFrame=()=>firstGate;
+  let writeCalls=0;
+  io.fsync=async()=>{if(++writeCalls===17)throw Error('injected failure midway');};
+  const changes=Array.from({length:60},(_,i)=>({kind:'edit',taskId:'stress-'+(i%12),
+    time:new Date(Date.UTC(2026,11,22,8,0,i)).toISOString(),fields:{dueDate:'2026-12-'+(23+Math.floor(i/12))}}));
+  const jobs=changes.map(item=>busyIndex.commitLocalChange(stress,item));
+  assert.equal(stress.pendingCount,0);
+  assert.equal(busyIndex.localChangePreviews.length,60);
+  assert(busyIndex.tasks.every(item=>item.dueDate==='2026-12-27'));
+  stress.accept({...snap(++rev,remote),lists:[]}); busyIndex.display();
+  assert(busyIndex.tasks.every(item=>item.dueDate==='2026-12-27'));
+  firstFrame();
+  const outcomes=await Promise.all(jobs); io.fsync=fsync;
+  assert.equal(outcomes.filter(Boolean).length,59);
+  assert.equal(outcomes[16],false);
+  assert.equal(stress.pendingCount,59);
+  assert.equal(busyIndex.localChangePreviews.length,0);
+  assert(stress.visible().every(item=>item.dueDate==='2026-12-27'));
+  assert.deepEqual(new TaskStore('/stress-queued',account).visible(),stress.visible());
+  let applied=0;
+  const snapshot=()=>({...snap(rev,remote),lists:[]});
+  const offlineApi={edit:async()=>{throw Error('offline');},tasks:async()=>snapshot(),seen:async()=>snapshot()};
+  await assert.rejects(()=>SyncEngine.run(offlineApi,stress,()=>true,()=>{}),/offline/);
+  assert.equal(stress.pendingCount,59);
+  const reconnectApi={...offlineApi,edit:async(id,fields,base)=>{
+    assert.equal(remote.find(item=>item.id===id).dueDate,base.dueDate);
+    remote=remote.map(item=>item.id===id?{...item,...fields}:item);applied++;rev++;
+    return snapshot();
+  },seen:async()=>({...snapshot(),harmony:{revision:rev}})};
+  await SyncEngine.run(reconnectApi,stress,()=>true,()=>{});
+  assert.equal(applied,59);assert.equal(stress.pendingCount,0);
+  assert.equal(remote.length,12);assert(remote.every(item=>item.dueDate==='2026-12-27'));
+  console.log('PASS: 60 concurrent UI edits, injected 17th disk failure, restart, offline retry and ordered remote edit bases.');
   console.log('PASS: add, edit, move, priority, completion render before storage; stale snapshot overlay, disk rollback, exact list IDs, optimistic list deletion.');
 }

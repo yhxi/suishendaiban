@@ -16,7 +16,8 @@ export default class EntryAbility extends UIAbility {
     if (typeof raw !== 'string') { return; }
     try {
       const params: Record<string, Object> = JSON.parse(raw);
-      if (params['overdueTodo'] === true) { TodoWidget.requestOverdue(); }
+      if (typeof params['taskId'] === 'string' && params['taskId']) { TodoWidget.requestTask(params['taskId'] as string); }
+      else if (params['overdueTodo'] === true) { TodoWidget.requestOverdue(); }
       else if (params['quickTodo'] === true) { TodoWidget.requestQuickEntry(); }
     } catch (_) {}
   }

@@ -55,7 +55,10 @@ assert.equal(forms.filter(x=>x.isDefault).length,1);
     ability.onUpdateForm(id);
     assert.deepEqual(updates.get(id),payload);
   }
-  await TodoWidget.update(ability.context,['One','Two','Three','Four']);
+  await TodoWidget.update(ability.context,['One','Two','Three','Four'],[],['id-a','id-b','id-c','id-d']);
+  assert.equal(updates.get('78').taskIds,'id-a\nid-b');
+  TodoWidget.requestTask('id-a'); assert.equal(TodoWidget.takeTask(),'id-a'); assert.equal(TodoWidget.takeTask(),'');
+  TodoWidget.requestTask('bad/path'); assert.equal(TodoWidget.takeTask(),'');
   assert.equal(count(updates.get('78')),2);
   assert.equal(updates.get('79').extra,1);
   assert.equal(updates.get('80').extra,0);
@@ -78,6 +81,7 @@ assert.equal(forms.filter(x=>x.isDefault).length,1);
   for (const id of ['77', '79', '80', '81']) {
     const payload = updates.get(id);
     assert.equal(payload.lines, '');
+    assert.equal(payload.taskIds, '');
     assert.equal(payload.countOnly, true);
     assert.equal(payload.total, 2);
     assert.equal(payload.extra, 0);

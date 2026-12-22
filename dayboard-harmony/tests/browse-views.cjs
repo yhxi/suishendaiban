@@ -49,72 +49,61 @@ assert.equal(canQuickReschedule(t('undated', null, 0), '2026-12-30'), false);
 assert.equal(canQuickReschedule(t('done', '2026-12-31', 0, '2026-12-30T12:00:00'), '2026-12-30'), false);
 
 const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
-const quickMethods = ['openQuickReschedule', 'withQuickDate', 'previewDates', 'rescheduleTo', 'finishQuickDate'].map(name => {
-  const start = indexSource.indexOf(`  private ${name === "finishQuickDate" ? "async " : ""}${name}(`);
-  assert.notEqual(start, -1);
-  return indexSource.slice(start, indexSource.indexOf('\n  }', start) + 4);
+const quickMethods = ['openQuickReschedule','rescheduleTo','finishQuickDate','commitLocalChange'].map(name => {
+  const start = indexSource.indexOf('  private '+ (['finishQuickDate','commitLocalChange'].includes(name)?'async ':'')+name+'(');
+  assert.notEqual(start,-1);
+  return indexSource.slice(start,indexSource.indexOf('\n  }',start)+4);
 });
-const quickCode = ts.transpileModule(`class Index { ${quickMethods.join('\n')} }`, {
-  compilerOptions: { target: ts.ScriptTarget.ES2021 }
-}).outputText;
-const QuickIndex = new Function('dateKey', `${quickCode}\nreturn Index;`)(dateKey);
-const quickIndex = new QuickIndex();
-const savedDates = [];
-const messages = [];
-const dateRows = [t('overdue', '2026-12-21', 0), t('today', '2026-12-22', 0), t('tomorrow', '2026-12-23', 0)];
-let diskRows = dateRows.map(row=>({...row}));
-let frameDone;
-let pendingFrame;
-let writeDone;
-let pendingWrite;
-Object.assign(quickIndex, {
-  tasks: dateRows, store: {
-    visible: () => diskRows,
-    waitForLocalWrite: async () => {},
-    enqueueAsync: async change => {
-      savedDates.push([change.taskId, change.fields.dueDate]);
-      await pendingWrite;
-      diskRows=diskRows.map(row=>row.id===change.taskId?{...row,dueDate:change.fields.dueDate}:row);
-    }
-  },
-  afterLocalFrame: () => pendingFrame,
-  getUIContext: () => ({ getPromptAction: () => ({showToast: ({message}) => messages.push(message)}) }),
-  offerUndo: () => {}, refreshTaskRows: () => {},
-  display: (store, localEdit) => {
-    assert.equal(quickIndex.quickDatePreview,null);
-    quickIndex.tasks=quickIndex.previewDates(store.visible());
-  },
-  refresh: () => { throw Error('upload started inside the local edit handler'); }
+const quickCode=ts.transpileModule('class Index { '+quickMethods.join('\n')+' }',{compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
+const QuickIndex=new Function('dateKey',quickCode+'\nreturn Index;')(dateKey);
+const quickIndex=new QuickIndex();
+const savedDates=[], messages=[];
+const dateRows=[t('overdue','2026-12-21',0),t('today','2026-12-22',0),t('tomorrow','2026-12-23',0)];
+let diskRows=dateRows.map(row=>({...row}));
+let frameDone,pendingFrame,writeDone,pendingWrite;
+Object.assign(quickIndex,{
+  tasks:dateRows, localChangePreviews:[],localSaveTail:Promise.resolve(),
+  store:{visible:()=>diskRows,waitForLocalWrite:async()=>{},enqueueAsync:async change=>{
+    savedDates.push([change.taskId,change.fields.dueDate]); await pendingWrite;
+    diskRows=diskRows.map(row=>row.id===change.taskId?{...row,dueDate:change.fields.dueDate}:row);
+  }},
+  afterLocalFrame:()=>pendingFrame,
+  getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>messages.push(message)})}),
+  offerUndo:()=>{}, refreshTaskRows:()=>{},
+  display:()=>{quickIndex.tasks=diskRows.map(row=>{
+    let due=row.dueDate;
+    for(const change of quickIndex.localChangePreviews)if(change.taskId===row.id)due=change.fields.dueDate;
+    return {...row,dueDate:due};
+  });}
 });
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-async function checkQuick() {
-  for (const row of dateRows) {
-    pendingFrame=new Promise(resolve=>frameDone=resolve);
-    pendingWrite=new Promise(resolve=>writeDone=resolve);
+async function checkQuick(){
+  pendingFrame=new Promise(resolve=>frameDone=resolve);
+  pendingWrite=new Promise(resolve=>writeDone=resolve);
+  for(const row of dateRows){
     quickIndex.openQuickReschedule(row.id);
-    assert.equal(quickIndex.quickRescheduleTask.id, row.id);
-    const count=savedDates.length;
-    assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask, '2026-12-25'), true);
+    assert.equal(quickIndex.quickRescheduleTask.id,row.id);
+    assert.equal(quickIndex.rescheduleTo(row,'2026-12-25'),true);
     assert.equal(quickIndex.tasks.find(item=>item.id===row.id).dueDate,'2026-12-25');
-    assert.equal(savedDates.length,count,'date must show before starting storage');
-    assert.equal(quickIndex.previewDates(diskRows).find(item=>item.id===row.id).dueDate,'2026-12-25','old snapshot must not reset preview');
-    frameDone(); await tick();
-    assert.equal(savedDates.length,count+1);
-    assert.equal(quickIndex.tasks.find(item=>item.id===row.id).dueDate,'2026-12-25');
-    writeDone(); await tick();
-    assert.equal(quickIndex.busy,false);
-    assert.equal(quickIndex.quickDatePreview,null);
-    assert.equal(diskRows.find(item=>item.id===row.id).dueDate,'2026-12-25');
   }
-  assert.deepEqual(savedDates,dateRows.map(row=>[row.id,'2026-12-25']));
+  assert.equal(quickIndex.rescheduleTo(dateRows[0],'2026-12-26'),true);
+  assert.equal(savedDates.length,0,'all rows preview before disk');
+  quickIndex.display();
+  assert.equal(quickIndex.tasks.find(item=>item.id==='overdue').dueDate,'2026-12-26','snapshot cannot roll back last click');
+  await tick();frameDone();await tick();
+  assert.equal(savedDates.length,1);
+  writeDone();await quickIndex.localSaveTail;
+  assert.equal(quickIndex.localChangePreviews.length,0);
+  assert.deepEqual(savedDates,[...dateRows.map(row=>[row.id,'2026-12-25']),['overdue','2026-12-26']]);
+  assert.equal(diskRows.find(item=>item.id==='overdue').dueDate,'2026-12-26');
   quickIndex.store.enqueueAsync=async()=>{throw Error('disk failed');};
   pendingFrame=Promise.resolve();
-  assert.equal(quickIndex.rescheduleTo(quickIndex.quickRescheduleTask,'2026-12-26'),true);
-  assert.equal(quickIndex.tasks.find(item=>item.id===quickIndex.quickRescheduleTask.id).dueDate,'2026-12-26');
-  await tick();
-  assert.equal(quickIndex.tasks.find(item=>item.id===quickIndex.quickRescheduleTask.id).dueDate,'2026-12-25');
-  assert.match(messages.at(-1),/改期未保存/);
-  console.log('PASS: immediate date before frame/disk, stale snapshot protection, durable completion and failure rollback.');
+  assert.equal(quickIndex.rescheduleTo(dateRows[0],'2026-12-27'),true);
+  assert.equal(quickIndex.tasks.find(item=>item.id==='overdue').dueDate,'2026-12-27');
+  await quickIndex.localSaveTail;await tick();
+  assert.equal(quickIndex.tasks.find(item=>item.id==='overdue').dueDate,'2026-12-26');
+  assert.equal(messages.length,1);
+  console.log('PASS: multi-row and same-row immediate previews, stale snapshot protection, ordered persistence and rollback.');
 }
 checkQuick().catch(error=>{console.error(error);process.exitCode=1;});
 const groupedView=new TaskViewCache();
@@ -183,7 +172,7 @@ const dsExports={};
 new Function('require','exports',dsCode)(id=>id==='./TaskViews'?m.exports:{},dsExports);
 const {TaskRowsSource}=dsExports;
 const ds=new TaskRowsSource(), signals=[];
-ds.registerDataChangeListener({onDataReloaded:()=>signals.push('reload'),onDataChange:index=>signals.push(index)});
+ds.registerDataChangeListener({onDataReloaded:()=>signals.push('reload'),onDataChange:index=>signals.push(index),onDataAdd:index=>signals.push('add:'+index),onDataDelete:index=>signals.push('remove:'+index)});
 ds.replace(tasks);
 assert.deepEqual(signals,['reload']);
 signals.length=0;
@@ -191,4 +180,7 @@ ds.replace(tasks.map((task,index)=>index===1?{...task,dueDate:'2026-12-25'}:task
 assert.deepEqual(signals,[1]);
 assert.equal(ds.getData(1).dueDate,'2026-12-25');
 signals.length=0; ds.replace(tasks.slice().reverse()); assert.deepEqual(signals,['reload']);
+signals.length=0; const inserted=tasks.slice().reverse(); inserted.splice(1,0,t('new-row',today,0));
+ds.replace(inserted); assert.deepEqual(signals,['add:1']); signals.length=0;
+ds.replace(tasks.slice().reverse()); assert.deepEqual(signals,['remove:1']);
 console.log('PASS: LazyForEach explicitly notified of changed date and reordering without switching views.');

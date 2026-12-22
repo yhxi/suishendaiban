@@ -268,7 +268,7 @@ export class TaskStore {
   }
 
   async waitForLocalWrite(): Promise<void> {
-    if (this.localWrite) { await this.localWrite.catch(() => {}); }
+    while (this.localWrite) { await this.localWrite.catch(() => {}); }
   }
 
   async enqueueAsync(change: PendingChange): Promise<void> {
@@ -470,6 +470,19 @@ export class TaskStore {
     return changes.length;
   }
 
+  bulkComplete(ids: string[]): number {
+    const selected = new Set<string>(ids);
+    if (!ids.length || selected.size !== ids.length) { return 0; }
+    const rows = this.visible().filter((task: Todo) => selected.has(task.id) && !task.completedAt);
+    if (rows.length !== ids.length) { return 0; }
+    const time = new Date().toISOString();
+    const changes = rows.map((task: Todo): PendingChange => ({
+      kind: 'complete', taskId: task.id, time: time, fields: {}, completed: true
+    }));
+    this.persist(this.document.tasks, this.document.pending.concat(changes));
+    return changes.length;
+  }
+
   bulkMoveToList(ids: string[], listId: string): number {
     const selected = new Set<string>(ids);
     if (!ids.length || selected.size !== ids.length || !this.lists.some((list: TodoList) => list.id === listId)) { return 0; }
@@ -550,13 +563,13 @@ export class TaskStore {
       deleted, undefined, undefined, undefined, snapshot.tagsSupported === true, snapshot.repeatWorkdaysSupported === true);
   }
 
-  visible(preview?: PendingChange): Todo[] {
+  visible(preview?: PendingChange, previews: PendingChange[] = []): Todo[] {
     const tasks = new Map<string, Todo>();
     for (const task of this.document.tasks) {
       tasks.set(task.id, task);
     }
     const rejectedLists = new Set<string>();
-    for (const change of (preview ? this.document.pending.concat(preview) : this.document.pending)) {
+    for (const change of (preview ? this.document.pending.concat(preview, previews) : this.document.pending.concat(previews))) {
       if (change.kind === 'list-add' && change.rejectionStatus !== undefined) { rejectedLists.add(change.taskId); }
       if (change.kind === 'list-add' || change.kind === 'list-rename') { continue; }
       if (change.kind === 'list-remove') {

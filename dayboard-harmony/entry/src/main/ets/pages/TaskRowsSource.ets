@@ -22,6 +22,21 @@ export class TaskRowsSource implements IDataSource {
     const sameOrder = previous.length === next.length &&
       previous.every((task: Todo, index: number) => task.id === next[index].id);
     this.rows = next;
+    // For a single added/removed row with no other changes, let LazyForEach
+    // retain the rest of its materialized items and scroll position.
+    if (!force && Math.abs(previous.length - next.length) === 1) {
+      const longer = next.length > previous.length ? next : previous;
+      const shorter = next.length > previous.length ? previous : next;
+      const at = shorter.findIndex((row: Todo, index: number) => row.id !== longer[index].id);
+      const index = at < 0 ? shorter.length : at;
+      if (sameVisibleTasks(shorter, longer.slice(0, index).concat(longer.slice(index + 1)))) {
+        this.listeners.forEach((listener: DataChangeListener) => {
+          if (next.length > previous.length) { listener.onDataAdd(index); }
+          else { listener.onDataDelete(index); }
+        });
+        return;
+      }
+    }
     if (force || !sameOrder) {
       this.listeners.forEach((listener: DataChangeListener) => { listener.onDataReloaded(); });
       return;
