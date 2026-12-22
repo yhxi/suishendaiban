@@ -7,6 +7,7 @@ import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, calendarUploadConfirmed, eventTimeLabel } from '../sync/CalendarEvents';
 import { TodoWidget } from '../widget/TodoWidget';
 import { WidgetSettings } from './WidgetSettings';
+import { BulkMovePanel } from './BulkMovePanel';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
 import { copyTaskDraft, describeSyncProblem, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
@@ -110,6 +111,7 @@ struct Index {
   private calendarReceiptClock: number = -1;
   @State private lists: TodoList[] = [];
   @State private listSupport: boolean = false;
+  @State private bulkMoveTarget: string = '';
   @State private selectedList: string = '';
   @State private editorList: string = '';
   @State private editorRepeat: RepeatRule = 'none';
@@ -214,7 +216,8 @@ struct Index {
   }
 
   private openWidgetQuick(): void {
-    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen || this.quickRescheduleTask) { return; }
+    if (!this.signedIn || this.busy || this.editorOpen || this.journalOpen || this.bulkOpen || this.bulkMoveTarget ||
+      this.quickRescheduleTask) { return; }
     if (TodoWidget.takeOverdue()) {
       this.screen = AppSection.Main;
       this.quickOpen = false;
@@ -537,6 +540,7 @@ struct Index {
     this.tasks = [];
     this.lists = [];
     this.listSupport = false;
+    this.bulkMoveTarget = '';
     this.selectedList = '';
     this.syncState = null;
     this.lastSyncAt = '';
@@ -1304,6 +1308,24 @@ struct Index {
     }
   }
 
+  private moveIntoSelectedList(ids: string[]): string {
+    const store = this.store;
+    if (!store || this.busy || !this.bulkMoveTarget) { return '暂时无法移动，请重试。'; }
+    if (!this.lists.some((list: TodoList) => list.id === this.bulkMoveTarget)) { return '目标清单已不存在。'; }
+    let count: number;
+    try {
+      count = store.bulkMoveToList(ids, this.bulkMoveTarget);
+    } catch (_) {
+      return '未能保存这批移动，请重试。';
+    }
+    if (!count) { return '有待办已移动或删除，请重新核对所选待办。'; }
+    this.bulkMoveTarget = '';
+    this.display(store);
+    this.refresh();
+    this.getUIContext().getPromptAction().showToast({ message: '已移入 ' + count.toString() + ' 项待办。' });
+    return '';
+  }
+
   @Builder
   private quickReschedulePanel(task: Todo) {
     Column({ space: 12 }) {
@@ -1410,14 +1432,21 @@ struct Index {
               .decoration({ type: task.completedAt ? TextDecorationType.LineThrough : TextDecorationType.None })
             Text('›').fontSize(22).fontColor('#658073')
           }.width('100%')
-          if (task.dueDate) {
-            Text(dueLabel(task, this.today)).fontSize(12)
-              .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
+          if (task.dueDate || task.listId) {
+            Row({ space: 8 }) {
+              if (task.dueDate) {
+                Text(dueLabel(task, this.today)).fontSize(12)
+                  .fontColor(isOverdue(task, this.today) ? '#9A3C2A' : '#526F60')
+              }
+              if (task.listId) {
+                Text(this.listName(task.listId)).fontSize(11).fontWeight(FontWeight.Medium).fontColor('#89520D')
+                  .maxLines(1).constraintSize({ maxWidth: '48%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor('#FBECCD').borderRadius(5)
+              }
+            }.width('100%')
           }
-          if (task.listId || (task.repeat && task.repeat !== 'none')) {
-            Text((task.listId ? this.listName(task.listId) : '') +
-              (task.repeat && task.repeat !== 'none' ? (task.listId ? ' · ' : '') + '重复待办' : ''))
-              .fontSize(11).fontColor('#526F60').maxLines(1)
+          if (task.repeat && task.repeat !== 'none') {
+            Text('重复待办').fontSize(11).fontColor('#526F60').maxLines(1)
           }
           if (task.notes) {
             Text(task.notes).fontSize(13).fontColor('#526F60').maxLines(2)
@@ -1631,6 +1660,15 @@ struct Index {
               this.selectedList ? this.listName(this.selectedList) : this.filter === '全部' ? '全部待办' : this.filter)
               .fontSize(18).fontWeight(FontWeight.Medium).fontColor('#17392D').layoutWeight(1)
             Text(this.visibleTasks().length.toString() + ' 项').fontSize(13).fontColor('#526F60')
+            if (section === '清单' && this.selectedList && this.listSupport) {
+              Button('批量加入', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
+                .margin({ left: 8 }).fontColor('#21614E').backgroundColor('#EAF1E9').enabled(!this.busy)
+                .onClick(() => {
+                  this.rememberOffset(this.listScroller, this.page);
+                  this.quickOpen = false;
+                  this.bulkMoveTarget = this.selectedList;
+                });
+            }
           }.width('100%').padding({ top: 8, bottom: 3 })
         }
         if (this.visibleTasks().length === 0) {
@@ -2761,6 +2799,7 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.quickRescheduleTask) { this.quickRescheduleTask = null; return true; }
+    if (this.bulkMoveTarget) { this.bulkMoveTarget = ''; return true; }
     if (this.bulkOpen) {
       if (this.bulkConfirmed.length > 0) { this.bulkConfirmed = []; }
       else { this.closeBulkReschedule(); }
@@ -3192,7 +3231,10 @@ struct Index {
   @Builder
   private mainContent() {
     Column({ space: 12 }) {
-      if (this.bulkOpen && this.signedIn) {
+      if (this.bulkMoveTarget && this.signedIn) {
+        BulkMovePanel({ tasks: this.tasks, lists: this.lists, destination: this.bulkMoveTarget,
+          onClose: () => { this.bulkMoveTarget = ''; }, onMove: (ids: string[]): string => this.moveIntoSelectedList(ids) })
+      } else if (this.bulkOpen && this.signedIn) {
         this.bulkReschedulePage()
       } else if (this.journalOpen && this.signedIn) {
         this.journalScreen()

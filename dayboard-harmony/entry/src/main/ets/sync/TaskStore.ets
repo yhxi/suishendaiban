@@ -367,6 +367,19 @@ export class TaskStore {
     return changes.length;
   }
 
+  bulkMoveToList(ids: string[], listId: string): number {
+    const selected = new Set<string>(ids);
+    if (!ids.length || selected.size !== ids.length || !this.lists.some((list: TodoList) => list.id === listId)) { return 0; }
+    const rows = this.visible().filter((task: Todo) => selected.has(task.id) && task.listId !== listId);
+    if (rows.length !== ids.length) { return 0; }
+    const time = new Date().toISOString();
+    const changes = rows.map((task: Todo): PendingChange => ({
+      kind: 'edit', taskId: task.id, time: time, fields: { listId: listId }
+    }));
+    this.persist(this.document.tasks, this.document.pending.concat(changes));
+    return changes.length;
+  }
+
   private retainDeleted(now: number): DeletedTask[] {
     const rows = Array.isArray(this.document.deleted) ? this.document.deleted : [];
     return rows.filter((entry: DeletedTask) => !!entry && !!entry.task && typeof entry.task.id === 'string' &&

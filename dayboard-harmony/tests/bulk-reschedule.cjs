@@ -58,3 +58,37 @@ assert.equal(store.bulkReschedule(['a','b'],null),2);
 assert.deepEqual(store.visible().slice(0,2).map(row=>[row.id,row.dueDate,row.repeat]),[['a',null,'none'],['b',null,'none']]);
 assert.equal(store.visible().find(row=>row.id==='done').dueDate,old);
 console.log('PASS: incomplete only, no system/no-op/duplicate rows, exact confirm, one atomic queue write, crash/reload ordering, unchanged recurrence.');
+
+const {TaskViewCache} = load('pages/TaskViews');
+const project = {id:'project',name:'项目'};
+const other = {id:'other',name:'其他'};
+const moving = [t('unclassified',old), {...t('completed',date,'2026-12-19T00:00:00Z'),listId:other.id},
+  {...t('already',old),listId:project.id}, t('untouched',null)];
+let moveStore = new TaskStore('/move',account);
+moveStore.accept({revision:1,tasks:moving,lists:[project,other],windows:null,harmony:null});
+const beforeMove = writes;
+assert.equal(moveStore.bulkMoveToList(['unclassified','missing'],project.id),0);
+assert.equal(moveStore.bulkMoveToList(['unclassified','already'],project.id),0);
+assert.equal(moveStore.bulkMoveToList(['unclassified','unclassified'],project.id),0);
+assert.equal(moveStore.bulkMoveToList(['unclassified'],'missing-list'),0);
+assert.equal(writes,beforeMove);
+failRename = true;
+assert.throws(() => moveStore.bulkMoveToList(['unclassified','completed'],project.id));
+assert.equal(moveStore.pendingCount,0);
+assert.equal(moveStore.visible().find(row => row.id === 'unclassified').listId,null);
+failRename = false;
+const beforeSuccess = writes;
+assert.equal(moveStore.bulkMoveToList(['unclassified','completed'],project.id),2);
+assert.equal(writes,beforeSuccess+1);
+moveStore = new TaskStore('/move',account);
+const moved = moveStore.visible();
+const view = new TaskViewCache();
+assert.deepEqual(view.list(moved,'','全部','',date,'').map(row=>row.id).sort(), moving.map(row=>row.id).sort());
+assert.deepEqual(view.list(moved,'','全部','',date,project.id).map(row=>row.id).sort(), ['already','completed','unclassified']);
+assert.deepEqual(view.list(moved,'','未分类','',date,'').map(row=>row.id), ['untouched']);
+for (const original of moving.filter(row => ['unclassified','completed'].includes(row.id))) {
+  const current = moved.find(row=>row.id===original.id);
+  assert.deepEqual({...current, listId:original.listId, updatedAt:original.updatedAt}, original);
+}
+assert.deepEqual(moveStore.next().fields,{listId:project.id});
+console.log('PASS: bulk move respects destination, is atomic, preserves task fields, and retains tasks in All.');
