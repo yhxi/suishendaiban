@@ -901,7 +901,8 @@ struct Index {
 
   private async saveQuick(): Promise<void> {
     const store = this.store;
-    const title = this.quickTitle.trim();
+    const rawTitle = this.quickTitle;
+    const title = rawTitle.trim();
     if (!store || !title || this.busy || this.quickSaving) { return; }
     const drafts = organizeTaskDrafts(title, new Date());
     if (drafts.some((draft: SmartTaskDraft) => !!draft.dueDate && draft.title !== title || !!draft.reminderTime)) {
@@ -916,26 +917,38 @@ struct Index {
     const keepOpen = this.quickContinuous;
     this.quickSaving = true;
     if (!keepOpen) { this.quickOpen = false; }
-    const saved = await this.commitLocalChange(store, change);
+    let saved = false;
+    try {
+      // Give the input/IME event one frame to complete before changing LazyForEach.
+      // Keep the TextInput mounted and enabled; do not request focus after saving.
+      if (keepOpen) { await this.afterLocalFrame(); }
+      if (this.store !== store) { return; }
+      saved = await this.commitLocalChange(store, change);
+    } catch (_) {
+      saved = false;
+    }
     if (this.store !== store) { return; }
     if (saved) {
+      const nextTitle = this.quickTitle !== rawTitle ? this.quickTitle : '';
       this.clearQuickDraft();
-      this.quickTitle = '';
+      this.quickTitle = nextTitle;
       this.quickError = '';
       this.quickSaving = false;
-      this.scheduleLocalFollowup(store);
-      if (keepOpen && this.quickOpen) {
-        setTimeout(() => {
-          if (this.store === store && this.quickOpen) {
-            this.getUIContext().getFocusController().requestFocus('quick-task-title');
-          }
-        }, 0);
+      if (nextTitle.trim()) {
+        this.quickDraftDirty = true;
+        this.flushDrafts();
       }
+      this.scheduleLocalFollowup(store);
     } else {
       this.quickSaving = false;
       this.quickOpen = true;
-      this.quickTitle = title;
-      this.quickError = '无法写入手机存储，已保留输入。';
+      if (this.quickTitle === rawTitle || !this.quickTitle.trim()) {
+        this.quickTitle = rawTitle;
+        this.quickError = '无法写入手机存储，已保留输入。';
+      } else {
+        // If the user has already started typing again, keep both texts.
+        this.quickError = '上一条「' + title + '」未保存；当前输入仍保留，请重新添加上一条。';
+      }
       this.queueQuickDraft();
     }
   }
@@ -945,7 +958,9 @@ struct Index {
   private async commitLocalChange(store: TaskStore, change: PendingChange): Promise<boolean> {
     this.localChangePreviews = this.localChangePreviews.concat(change);
     this.localSavingCount = this.localChangePreviews.length;
-    this.display(store);
+    try { this.display(store); } catch (_) {
+      // A presentation failure must not interrupt the durable local queue.
+    }
     const prior = this.localSaveTail;
     const work = prior.then(async (): Promise<boolean> => {
       let saved = false;
@@ -965,7 +980,9 @@ struct Index {
         if (this.store === store) {
           this.localChangePreviews = this.localChangePreviews.filter((pending: PendingChange) => pending !== change);
           this.localSavingCount = this.localChangePreviews.length;
-          this.display(store, true);
+          try { this.display(store, true); } catch (_) {
+            // Durable success remains success, even if native rendering must recover later.
+          }
         }
       }
     });
@@ -3377,14 +3394,9 @@ struct Index {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
         TextInput({ placeholder: '输入待办，回车保存', text: this.quickTitle }).id('quick-task-title')
-          .layoutWeight(1).height(42).borderRadius(20).backgroundColor(NativeTone.quiet).fontSize(14).maxLength(160).defaultFocus(true).enabled(!this.quickSaving).enterKeyType(EnterKeyType.Done)
+          .layoutWeight(1).height(42).borderRadius(20).backgroundColor(NativeTone.quiet).fontSize(14).maxLength(160).defaultFocus(true).enterKeyType(EnterKeyType.Done)
           .onChange((value: string) => { this.quickTitle = value; })
           .onSubmit(() => { this.saveQuick(); })
-          .onAppear(() => {
-            setTimeout(() => {
-              if (this.quickOpen) { this.getUIContext().getFocusController().requestFocus('quick-task-title'); }
-            }, 0);
-          })
         Button('从模板', { type: ButtonType.Normal }).height(42).fontSize(13).borderRadius(10)
           .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
           .accessibilityText('从模板添加待办').onClick(() => { this.openTaskTemplates(); })
@@ -3397,7 +3409,7 @@ struct Index {
         if (this.newTaskList()) {
           Text(this.listName(this.newTaskList())).fontSize(12).fontColor(NativeTone.secondary).maxLines(1)
         }
-        Button('连续', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
+        Button(this.quickContinuous ? '连续✓' : '连续添加', { type: ButtonType.Normal }).height(33).fontSize(12).borderRadius(8)
           .padding({ left: 7, right: 7 })
           .fontColor(this.quickContinuous ? NativeTone.onAction : NativeTone.accent)
           .backgroundColor(this.quickContinuous ? NativeTone.action : NativeTone.quiet)
