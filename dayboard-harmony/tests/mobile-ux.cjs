@@ -95,3 +95,10 @@ assert.match(indexSource,/Image\(nativeIconResource\(name, tint\)\)[\s\S]*?objec
 assert.doesNotMatch(indexSource,/Path\(\{ width: 24, height: 24, commands: nativeIcon/);
 assert.match(indexSource,/今日到期已完成[\s\S]*?count\(this\.tasks, this\.today, true\)/);
 console.log('PASS: density-safe packaged icons and consistent today-due progress label.');
+
+const todaySummary = indexSource.slice(indexSource.indexOf('private todaySummary()'), indexSource.indexOf('private filters()'));
+assert.match(todaySummary,/Stack\(\{ alignContent: Alignment\.Center \}\)[\s\S]*?Progress\(\{ value: this\.todayPercent\(\), total: 100, type: ProgressType\.Ring \}\)/);
+assert.match(todaySummary,/Text\(this\.todayPercent\(\)\.toString\(\) \+ '%'\)/);
+assert.doesNotMatch(todaySummary,/ProgressType\.Linear/);
+assert.match(todaySummary,/accessibilityText\('今日到期任务完成率 /);
+console.log('PASS: top summary circular progress and percentage.');

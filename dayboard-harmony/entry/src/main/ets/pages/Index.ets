@@ -1532,11 +1532,12 @@ struct Index {
             Text('项今日到期未完成').fontSize(13).fontColor(NativeTone.secondary).padding({ bottom: 3 })
           }.alignItems(VerticalAlign.Bottom)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Text(this.todayPercent().toString() + '%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
+        Stack({ alignContent: Alignment.Center }) {
+          Progress({ value: this.todayPercent(), total: 100, type: ProgressType.Ring })
+            .width(64).height(64).color(NativeTone.accent).backgroundColor(NativeTone.quiet).style({ strokeWidth: 5 })
+          Text(this.todayPercent().toString() + '%').fontSize(16).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent)
+        }.accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
       }.width('100%')
-      Progress({ value: this.todayPercent(), total: 100, type: ProgressType.Linear })
-        .width('100%').color(NativeTone.accent).backgroundColor(NativeTone.quiet).style({ strokeWidth: 4 })
-        .accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
       Row() {
         Text('今日到期已完成 ' + this.completedToday().toString() + '/' + this.viewCache.count(this.tasks, this.today, true).toString()).fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
         Text('查看今日').fontSize(12).fontColor(NativeTone.accent)
