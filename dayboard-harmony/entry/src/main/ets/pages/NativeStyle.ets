@@ -1,13 +1,19 @@
 // Shared semantic surface roles for the native ArkUI screens.
 export class NativeTone {
   static readonly surface: string = '#FFFFFF';
-  static readonly background: string = '#F4F6F5';
+  static readonly background: string = '#EFF4F0';
   static readonly ink: string = '#172E27';
   static readonly secondary: string = '#52675C';
   static readonly accent: string = '#21614E';
-  static readonly selected: string = '#E0EEE6';
-  static readonly quiet: string = '#EDF2EF';
-  static readonly border: string = '#E4EAE6';
+  static readonly selected: string = '#D5E8DD';
+  static readonly quiet: string = '#E6EFE8';
+  static readonly border: string = '#DCE7DF';
+  static readonly subduedSurface: string = '#F6F9F6';
+  static readonly summaryStart: string = '#E3F0E5';
+  static readonly summaryEnd: string = '#CAE3D6';
+  static readonly summarySecondary: string = '#365447';
+  static readonly summaryTrack: string = '#AFCDBD';
+  static readonly summaryDivider: string = '#ADCABA';
 }
 
 export function nativeIcon(name: string): string {

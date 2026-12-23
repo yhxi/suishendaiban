@@ -102,3 +102,26 @@ assert.match(todaySummary,/Text\(this\.todayPercent\(\)\.toString\(\) \+ '%'\)/)
 assert.doesNotMatch(todaySummary,/ProgressType\.Linear/);
 assert.match(todaySummary,/accessibilityText\('今日到期任务完成率 /);
 console.log('PASS: top summary circular progress and percentage.');
+
+assert.match(todaySummary,/linearGradient\(\{ angle: 115, colors: \[\[NativeTone\.summaryStart, 0\], \[NativeTone\.summaryEnd, 1\]\] \}\)/);
+assert.doesNotMatch(todaySummary,/backgroundColor\(NativeTone\.surface\)/);
+assert.match(todaySummary,/Divider\(\)\.color\(NativeTone\.summaryDivider\)/);
+for(const bg of [NativeTone.summaryStart, NativeTone.summaryEnd]){
+  for(const fg of [NativeTone.ink, NativeTone.summarySecondary, NativeTone.accent]){
+    assert(contrast(fg,bg)>=4.5,'header text must retain AA contrast on both gradient stops');
+  }
+}
+assert(contrast(NativeTone.accent,NativeTone.summaryTrack)>=3);
+console.log('PASS: tinted header gradient, separator and ring contrast.');
+
+const sectionOf=(at,end)=>indexSource.slice(indexSource.indexOf('private '+at+'('),indexSource.indexOf('private '+end+'('));
+assert.match(sectionOf('filters','copyTask'),/this\.filter === label \? NativeTone\.accent : NativeTone\.quiet/);
+assert.match(sectionOf('taskRow','calendarLunarLine'),/task\.completedAt \? NativeTone\.subduedSurface : NativeTone\.surface/);
+assert.match(sectionOf('calendar','rememberOffset'),/this\.calendarWeek = false/);
+assert.match(sectionOf('calendar','rememberOffset'),/this\.calendarWeek = true/);
+assert.match(sectionOf('browseHeader','railLabel'),/backgroundColor\(NativeTone\.summaryStart\)/);
+assert.match(sectionOf('settings','account'),/账号与同步[\s\S]*数据管理[\s\S]*应用与版本/);
+assert.match(sectionOf('navigation','headerTitle'),/this\.changePage\(label\)/);
+for(const fg of [NativeTone.ink,NativeTone.secondary,NativeTone.accent]) assert(contrast(fg,NativeTone.subduedSurface)>=4.5);
+assert(contrast(NativeTone.surface,NativeTone.accent)>=4.5);
+console.log('PASS: coherent main surfaces and settings grouping; navigation and calendar switches retained.');

@@ -68,13 +68,13 @@ export struct TodoDrawer {
     Scroll() {
       Column({ space: 6 }) {
         Row({ space: 6 }) {
-          Text('待办单').fontSize(22).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
+          Text('待办单').fontSize(24).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
           Button({ type: ButtonType.Circle }) {
             Image(nativeIconResource('close', NativeTone.ink)).width(24).height(24)
               .objectFit(ImageFit.Contain).accessibilityLevel('no')
           }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
             .accessibilityText('关闭待办单').onClick(() => this.onClose())
-        }.width('100%').margin({ bottom: 14 })
+        }.width('100%').padding(8).borderRadius(14).backgroundColor(NativeTone.selected).margin({ bottom: 10 })
         this.category('全部', '≡', this.allCount)
         this.category('今天', '◷', this.todayCount)
         this.category('逾期', '!', this.overdueCount)
@@ -86,7 +86,7 @@ export struct TodoDrawer {
           .onClick(() => { this.onJournal(); })
         if (this.listSupport) {
           Row() {
-            Text('自定义清单').fontSize(15).fontColor(NativeTone.secondary).layoutWeight(1)
+            Text('自定义清单').fontSize(14).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent).layoutWeight(1)
             Button('＋ 新建', { type: ButtonType.Normal }).height(34).fontSize(12)
               .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)
               .onClick(() => { this.begin('', ''); })
@@ -131,7 +131,7 @@ export struct TodoDrawer {
           }
         }
         if (this.tagsSupport && this.tagRows.length > 0) {
-          Text('标签').fontSize(15).fontColor(NativeTone.secondary).width('100%').margin({ top: 14 })
+          Text('标签').fontSize(14).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent).width('100%').margin({ top: 14 })
           ForEach(this.tagRows, (tag: TagSummary) => {
             this.category(tag.name, '#', tag.pending, 'tag:' + tag.name)
           }, (tag: TagSummary) => tag.name.toLowerCase())
