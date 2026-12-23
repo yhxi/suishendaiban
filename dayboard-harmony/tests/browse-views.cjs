@@ -115,7 +115,22 @@ const groupedAfter=groupedView.browse(reused,'',today);
 assert.strictEqual(groupedBefore.find(day=>day.key==='2026-12-14'),groupedAfter.find(day=>day.key==='2026-12-14'));
 assert.notStrictEqual(groupedBefore.find(day=>day.key===today),groupedAfter.find(day=>day.key===today));
 const todayView = new TaskViewCache();
-assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['c', 'a', 'd']);
+assert.deepEqual(todayView.list(tasks, '', '全部', '', today, '').slice(0, 3).map(x => x.id), ['d', 'c', 'a']);
+// Home default: importance > quick-reschedule eligibility > remaining > completed.
+const sortedHome=[
+  t('far','2026-12-19',0), t('normal-undated',null,0), t('near-boundary','2026-12-18',0),
+  t('overdue','2026-12-11',0), t('important-undated',null,1), t('urgent','2026-12-20',2),
+  t('done-important','2026-12-14',2,'2026-12-14T10:00:00')
+];
+const homeIds=()=>todayView.list(sortedHome,'','全部','',today,'').map(row=>row.id);
+assert.deepEqual(homeIds(),['urgent','important-undated','overdue','near-boundary','far','normal-undated','done-important']);
+assert.equal(canQuickReschedule(sortedHome[2],today),true);
+assert.equal(canQuickReschedule(sortedHome[0],today),false);
+sortedHome[0].priority=2;todayView.invalidateTasks();
+assert.deepEqual(homeIds(),['far','urgent','important-undated','overdue','near-boundary','normal-undated','done-important']);
+// Explicit search keeps earlier due-first order, and dates stay grouped chronologically.
+assert.deepEqual(todayView.list(tasks,'','全部','a',today,'').map(row=>row.id),['a']);
+assert.deepEqual(todayView.browse(sortedHome,'',today).map(day=>day.key),['2026-12-11','2026-12-14',today,'2026-12-18','2026-12-19','2026-12-20','~']);
 assert.deepEqual(todayView.list(tasks, today, '全部', '', today, '').map(x => x.id), ['a', 'b']);
 console.log('Browse, completed search, uncategorized and quick reschedule passed.');
 const { performance } = require('node:perf_hooks');

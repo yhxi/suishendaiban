@@ -8,7 +8,7 @@ function load(name) {
   const src = fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages',name+'.ets'),'utf8');
   const output = ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2021}}).outputText;
   const exports={};
-  new Function('require','exports',output)(id=>modules[id],exports);
+  new Function('require','exports','$r',output)(id=>modules[id],exports,id=>id);
   modules['./'+name]=exports;
   return exports;
 }
@@ -49,7 +49,7 @@ assert.match(indexSource, /\.layoutWeight\(1\)\.constraintSize\(\{ minHeight: 0 
 console.log('PASS: keyboard viewport resizing and bottom composer/navigation layout contract.');
 
 // Native surface roles and icons: no asset decode; all navigation labels remain reachable.
-const { NativeTone, nativeIcon } = load('NativeStyle');
+const { NativeTone, nativeIcon, nativeIconResource } = load('NativeStyle');
 const icons=['list','calendar','browse','menu','settings','back','next','search','close'];
 assert.equal(new Set(icons.map(nativeIcon)).size,icons.length);
 for(const name of icons) assert.match(nativeIcon(name),/^M /);
@@ -84,3 +84,14 @@ countCache.invalidateTasks();
 assert.equal(countCache.count(counted,dueDate),0);
 assert.equal(countCache.completedOn(counted,completeDate),2);
 console.log('PASS: native icon/navigation, IME safe layout, bounded swiper cache, semantic contrast, single-pass summary and mutation invalidation.');
+
+// Packaged PNGs use explicit vp boxes, not device-specific Path coordinates.
+for(const icon of icons){for(const tint of [NativeTone.ink,NativeTone.accent,NativeTone.secondary]){
+  const id=nativeIconResource(icon,tint); assert.match(id,/^app\.media\.nav_/);
+  const data=fs.readFileSync(path.join(__dirname,'../entry/src/main/resources/base/media',id.replace('app.media.','')+'.png'));
+  assert.equal(data.readUInt32BE(16),96); assert.equal(data.readUInt32BE(20),96);
+}}
+assert.match(indexSource,/Image\(nativeIconResource\(name, tint\)\)[\s\S]*?objectFit\(ImageFit\.Contain\)/);
+assert.doesNotMatch(indexSource,/Path\(\{ width: 24, height: 24, commands: nativeIcon/);
+assert.match(indexSource,/今日到期已完成[\s\S]*?count\(this\.tasks, this\.today, true\)/);
+console.log('PASS: density-safe packaged icons and consistent today-due progress label.');

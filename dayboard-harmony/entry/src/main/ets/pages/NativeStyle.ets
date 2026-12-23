@@ -24,3 +24,19 @@ export function nativeIcon(name: string): string {
     default: return 'M 5 12 H 19 M 12 5 V 19';
   }
 }
+
+// Density-aware native images; avoid Path coordinates interpreted as pixels on phone.
+export function nativeIconResource(name: string, tint: string): Resource {
+  switch (name) {
+    case 'list': return tint === NativeTone.accent ? $r('app.media.nav_list_accent') : $r('app.media.nav_list_secondary');
+    case 'calendar': return tint === NativeTone.accent ? $r('app.media.nav_calendar_accent') : $r('app.media.nav_calendar_secondary');
+    case 'browse': return tint === NativeTone.accent ? $r('app.media.nav_browse_accent') : $r('app.media.nav_browse_secondary');
+    case 'menu': return $r('app.media.nav_menu_ink');
+    case 'settings': return $r('app.media.nav_settings_ink');
+    case 'back': return $r('app.media.nav_back_ink');
+    case 'next': return tint === NativeTone.accent ? $r('app.media.nav_next_accent') : $r('app.media.nav_next_secondary');
+    case 'search': return $r('app.media.nav_search_secondary');
+    case 'close': return $r('app.media.nav_close_ink');
+    default: return $r('app.media.nav_next_secondary');
+  }
+}

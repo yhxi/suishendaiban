@@ -1,6 +1,6 @@
 import { Todo, TodoList } from '../sync/Cloud';
 import { TagSummary } from './TaskViews';
-import { NativeTone, nativeIcon } from './NativeStyle';
+import { NativeTone, nativeIconResource } from './NativeStyle';
 
 @Component
 export struct TodoDrawer {
@@ -70,8 +70,8 @@ export struct TodoDrawer {
         Row({ space: 6 }) {
           Text('待办单').fontSize(22).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
           Button({ type: ButtonType.Circle }) {
-            Path({ width: 24, height: 24, commands: nativeIcon('close') }).stroke(NativeTone.ink)
-              .strokeWidth(1.75).strokeLineCap(LineCapStyle.Round).fill(Color.Transparent).accessibilityLevel('no')
+            Image(nativeIconResource('close', NativeTone.ink)).width(24).height(24)
+              .objectFit(ImageFit.Contain).accessibilityLevel('no')
           }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
             .accessibilityText('关闭待办单').onClick(() => this.onClose())
         }.width('100%').margin({ bottom: 14 })

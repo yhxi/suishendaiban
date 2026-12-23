@@ -17,7 +17,7 @@ import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
 import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
-import { NativeTone, nativeIcon } from './NativeStyle';
+import { NativeTone, nativeIconResource } from './NativeStyle';
 import { TaskRowsSource } from './TaskRowsSource';
 import { AgendaRow, AgendaRowsSource, dayAgenda } from './DayAgenda';
 import { SmartTaskPanel } from './SmartTaskPanel';
@@ -1334,9 +1334,10 @@ struct Index {
 
   @Builder
   private lineIcon(name: string, tint: string) {
-    Path({ width: 24, height: 24, commands: nativeIcon(name) })
-      .stroke(tint).strokeWidth(1.75).strokeLineCap(LineCapStyle.Round).strokeLineJoin(LineJoinStyle.Round)
-      .fill(Color.Transparent).accessibilityLevel('no')
+    Image(nativeIconResource(name, tint))
+      .width(name === 'next' ? 16 : name === 'search' ? 20 : 24)
+      .height(name === 'next' ? 16 : name === 'search' ? 20 : 24)
+      .objectFit(ImageFit.Contain).accessibilityLevel('no')
   }
 
   @Builder
@@ -1418,7 +1419,7 @@ struct Index {
   }
 
   private completedToday(): number {
-    return this.viewCache.completedOn(this.tasks, this.today);
+    return this.viewCache.count(this.tasks, this.today, true) - this.viewCache.count(this.tasks, this.today);
   }
 
   private todayPercent(): number {
@@ -1537,7 +1538,7 @@ struct Index {
         .width('100%').color(NativeTone.accent).backgroundColor(NativeTone.quiet).style({ strokeWidth: 4 })
         .accessibilityText('今日到期任务完成率 ' + this.todayPercent().toString() + '%')
       Row() {
-        Text('今日已完成 ' + this.completedToday().toString() + ' 项').fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
+        Text('今日到期已完成 ' + this.completedToday().toString() + '/' + this.viewCache.count(this.tasks, this.today, true).toString()).fontSize(12).fontColor(NativeTone.secondary).layoutWeight(1)
         Text('查看今日').fontSize(12).fontColor(NativeTone.accent)
         this.lineIcon('next', NativeTone.accent)
       }.width('100%')
@@ -2056,7 +2057,7 @@ struct Index {
           }, (task: Todo) => this.taskRowKey(task))
         }
 
-      }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
+      }.width('100%').height('100%').scrollBar(BarState.Off).contentEndOffset(64)
         .onAppear(() => { this.restoreOffset(scroller, section); })
         .onScrollStop(() => { this.rememberOffset(scroller, section); })
     }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
@@ -2293,7 +2294,7 @@ struct Index {
             }.borderRadius(14).backgroundColor(NativeTone.surface)
               .divider({ strokeWidth: 1, color: '#E5EBE6', startMargin: 12, endMargin: 12 })
           }).key((day: BrowseDay) => day.key)
-        }.width('100%').height('100%').scrollBar(BarState.Auto).contentEndOffset(64)
+        }.width('100%').height('100%').scrollBar(BarState.Off).contentEndOffset(64)
           .onAppear(() => { this.restoreOffset(this.timelineScroller, '浏览'); })
           .onScrollStop(() => { this.rememberOffset(this.timelineScroller, '浏览'); })
       }.width('100%').layoutWeight(1).onRefreshing(() => { this.refresh(true); })
@@ -3268,8 +3269,8 @@ struct Index {
               this.page === label ? NativeTone.accent : NativeTone.secondary)
             Text(label).fontSize(12).fontWeight(this.page === label ? FontWeight.Medium : FontWeight.Regular)
               .fontColor(this.page === label ? NativeTone.accent : NativeTone.secondary)
-          }.width('100%').justifyContent(FlexAlign.Center)
-        }.layoutWeight(1).height(44).borderRadius(13).padding(0)
+          }.width('100%').height('100%').alignItems(HorizontalAlign.Center).justifyContent(FlexAlign.Center)
+        }.layoutWeight(1).height(48).borderRadius(13).padding(0)
           .backgroundColor(this.page === label ? NativeTone.selected : Color.Transparent)
           .accessibilityText(label + (this.page === label ? '，当前页面' : ''))
           .onClick(() => { this.changePage(label); })

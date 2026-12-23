@@ -304,13 +304,22 @@ export class TaskViewCache {
   list(tasks: Todo[], day: string, filter: string, query: string, today: string, listId: string): Todo[] {
     const key = JSON.stringify([day, filter, query, today, listId]);
     if (this.listSource !== tasks || this.listKey !== key) {
+      const defaultOrder = !day && filter === '全部' && !query.trim();
+      const quickDeadline = defaultOrder ? dateKey(dateAfterDays(today, QUICK_RESCHEDULE_DAYS)) : '';
       this.rows = (day ? tasks.filter((task: Todo) => task.dueDate === day) :
         matchingTasks(query.trim() || !listId ? tasks : tasks.filter((task: Todo) => task.listId === listId),
           query.trim() ? '全部' : filter, query, today)).sort((first: Todo, second: Todo) => {
             if (!day && !first.completedAt && !second.completedAt) {
-              const firstDue = first.dueDate && first.dueDate <= today ? 0 : 1;
-              const secondDue = second.dueDate && second.dueDate <= today ? 0 : 1;
-              if (firstDue !== secondDue) { return firstDue - secondDue; }
+              if (defaultOrder) {
+                // Keep urgent and important tasks ahead of normal ones, even without a date.
+                const firstGroup = first.priority > 0 ? 0 : first.dueDate && first.dueDate <= quickDeadline ? 1 : 2;
+                const secondGroup = second.priority > 0 ? 0 : second.dueDate && second.dueDate <= quickDeadline ? 1 : 2;
+                if (firstGroup !== secondGroup) { return firstGroup - secondGroup; }
+              } else {
+                const firstDue = first.dueDate && first.dueDate <= today ? 0 : 1;
+                const secondDue = second.dueDate && second.dueDate <= today ? 0 : 1;
+                if (firstDue !== secondDue) { return firstDue - secondDue; }
+              }
             }
             return displayOrder(first, second);
           });
