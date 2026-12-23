@@ -1,19 +1,38 @@
 // Shared semantic surface roles for the native ArkUI screens.
 export class NativeTone {
-  static readonly surface: string = '#FFFFFF';
-  static readonly background: string = '#EFF4F0';
-  static readonly ink: string = '#172E27';
-  static readonly secondary: string = '#52675C';
-  static readonly accent: string = '#21614E';
-  static readonly selected: string = '#D5E8DD';
-  static readonly quiet: string = '#E6EFE8';
-  static readonly border: string = '#DCE7DF';
-  static readonly subduedSurface: string = '#F6F9F6';
-  static readonly summaryStart: string = '#E3F0E5';
-  static readonly summaryEnd: string = '#CAE3D6';
-  static readonly summarySecondary: string = '#365447';
-  static readonly summaryTrack: string = '#AFCDBD';
-  static readonly summaryDivider: string = '#ADCABA';
+  static readonly surface: Resource = $r('app.color.tone_surface');
+  static readonly background: Resource = $r('app.color.tone_background');
+  static readonly ink: Resource = $r('app.color.tone_ink');
+  static readonly secondary: Resource = $r('app.color.tone_secondary');
+  static readonly accent: Resource = $r('app.color.tone_accent');
+  static readonly selected: Resource = $r('app.color.tone_selected');
+  static readonly quiet: Resource = $r('app.color.tone_quiet');
+  static readonly border: Resource = $r('app.color.tone_border');
+  static readonly subduedSurface: Resource = $r('app.color.tone_subdued_surface');
+  static readonly summaryStart: Resource = $r('app.color.tone_summary_start');
+  static readonly summaryEnd: Resource = $r('app.color.tone_summary_end');
+  static readonly summarySecondary: Resource = $r('app.color.tone_summary_secondary');
+  static readonly summaryTrack: Resource = $r('app.color.tone_summary_track');
+  static readonly summaryDivider: Resource = $r('app.color.tone_summary_divider');
+  static readonly danger: Resource = $r('app.color.tone_danger');
+  static readonly dangerSolid: Resource = $r('app.color.tone_danger_solid');
+  static readonly dangerFill: Resource = $r('app.color.tone_danger_fill');
+  static readonly warning: Resource = $r('app.color.tone_warning');
+  static readonly warningFill: Resource = $r('app.color.tone_warning_fill');
+  static readonly holidayInk: Resource = $r('app.color.tone_holiday_ink');
+  static readonly holidayFill: Resource = $r('app.color.tone_holiday_fill');
+  static readonly holidayWorkInk: Resource = $r('app.color.tone_holiday_work_ink');
+  static readonly holidayWorkFill: Resource = $r('app.color.tone_holiday_work_fill');
+  static readonly calendarInk: Resource = $r('app.color.tone_calendar_ink');
+  static readonly calendarFill: Resource = $r('app.color.tone_calendar_fill');
+  static readonly calendarSelectedTask: Resource = $r('app.color.tone_calendar_selected_task');
+  static readonly calendarSelectedEvent: Resource = $r('app.color.tone_calendar_selected_event');
+  static readonly calendarSolid: Resource = $r('app.color.tone_calendar_solid');
+  static readonly muted: Resource = $r('app.color.tone_muted');
+  static readonly overlay: Resource = $r('app.color.tone_overlay');
+  static readonly action: Resource = $r('app.color.tone_action');
+  static readonly onAction: Resource = $r('app.color.tone_on_action');
+  static readonly inverseSecondary: Resource = $r('app.color.tone_inverse_secondary');
 }
 
 export function nativeIcon(name: string): string {
@@ -32,7 +51,7 @@ export function nativeIcon(name: string): string {
 }
 
 // Density-aware native images; avoid Path coordinates interpreted as pixels on phone.
-export function nativeIconResource(name: string, tint: string): Resource {
+export function nativeIconResource(name: string, tint: ResourceColor): Resource {
   switch (name) {
     case 'list': return tint === NativeTone.accent ? $r('app.media.nav_list_accent') : $r('app.media.nav_list_secondary');
     case 'calendar': return tint === NativeTone.accent ? $r('app.media.nav_calendar_accent') : $r('app.media.nav_calendar_secondary');

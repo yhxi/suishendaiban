@@ -43,10 +43,65 @@ export class AgendaRowsSource implements IDataSource {
   unregisterDataChangeListener(listener: DataChangeListener): void {
     this.listeners = this.listeners.filter((item: DataChangeListener) => item !== listener);
   }
+  private sameRows(left: AgendaRow[], right: AgendaRow[]): boolean {
+    return left.length === right.length && left.every((row: AgendaRow, index: number) =>
+      row.id === right[index].id && row.key === right[index].key);
+  }
+
+  private moveOne(previous: AgendaRow[], next: AgendaRow[], from: number, to: number): boolean {
+    if (from < 0 || to < 0) { return false; }
+    const oldRow = previous[from];
+    const newRow = next[to];
+    const sameId = oldRow.id === newRow.id;
+    // Week agenda uses date in its identity; a task rescheduled to another
+    // day retains the underlying task ID, but its agenda key changes.
+    if (!sameId && (!oldRow.task || !newRow.task || oldRow.task.id !== newRow.task.id)) { return false; }
+    if (sameId && from === to) { return false; }
+    const before = previous.slice(0, from).concat(previous.slice(from + 1));
+    const after = next.slice(0, to).concat(next.slice(to + 1));
+    if (!this.sameRows(before, after)) { return false; }
+    if (sameId && oldRow.key === newRow.key) {
+      this.rows = next;
+      this.listeners.forEach((listener: DataChangeListener) => { listener.onDataMove(from, to); });
+    } else {
+      this.rows = before;
+      this.listeners.forEach((listener: DataChangeListener) => { listener.onDataDelete(from); });
+      this.rows = next;
+      this.listeners.forEach((listener: DataChangeListener) => { listener.onDataAdd(to); });
+    }
+    return true;
+  }
+
   replace(next: AgendaRow[], force: boolean = false): void {
     const previous = this.rows;
+    if (!force && this.sameRows(previous, next)) { return; }
     const sameOrder = previous.length === next.length &&
       previous.every((row: AgendaRow, index: number) => row.id === next[index].id);
+    if (!force && Math.abs(previous.length - next.length) === 1) {
+      const longer = next.length > previous.length ? next : previous;
+      const shorter = next.length > previous.length ? previous : next;
+      const at = shorter.findIndex((row: AgendaRow, index: number) => row.id !== longer[index].id);
+      const index = at < 0 ? shorter.length : at;
+      if (this.sameRows(shorter, longer.slice(0, index).concat(longer.slice(index + 1)))) {
+        this.rows = next;
+        this.listeners.forEach((listener: DataChangeListener) => {
+          if (next.length > previous.length) { listener.onDataAdd(index); }
+          else { listener.onDataDelete(index); }
+        });
+        return;
+      }
+    }
+    if (!force && !sameOrder && previous.length === next.length && previous.length > 0) {
+      const at = previous.findIndex((row: AgendaRow, index: number) => row.id !== next[index].id);
+      const from = previous.findIndex((row: AgendaRow) => row.id === next[at].id);
+      const to = next.findIndex((row: AgendaRow) => row.id === previous[at].id);
+      if (this.moveOne(previous, next, from, at) || this.moveOne(previous, next, at, to)) { return; }
+      const oldIds = new Set<string>(previous.map((row: AgendaRow) => row.id));
+      const newIds = new Set<string>(next.map((row: AgendaRow) => row.id));
+      const removed = previous.findIndex((row: AgendaRow) => !newIds.has(row.id));
+      const added = next.findIndex((row: AgendaRow) => !oldIds.has(row.id));
+      if (this.moveOne(previous, next, removed, added)) { return; }
+    }
     this.rows = next;
     if (force || !sameOrder) {
       this.listeners.forEach((listener: DataChangeListener) => { listener.onDataReloaded(); });

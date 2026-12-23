@@ -3,12 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require(path.resolve(process.argv[2]));
+const colors=(mode)=>Object.fromEntries(JSON.parse(fs.readFileSync(path.join(__dirname,'../entry/src/main/resources',mode,'element/color.json'),'utf8')).color.map(row=>['app.color.'+row.name,row.value]));
+const baseColors=colors('base');
 const modules = {'@kit.ArkTS':{util:{TextDecoder:{create:label=>({decodeToString:bytes=>new TextDecoder(label).decode(bytes)})}}}};
 function load(name) {
   const src = fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages',name+'.ets'),'utf8');
   const output = ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2021}}).outputText;
   const exports={};
-  new Function('require','exports','$r',output)(id=>modules[id],exports,id=>id);
+  new Function('require','exports','$r',output)(id=>modules[id],exports,id=>baseColors[id]??id);
   modules['./'+name]=exports;
   return exports;
 }
@@ -115,7 +117,7 @@ assert(contrast(NativeTone.accent,NativeTone.summaryTrack)>=3);
 console.log('PASS: tinted header gradient, separator and ring contrast.');
 
 const sectionOf=(at,end)=>indexSource.slice(indexSource.indexOf('private '+at+'('),indexSource.indexOf('private '+end+'('));
-assert.match(sectionOf('filters','copyTask'),/this\.filter === label \? NativeTone\.accent : NativeTone\.quiet/);
+assert.match(sectionOf('filters','copyTask'),/this\.filter === label \? NativeTone\.action : NativeTone\.quiet/);
 assert.match(sectionOf('taskRow','calendarLunarLine'),/task\.completedAt \? NativeTone\.subduedSurface : NativeTone\.surface/);
 assert.match(sectionOf('calendar','rememberOffset'),/this\.calendarWeek = false/);
 assert.match(sectionOf('calendar','rememberOffset'),/this\.calendarWeek = true/);
@@ -123,5 +125,5 @@ assert.match(sectionOf('browseHeader','railLabel'),/backgroundColor\(NativeTone\
 assert.match(sectionOf('settings','account'),/账号与同步[\s\S]*数据管理[\s\S]*应用与版本/);
 assert.match(sectionOf('navigation','headerTitle'),/this\.changePage\(label\)/);
 for(const fg of [NativeTone.ink,NativeTone.secondary,NativeTone.accent]) assert(contrast(fg,NativeTone.subduedSurface)>=4.5);
-assert(contrast(NativeTone.surface,NativeTone.accent)>=4.5);
+assert(contrast(NativeTone.onAction,NativeTone.action)>=4.5);
 console.log('PASS: coherent main surfaces and settings grouping; navigation and calendar switches retained.');

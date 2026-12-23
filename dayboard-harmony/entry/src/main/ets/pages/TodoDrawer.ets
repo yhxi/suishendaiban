@@ -31,14 +31,14 @@ export struct TodoDrawer {
   private category(label: string, symbol: string, count: number, key: string = label) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
-        Text(symbol).fontSize(18).fontColor(this.selected === key ? '#22614E' : NativeTone.secondary)
+        Text(symbol).fontSize(18).fontColor(this.selected === key ? NativeTone.accent : NativeTone.secondary)
           .width(24).textAlign(TextAlign.Center)
         Text(label).fontSize(16).fontColor(NativeTone.ink)
           .fontWeight(this.selected === key ? FontWeight.Medium : FontWeight.Regular)
           .layoutWeight(1)
-        Text(count.toString()).fontSize(13).fontColor('#365549')
+        Text(count.toString()).fontSize(13).fontColor(NativeTone.ink)
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(20).backgroundColor(this.selected === key ? '#F7FAF3' : NativeTone.quiet)
+          .borderRadius(20).backgroundColor(this.selected === key ? NativeTone.subduedSurface : NativeTone.quiet)
       }.width('100%').padding({ left: 11, right: 11, top: 9, bottom: 9 })
     }.width('100%').constraintSize({ minHeight: 52 })
       .borderRadius(14).backgroundColor(this.selected === key ? NativeTone.selected : Color.Transparent)
@@ -107,7 +107,7 @@ export struct TodoDrawer {
           if (this.editing) {
             Column({ space: 7 }) {
               if (this.deleting) {
-                Text('删除清单？待办会移到「未分类」，不会删除。').fontSize(13).fontColor('#9A3C2A')
+                Text('删除清单？待办会移到「未分类」，不会删除。').fontSize(13).fontColor(NativeTone.danger)
               } else {
                 TextInput({ placeholder: '清单名称', text: this.draft }).maxLength(40).height(38)
                   .enabled(!this.busy).onChange((value: string) => { this.draft = value; })
@@ -115,18 +115,18 @@ export struct TodoDrawer {
               }
               Row({ space: 4 }) {
                 Button(this.deleting ? '确认删除' : '保存', { type: ButtonType.Normal }).height(34).fontSize(11)
-                  .backgroundColor(this.deleting ? '#A23F32' : NativeTone.accent).enabled(!this.busy)
+                  .backgroundColor(this.deleting ? NativeTone.dangerSolid : NativeTone.action).fontColor(NativeTone.onAction).enabled(!this.busy)
                   .onClick(() => { this.commit(); })
                 if (this.draftId && !this.deleting) {
                   Button('删除', { type: ButtonType.Normal }).height(34).fontSize(11)
-                    .backgroundColor(NativeTone.quiet).fontColor('#9A3C2A').enabled(!this.busy)
+                    .backgroundColor(NativeTone.quiet).fontColor(NativeTone.danger).enabled(!this.busy)
                     .onClick(() => { this.deleting = true; })
                 }
                 Button('取消', { type: ButtonType.Normal }).height(34).fontSize(11)
                   .backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent).enabled(!this.busy)
                   .onClick(() => { this.editing = false; this.deleting = false; })
               }.width('100%')
-              if (this.error) { Text(this.error).fontSize(12).fontColor('#9A3C2A').width('100%') }
+              if (this.error) { Text(this.error).fontSize(12).fontColor(NativeTone.danger).width('100%') }
             }.width('100%').padding(8).backgroundColor(NativeTone.surface).borderRadius(10)
           }
         }

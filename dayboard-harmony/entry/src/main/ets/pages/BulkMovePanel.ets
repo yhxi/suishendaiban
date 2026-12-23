@@ -1,3 +1,4 @@
+import { NativeTone } from './NativeStyle';
 import { Todo, TodoList } from '../sync/Cloud';
 
 @Component
@@ -36,56 +37,56 @@ export struct BulkMovePanel {
   build() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Text('批量加入').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+        Text('批量加入').fontSize(27).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
         Button('取消', { type: ButtonType.Normal }).height(38).borderRadius(9)
-          .backgroundColor('#EAF1E9').fontColor('#21614E').onClick(() => { this.onClose(); });
+          .backgroundColor(NativeTone.quiet).fontColor(NativeTone.accent).onClick(() => { this.onClose(); });
       }.width('100%')
       Row({ space: 8 }) {
         Text('移入「' + this.name(this.destination) + '」').fontSize(15).fontWeight(FontWeight.Medium)
-          .fontColor('#17392D').layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text('已选 ' + this.selected.length.toString() + ' 项').fontSize(13).fontColor('#526F60')
+          .fontColor(NativeTone.ink).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text('已选 ' + this.selected.length.toString() + ' 项').fontSize(13).fontColor(NativeTone.secondary)
       }.width('100%')
       TextInput({ text: this.query, placeholder: '搜索待办标题' }).height(40).borderRadius(10)
-        .backgroundColor('#FFFFFF').onChange((value: string) => { this.query = value; });
+        .backgroundColor(NativeTone.surface).onChange((value: string) => { this.query = value; });
       Row({ space: 6 }) {
         Button('全部', { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(8)
-          .backgroundColor(this.onlyUncategorized ? '#EAF1E9' : '#21614E')
-          .fontColor(this.onlyUncategorized ? '#21614E' : '#FFFFFF').onClick(() => { this.onlyUncategorized = false; });
+          .backgroundColor(this.onlyUncategorized ? NativeTone.quiet : NativeTone.action)
+          .fontColor(this.onlyUncategorized ? NativeTone.accent : NativeTone.onAction).onClick(() => { this.onlyUncategorized = false; });
         Button('未分类', { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(8)
-          .backgroundColor(this.onlyUncategorized ? '#21614E' : '#EAF1E9')
-          .fontColor(this.onlyUncategorized ? '#FFFFFF' : '#21614E').onClick(() => { this.onlyUncategorized = true; });
+          .backgroundColor(this.onlyUncategorized ? NativeTone.action : NativeTone.quiet)
+          .fontColor(this.onlyUncategorized ? NativeTone.onAction : NativeTone.accent).onClick(() => { this.onlyUncategorized = true; });
         Blank().layoutWeight(1)
         Button('全选当前结果', { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(8)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').enabled(this.candidates().length > 0)
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(this.candidates().length > 0)
           .onClick(() => { this.selectVisible(); });
       }.width('100%')
       List({ space: 6 }) {
         if (!this.candidates().length) {
           ListItem() {
-            Text(this.query.trim() ? '没有找到匹配的待办' : '没有可移入的待办').fontSize(14).fontColor('#526F60')
-              .padding(14).width('100%').borderRadius(10).backgroundColor('#FFFFFF')
+            Text(this.query.trim() ? '没有找到匹配的待办' : '没有可移入的待办').fontSize(14).fontColor(NativeTone.secondary)
+              .padding(14).width('100%').borderRadius(10).backgroundColor(NativeTone.surface)
           }
         } else {
           Repeat<Todo>(this.candidates()).each((entry: RepeatItem<Todo>) => {
             ListItem() {
               Row({ space: 10 }) {
-                Checkbox({ name: entry.item.id }).select(this.selected.includes(entry.item.id)).selectedColor('#21614E')
+                Checkbox({ name: entry.item.id }).select(this.selected.includes(entry.item.id)).selectedColor(NativeTone.action)
                   .width(22).height(22).accessibilityText('选择 ' + entry.item.title)
                   .onChange((checked: boolean) => { if (checked !== this.selected.includes(entry.item.id)) { this.toggle(entry.item.id); } });
                 Column({ space: 4 }) {
-                  Text(entry.item.title).fontSize(15).fontColor('#17392D').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(entry.item.title).fontSize(15).fontColor(NativeTone.ink).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                   Text(this.name(entry.item.listId) + (entry.item.completedAt ? ' · 已完成' : ''))
-                    .fontSize(12).fontColor('#526F60').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .fontSize(12).fontColor(NativeTone.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start).onClick(() => { this.toggle(entry.item.id); })
               }.width('100%').padding(10).borderRadius(10)
-                .backgroundColor(this.selected.includes(entry.item.id) ? '#E5EFE6' : '#FFFFFF')
+                .backgroundColor(this.selected.includes(entry.item.id) ? NativeTone.selected : NativeTone.surface)
             }
           }).key((task: Todo) => task.id).virtualScroll()
         }
       }.width('100%').layoutWeight(1)
-      if (this.error) { Text(this.error).fontSize(13).fontColor('#8E4338').width('100%') }
+      if (this.error) { Text(this.error).fontSize(13).fontColor(NativeTone.danger).width('100%') }
       Button(this.selected.length ? '移入 ' + this.selected.length.toString() + ' 项' : '移入所选待办', { type: ButtonType.Normal })
-        .height(44).width('100%').borderRadius(10).backgroundColor('#21614E').enabled(this.selected.length > 0)
+        .height(44).width('100%').borderRadius(10).backgroundColor(NativeTone.action).fontColor(NativeTone.onAction).enabled(this.selected.length > 0)
         .onClick(() => {
           this.error = this.onMove(this.selected);
           if (this.error) {

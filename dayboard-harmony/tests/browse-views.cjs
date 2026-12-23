@@ -187,7 +187,7 @@ const dsExports={};
 new Function('require','exports',dsCode)(id=>id==='./TaskViews'?m.exports:{},dsExports);
 const {TaskRowsSource}=dsExports;
 const ds=new TaskRowsSource(), signals=[];
-ds.registerDataChangeListener({onDataReloaded:()=>signals.push('reload'),onDataChange:index=>signals.push(index),onDataAdd:index=>signals.push('add:'+index),onDataDelete:index=>signals.push('remove:'+index)});
+ds.registerDataChangeListener({onDataReloaded:()=>signals.push('reload'),onDataChange:index=>signals.push(index),onDataAdd:index=>signals.push('add:'+index),onDataDelete:index=>signals.push('remove:'+index),onDataMove:(from,to)=>signals.push('move:'+from+':'+to)});
 ds.replace(tasks);
 assert.deepEqual(signals,['reload']);
 signals.length=0;
@@ -199,3 +199,40 @@ signals.length=0; const inserted=tasks.slice().reverse(); inserted.splice(1,0,t(
 ds.replace(inserted); assert.deepEqual(signals,['add:1']); signals.length=0;
 ds.replace(tasks.slice().reverse()); assert.deepEqual(signals,['remove:1']);
 console.log('PASS: LazyForEach explicitly notified of changed date and reordering without switching views.');
+
+// A changed key needs a native remove/add, not a move of its old materialized node.
+// Check the source is updated before each notification, including last-row moves.
+const rowSource=new TaskRowsSource(), moveSignals=[];
+const ids=()=>Array.from({length:rowSource.totalCount()},(_,i)=>rowSource.getData(i).id);
+rowSource.registerDataChangeListener({
+  onDataReloaded:()=>moveSignals.push(['reload',ids()]),
+  onDataChange:index=>moveSignals.push(['change',index,ids()]),
+  onDataAdd:index=>moveSignals.push(['add',index,ids()]),
+  onDataDelete:index=>moveSignals.push(['delete',index,ids()]),
+  onDataMove:(from,to)=>moveSignals.push(['move',from,to,ids()])
+});
+const testRows=[t('a',today,0),t('b',today,0),t('c',today,0),t('d',today,0)];
+rowSource.replace(testRows);moveSignals.length=0;
+const moved={...testRows[3],priority:2,updatedAt:'2026-12-23T06:00:00Z'};
+rowSource.replace([moved,...testRows.slice(0,3)]);
+assert.deepEqual(moveSignals,[['delete',3,['a','b','c']],['add',0,['d','a','b','c']]]);
+assert.equal(rowSource.getData(0).priority,2);
+moveSignals.length=0;
+const rescheduled={...moved,dueDate:'2026-12-30'};
+rowSource.replace([testRows[0],testRows[1],testRows[2],rescheduled]);
+assert.deepEqual(moveSignals,[['delete',0,['a','b','c']],['add',3,['a','b','c','d']]]);
+assert.equal(rowSource.getData(3).dueDate,'2026-12-30');
+moveSignals.length=0;
+const adjacent={...testRows[1],priority:1};
+rowSource.replace([adjacent,testRows[0],testRows[2],rescheduled]);
+assert.deepEqual(moveSignals,[['delete',1,['a','c','d']],['add',0,['b','a','c','d']]]);
+moveSignals.length=0;
+rowSource.replace([testRows[0],testRows[2],rescheduled,adjacent]);
+assert.deepEqual(moveSignals,[['move',0,3,['a','c','d','b']]]);
+moveSignals.length=0;
+rowSource.replace([adjacent,rescheduled,testRows[2],testRows[0]]);
+assert.deepEqual(moveSignals,[['reload',['b','d','c','a']]]);
+moveSignals.length=0;
+rowSource.replace([adjacent,rescheduled,testRows[2],testRows[0]],true);
+assert.deepEqual(moveSignals,[['reload',['b','d','c','a']]]);
+console.log('PASS: single priority/date edits preserve unaffected rows, callbacks see current data, arbitrary reorders reload.');

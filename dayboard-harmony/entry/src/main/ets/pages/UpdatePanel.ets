@@ -1,3 +1,4 @@
+import { NativeTone } from './NativeStyle';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -134,50 +135,50 @@ export struct UpdatePanel {
   build() {
     Column({ space: 16 }) {
       Row() {
-        Text('版本更新').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+        Text('版本更新').fontSize(27).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(10)
-          .fontColor('#17604E').backgroundColor('#E8EEE7')
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
           .onClick(() => { this.onClose(); })
       }.width('100%')
       Column({ space: 12 }) {
         if (this.version) {
-          Text('当前版本 v' + this.version).fontSize(13).fontColor('#566D60').width('100%')
+          Text('当前版本 v' + this.version).fontSize(13).fontColor(NativeTone.secondary).width('100%')
         }
-        Text(this.status).fontSize(17).fontWeight(FontWeight.Medium).fontColor('#17392D').width('100%')
+        Text(this.status).fontSize(17).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).width('100%')
         if (this.downloading || this.downloaded) {
           Row({ space: 12 }) {
             Progress({ value: this.percent, total: 100, type: ProgressType.Linear }).layoutWeight(1)
-              .color('#17604E').style({ strokeWidth: 6 })
-            Text(this.percent.toString() + '%').fontSize(13).fontColor('#566D60')
+              .color(NativeTone.accent).style({ strokeWidth: 6 })
+            Text(this.percent.toString() + '%').fontSize(13).fontColor(NativeTone.secondary)
           }.width('100%')
         }
         if (this.update) {
           Text('下载 → 签名 → 覆盖安装。请使用与当前安装一致的签名，并在系统提示中选择覆盖安装。')
-            .fontSize(13).fontColor('#566D60').width('100%')
+            .fontSize(13).fontColor(NativeTone.secondary).width('100%')
         }
         if (this.downloaded) {
           Text('点「打开」，选择 HoKit 等签名工具。也可以保存到文件后在签名工具中导入。').fontSize(13)
-            .fontColor('#566D60').width('100%')
+            .fontColor(NativeTone.secondary).width('100%')
           Row({ space: 8 }) {
-            Button('打开').layoutWeight(1).backgroundColor('#17604E')
+            Button('打开').layoutWeight(1).backgroundColor(NativeTone.action).fontColor(NativeTone.onAction)
               .enabled(!this.transferOpen).onClick(() => { this.transfer(true); })
-            Button('保存到文件').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+            Button('保存到文件').layoutWeight(1).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
               .enabled(!this.transferOpen).onClick(() => { this.transfer(false); })
           }.width('100%')
         } else if (this.downloading) {
-          Button('取消下载').width('100%').fontColor('#17604E').backgroundColor('#E8EEE7')
+          Button('取消下载').width('100%').fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .onClick(() => { this.cancelDownload(); })
         } else if (this.update) {
           Row({ space: 8 }) {
-            Button('下载安装包').layoutWeight(1).backgroundColor('#17604E').onClick(() => { this.download(); })
-            Button('用浏览器下载').layoutWeight(1).fontColor('#17604E').backgroundColor('#E8EEE7')
+            Button('下载安装包').layoutWeight(1).backgroundColor(NativeTone.action).fontColor(NativeTone.onAction).onClick(() => { this.download(); })
+            Button('用浏览器下载').layoutWeight(1).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
               .onClick(() => { this.openBrowser(); })
           }.width('100%')
         } else if (!this.checking) {
-          Button('重新检查').width('100%').fontColor('#17604E').backgroundColor('#E8EEE7')
+          Button('重新检查').width('100%').fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .onClick(() => { this.check(); })
         }
-      }.width('100%').padding(16).backgroundColor('#FFFFFF').borderRadius(15)
+      }.width('100%').padding(16).backgroundColor(NativeTone.surface).borderRadius(15)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

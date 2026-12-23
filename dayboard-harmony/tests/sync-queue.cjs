@@ -34,6 +34,7 @@ const { CloudHttpError, LOGIN_REQUIRED } = compile('Cloud');
 const { TaskStore } = compile('TaskStore');
 const { SyncEngine } = compile('SyncEngine');
 const { describeSyncProblem } = compile('../pages/MobileUx');
+const { SyncCadence } = compile('../pages/SyncCadence');
 const account = '00000000-0000-0000-0000-000000000001';
 const row = (id, title) => ({
   id, title, dueDate: null, notes: '', priority: 0, createdAt: '2026-01-01T00:00:00Z', updatedAt: '', completedAt: null
@@ -58,6 +59,7 @@ async function checkOfflineNotice() {
   let failure = new Error('offline');
   let pulls = 0;
   Object.assign(index, {
+    syncCadence: new SyncCadence(),
     cloud: { tasks: async () => { pulls++; if (failure) throw failure; return state; }, seen: async () => state },
     store: { next: () => undefined, waitForLocalWrite: async () => {}, accept: () => {}, revision: 2 },
     display: () => {}, syncState: state, uploadError: '', consecutiveSyncFailures: 0
@@ -119,6 +121,7 @@ async function checkLocalEditOrder() {
     seen: async () => ({ revision, harmony: { revision }, windows: { revision } })
   };
   Object.assign(index, {
+    syncCadence: new SyncCadence(),
     store: localStore, localChangePreviews: [], afterLocalFrame: () => frame, updateWidget() {}, reconcileReminders() {},
     refresh: () => { upload = SyncEngine.run(api, localStore, () => true, () => {
       assert.equal(localStore.visible()[0].dueDate, '2026-12-23');

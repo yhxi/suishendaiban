@@ -1,3 +1,4 @@
+import { NativeTone } from './NativeStyle';
 import { dateKey, fromDateKey } from './TaskViews';
 import { organizeTaskDrafts, SmartDraftDefaults, SmartTaskDraft, usableReminder } from './SmartTaskDrafts';
 
@@ -34,15 +35,15 @@ struct SmartDraftCard {
           .layoutWeight(1).maxLength(160).accessibilityText('待办标题')
           .onChange((value: string) => { this.draft.title = value; })
         Button('移除', { type: ButtonType.Normal }).height(34).fontSize(13)
-          .fontColor('#526F60').backgroundColor('#F2F5EF').onClick(() => { this.onRemove(); })
+          .fontColor(NativeTone.secondary).backgroundColor(NativeTone.subduedSurface).onClick(() => { this.onRemove(); })
       }.width('100%')
       Row({ space: 6 }) {
         Button(this.draft.dueDate ?? '选择到期日', { type: ButtonType.Normal }).height(34).fontSize(13)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').accessibilityText('到期日 ' + (this.draft.dueDate ?? '未设置'))
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).accessibilityText('到期日 ' + (this.draft.dueDate ?? '未设置'))
           .onClick(() => { this.calendarOpen = !this.calendarOpen; })
         if (this.draft.dueDate) {
           Button('清除日期', { type: ButtonType.Normal }).height(34).fontSize(12)
-            .fontColor('#526F60').backgroundColor('#FFFFFF').onClick(() => {
+            .fontColor(NativeTone.secondary).backgroundColor(NativeTone.surface).onClick(() => {
               this.draft.dueDate = null;
               this.draft.reminderTime = '';
               this.calendarOpen = false;
@@ -50,14 +51,14 @@ struct SmartDraftCard {
         }
         Blank()
         Button(this.draft.priority === 2 ? '紧急' : this.draft.priority === 1 ? '重要' : '普通', { type: ButtonType.Normal })
-          .height(34).fontSize(13).fontColor('#21614E').backgroundColor('#EAF1E9')
+          .height(34).fontSize(13).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
           .onClick(() => { this.draft.priority = (this.draft.priority + 1) % 3; })
       }.width('100%')
       if (this.calendarOpen) {
         DatePicker({ selected: this.draft.dueDate ? fromDateKey(this.draft.dueDate) : new Date() })
           .onDateChange((date: Date) => { this.draft.dueDate = dateKey(date); })
         Button('确认日期', { type: ButtonType.Normal }).height(34).fontSize(13)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => {
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => {
             this.draft.dueDate = this.draft.dueDate ?? dateKey(new Date());
             this.calendarOpen = false;
           })
@@ -65,11 +66,11 @@ struct SmartDraftCard {
       if (this.draft.dueDate) {
         Row({ space: 8 }) {
           Button(this.draft.reminderTime ? '提醒 ' + this.draft.reminderTime : '设置提醒', { type: ButtonType.Normal })
-            .height(33).fontSize(12).fontColor('#21614E').backgroundColor('#EAF1E9')
+            .height(33).fontSize(12).fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
             .onClick(() => { this.reminderOpen = !this.reminderOpen; })
           if (this.draft.reminderTime) {
-            Button('取消提醒', { type: ButtonType.Normal }).height(33).fontSize(12).fontColor('#526F60')
-              .backgroundColor('#F2F5EF').onClick(() => { this.draft.reminderTime = ''; this.reminderOpen = false; })
+            Button('取消提醒', { type: ButtonType.Normal }).height(33).fontSize(12).fontColor(NativeTone.secondary)
+              .backgroundColor(NativeTone.subduedSurface).onClick(() => { this.draft.reminderTime = ''; this.reminderOpen = false; })
           }
         }.width('100%')
         if (this.reminderOpen) {
@@ -80,7 +81,7 @@ struct SmartDraftCard {
       TextArea({ text: this.draft.notes, placeholder: '备注（可选）' }).height(62).width('100%')
         .maxLength(1000).fontSize(14).accessibilityText('待办备注')
         .onChange((value: string) => { this.draft.notes = value; })
-    }.width('100%').padding(10).borderRadius(12).backgroundColor('#FFFFFF')
+    }.width('100%').padding(10).borderRadius(12).backgroundColor(NativeTone.surface)
   }
 }
 
@@ -145,9 +146,9 @@ export struct SmartTaskPanel {
   build() {
     Column({ space: 12 }) {
       Row() {
-        Text('智能整理').fontSize(27).fontWeight(FontWeight.Bold).fontColor('#17392D').layoutWeight(1)
+        Text('智能整理').fontSize(27).fontWeight(FontWeight.Bold).fontColor(NativeTone.ink).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal }).height(36).borderRadius(9)
-          .fontColor('#21614E').backgroundColor('#EAF1E9').onClick(() => { this.onClose(); })
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).onClick(() => { this.onClose(); })
       }.width('100%')
       Scroll() {
         Column({ space: 10 }) {
@@ -156,7 +157,7 @@ export struct SmartTaskPanel {
             .width('100%').height(108).maxLength(3000).fontSize(15).accessibilityText('原始听写')
             .onChange((value: string) => { this.changeTranscript(value); })
           if (this.draftSource !== this.transcript) {
-            Text('正在整理…').fontSize(13).fontColor('#526F60').width('100%')
+            Text('正在整理…').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           } else if (this.drafts.length > 0) {
             Text('待办草稿 · ' + this.drafts.length.toString() + ' 项').fontSize(14).fontWeight(FontWeight.Medium).width('100%')
             ForEach(this.drafts, (draft: EditableTaskDraft) => {
@@ -168,13 +169,13 @@ export struct SmartTaskPanel {
         }.width('100%')
       }.width('100%').layoutWeight(1).align(Alignment.Top)
       if (this.error) {
-        Text(this.error).fontSize(13).fontColor('#9A3C2A').width('100%')
+        Text(this.error).fontSize(13).fontColor(NativeTone.danger).width('100%')
       }
       if (this.showScheduleHint) {
-        Text('重复设置需在保存后逐条确认，智能识别的提醒可在草稿中核对。').fontSize(12).fontColor('#526F60').width('100%')
+        Text('重复设置需在保存后逐条确认，智能识别的提醒可在草稿中核对。').fontSize(12).fontColor(NativeTone.secondary).width('100%')
       }
       Button('确认保存', { type: ButtonType.Normal }).width('100%').height(46).borderRadius(12)
-        .backgroundColor('#21614E').enabled(this.drafts.length > 0 && this.draftSource === this.transcript)
+        .backgroundColor(NativeTone.action).fontColor(NativeTone.onAction).enabled(this.drafts.length > 0 && this.draftSource === this.transcript)
         .onClick(() => { this.confirm(); })
     }.width('100%').height('100%')
   }

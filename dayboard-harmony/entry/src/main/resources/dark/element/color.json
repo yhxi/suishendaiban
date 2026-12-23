@@ -1,0 +1,140 @@
+{
+  "color": [
+    {
+      "name": "startup",
+      "value": "#121C17"
+    },
+    {
+      "name": "tone_surface",
+      "value": "#1C2923"
+    },
+    {
+      "name": "tone_background",
+      "value": "#121C17"
+    },
+    {
+      "name": "tone_ink",
+      "value": "#EDF5EF"
+    },
+    {
+      "name": "tone_secondary",
+      "value": "#B3CBBD"
+    },
+    {
+      "name": "tone_accent",
+      "value": "#8FD9B7"
+    },
+    {
+      "name": "tone_selected",
+      "value": "#294D3E"
+    },
+    {
+      "name": "tone_quiet",
+      "value": "#293E33"
+    },
+    {
+      "name": "tone_border",
+      "value": "#385145"
+    },
+    {
+      "name": "tone_subdued_surface",
+      "value": "#18241E"
+    },
+    {
+      "name": "tone_summary_start",
+      "value": "#203C30"
+    },
+    {
+      "name": "tone_summary_end",
+      "value": "#2C4D3F"
+    },
+    {
+      "name": "tone_summary_secondary",
+      "value": "#C6DDCF"
+    },
+    {
+      "name": "tone_summary_track",
+      "value": "#537563"
+    },
+    {
+      "name": "tone_summary_divider",
+      "value": "#4E705F"
+    },
+    {
+      "name": "tone_danger",
+      "value": "#FFB2A0"
+    },
+    {
+      "name": "tone_danger_solid",
+      "value": "#9D4538"
+    },
+    {
+      "name": "tone_danger_fill",
+      "value": "#472B28"
+    },
+    {
+      "name": "tone_warning",
+      "value": "#ECCC94"
+    },
+    {
+      "name": "tone_warning_fill",
+      "value": "#423524"
+    },
+    {
+      "name": "tone_holiday_ink",
+      "value": "#FFC0B4"
+    },
+    {
+      "name": "tone_holiday_fill",
+      "value": "#4B2A26"
+    },
+    {
+      "name": "tone_holiday_work_ink",
+      "value": "#F3D58F"
+    },
+    {
+      "name": "tone_holiday_work_fill",
+      "value": "#463720"
+    },
+    {
+      "name": "tone_calendar_ink",
+      "value": "#B7DEFD"
+    },
+    {
+      "name": "tone_calendar_fill",
+      "value": "#213E51"
+    },
+    {
+      "name": "tone_calendar_selected_task",
+      "value": "#F5CC82"
+    },
+    {
+      "name": "tone_calendar_selected_event",
+      "value": "#BCE4FF"
+    },
+    {
+      "name": "tone_calendar_solid",
+      "value": "#345A80"
+    },
+    {
+      "name": "tone_muted",
+      "value": "#B3CBBD"
+    },
+    {
+      "name": "tone_overlay",
+      "value": "#99101A14"
+    },
+    {
+      "name": "tone_action",
+      "value": "#347E62"
+    },
+    {
+      "name": "tone_on_action",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "tone_inverse_secondary",
+      "value": "#F4F8F5"
+    }
+  ]
+}
