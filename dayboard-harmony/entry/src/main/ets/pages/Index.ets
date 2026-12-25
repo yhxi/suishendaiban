@@ -36,7 +36,7 @@ import { FocusStorage } from './FocusStorage';
 import { installedVersion } from '../sync/Updates';
 import { HolidayCalendar } from './Holidays';
 import { lunarLabel } from './LunarCalendar';
-import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey, rollingWeek, shiftDay, nextRepeatWeekday, nextRepeatMonthDay,
+import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey, rollingWeek, weekMonday, calendarWeekDays, shiftDay, nextRepeatWeekday, nextRepeatMonthDay,
   isOverdue, monthTitle, moveMonth, TaskDay, taskDayTitle,
   pendingFilterCount, cardDateLabel, browseCardHeight, quickRescheduleDate, quickRescheduleDays, RescheduleDay,
   canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow, parseTags, sameTags, reuseTaskRows } from './TaskViews';
@@ -2091,24 +2091,24 @@ struct Index {
           .onClick(() => { this.calendarWeekStart = this.selectedDay; this.calendarWeek = true; })
       }.width('100%').padding(3).borderRadius(13).backgroundColor(NativeTone.quiet)
       Row({ space: 6 }) {
-        Text(this.calendarWeek ? dayTitle(this.calendarWeekStart) + '–' + dayTitle(shiftDay(this.calendarWeekStart, 6)) : monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
+        Text(this.calendarWeek ? dayTitle(weekMonday(this.calendarWeekStart)) + '–' + dayTitle(shiftDay(weekMonday(this.calendarWeekStart), 6)) : monthTitle(this.selectedDay)).fontSize(19).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink)
           .layoutWeight(1)
         Button('‹', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '上七天' : '上个月')
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '上周' : '上个月')
           .onClick(() => { this.moveCalendar(-1); })
         Button('今天', { type: ButtonType.Normal }).height(39).fontSize(12)
           .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10)
           .onClick(() => { this.selectedDay = this.today; this.calendarWeekStart = this.today; })
         Button('›', { type: ButtonType.Normal }).width(38).height(39).fontSize(23)
-          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '下七天' : '下个月')
+          .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).borderRadius(10).accessibilityText(this.calendarWeek ? '下周' : '下个月')
           .onClick(() => { this.moveCalendar(1); })
       }.width('100%')
       Row() {
-        ForEach(this.calendarWeek ? rollingWeek(this.calendarWeekStart).map((day: CalendarDay) => '日一二三四五六'.charAt(fromDateKey(day.date).getDay())) : ['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
+        ForEach(['一', '二', '三', '四', '五', '六', '日'], (label: string) => {
           Text(label).fontSize(12).fontColor(NativeTone.secondary).textAlign(TextAlign.Center).layoutWeight(1)
         }, (label: string) => label)
       }.width('100%')
-      ForEach(this.calendarWeek ? [rollingWeek(this.calendarWeekStart)] : this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
+      ForEach(this.calendarWeek ? [calendarWeekDays(this.calendarWeekStart)] : this.calendarView.monthWeeks(this.selectedDay), (week: CalendarDay[]) => {
         Row() {
           ForEach(week, (day: CalendarDay) => {
             Column({ space: 3 }) {

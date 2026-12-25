@@ -30,6 +30,18 @@ source.replace(dayAgenda([task('ordinary'),task('timed'),task('late')],events,da
 assert.deepEqual(signals,['remove:3','add:4']);
 assert.deepEqual(views.rollingWeek('2026-12-29').map(d=>d.date), ['2026-12-29','2026-12-30','2026-12-31','2027-01-01','2027-01-02','2027-01-03','2027-01-04']);
 assert.equal(views.shiftDay('2026-12-29',7),'2027-01-05');
+// Calendar grid is Monday–Sunday; the lower rolling agenda retains its original window.
+assert.deepEqual(views.calendarWeekDays('2026-12-25').map(d=>d.date), ['2026-12-21','2026-12-22','2026-12-23','2026-12-24','2026-12-25','2026-12-26','2026-12-27']);
+assert.equal(views.weekMonday('2026-12-27'),'2026-12-21');
+assert.equal(views.weekMonday('2026-12-28'),'2026-12-28');
+assert.equal(views.weekMonday('2027-01-01'),'2026-12-28');
+assert.equal(views.calendarWeekDays(views.shiftDay('2026-12-25',7))[0].date,'2026-12-28');
+assert.equal(views.calendarWeekDays(views.shiftDay('2026-12-25',-7))[6].date,'2026-12-20');
+assert.deepEqual(views.rollingWeek('2026-12-25').map(d=>d.date), ['2026-12-25','2026-12-26','2026-12-27','2026-12-28','2026-12-29','2026-12-30','2026-12-31']);
+const index=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/Index.ets'),'utf8');
+assert.match(index,/\[calendarWeekDays\(this\.calendarWeekStart\)\]/);
+assert.match(index,/rollingWeek\(this\.calendarWeekStart\)\.map\(\(day: CalendarDay\) => day\.date\)/);
+
 assert.equal(views.nextRepeatWeekday('2026-12-22',1),'2026-12-28');
 assert.equal(views.nextRepeatMonthDay('2027-02-28',31),'2027-03-31');
 assert.equal(views.nextRepeatMonthDay('2027-02-28',28,true),'2027-03-28');

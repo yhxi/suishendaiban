@@ -82,6 +82,15 @@ export function nextRepeatMonthDay(key: string, day: number, forceFuture: boolea
   return key;
 }
 
+// Calendar week starts on Monday. Keep rollingWeek independent for "next 7 days".
+export function weekMonday(key: string): string {
+  return shiftDay(key, -((fromDateKey(key).getDay() + 6) % 7));
+}
+
+export function calendarWeekDays(key: string): CalendarDay[] {
+  return rollingWeek(weekMonday(key));
+}
+
 export function rollingWeek(key: string): CalendarDay[] {
   const days: CalendarDay[] = [];
   for (let i = 0; i < 7; i++) {
