@@ -298,6 +298,7 @@ async function immediateOperations() {
   const method=source.slice(start,source.indexOf('\n  }',start)+4);
   const compiled=ts.transpileModule('class Index { '+method+' }',{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText;
   const Index=new Function(compiled+'\nreturn Index;')();
+  Index.prototype.markLocalTiming=()=>{};
   const index=new Index();
   let frame;
   index.store=store; index.localChangePreviews=[]; index.localSaveTail=Promise.resolve();

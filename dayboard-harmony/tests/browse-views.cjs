@@ -56,6 +56,7 @@ const quickMethods = ['openQuickReschedule','rescheduleTo','finishQuickDate','co
 });
 const quickCode=ts.transpileModule('class Index { '+quickMethods.join('\n')+' }',{compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
 const QuickIndex=new Function('dateKey',quickCode+'\nreturn Index;')(dateKey);
+QuickIndex.prototype.markLocalTiming = () => {};
 const quickIndex=new QuickIndex();
 const savedDates=[], messages=[];
 const dateRows=[t('overdue','2026-12-21',0),t('today','2026-12-22',0),t('tomorrow','2026-12-23',0)];

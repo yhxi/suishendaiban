@@ -2,6 +2,7 @@ import { util } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { FrameCallback, KeyboardAvoidMode } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_REQUIRED, Todo,
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
@@ -175,6 +176,7 @@ struct Index {
   @State private quickOpen: boolean = false;
   @State private quickSaving: boolean = false;
   @State @Watch('queueQuickDraft') private quickTitle: string = '';
+  private quickInputRevision: number = 0;
   @State private quickError: string = '';
   @State private smartOpen: boolean = false;
   @State private templatesOpen: boolean = false;
@@ -388,10 +390,13 @@ struct Index {
     }).catch(() => {});
   }
 
-  private display(store: TaskStore, localEdit: boolean = false): void {
-    const nextTasks = store.visible(this.localChangePreview ?? undefined, this.localChangePreviews);
-    const changed = !sameVisibleTasks(this.tasks, nextTasks);
-    if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
+  private display(store: TaskStore, localEdit: boolean = false, listsOnly: boolean = false): void {
+    let changed = false;
+    if (!listsOnly) {
+      const nextTasks = store.visible(this.localChangePreview ?? undefined, this.localChangePreviews);
+      changed = !sameVisibleTasks(this.tasks, nextTasks);
+      if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
+    }
     const nextLists = store.visibleLists(this.localChangePreview ?? undefined);
     if (this.lists.length !== nextLists.length ||
       !this.lists.every((list: TodoList, index: number) => list.id === nextLists[index].id && list.name === nextLists[index].name)) {
@@ -416,26 +421,31 @@ struct Index {
     this.ready = true;
     if (this.localChangePreview || this.localChangePreviews.length > 0) { return; }
     if (localEdit) {
-      // Persisted local data drives every registered widget, independent of network or page lifecycle.
-      this.updateWidget();
       this.scheduleLocalFollowup(store);
     } else if (this.localFollowup !== store) {
       if (changed || !wasReady) { this.updateWidget(); this.reconcileReminders(); }
     }
   }
 
-  private afterLocalFrame(): Promise<void> {
+  private afterLocalFrame(rendered?: () => void): Promise<void> {
     return new Promise<void>((resolve: () => void) => {
       const fallback = setTimeout(resolve, 80);
       try {
         this.getUIContext().postFrameCallback(new LocalEditFrame(() => {
           clearTimeout(fallback);
           resolve();
+          rendered?.();
         }));
       } catch (_) {
         // An inactive UI may not produce a frame. The timer releases the queued work.
       }
     });
+  }
+
+  private markLocalTiming(change: PendingChange, phase: string): void {
+    const elapsed = Date.now() - Date.parse(change.time);
+    if (!Number.isFinite(elapsed) || elapsed < 0) { return; }
+    hilog.info(0x0000, 'SuishenTiming', '%{public}s %{public}s %{public}dms', change.kind, phase, elapsed);
   }
 
   private scheduleLocalFollowup(store: TaskStore): void {
@@ -468,7 +478,7 @@ struct Index {
         if (this.cloud !== cloud) { return; }
         this.syncState = state;
         this.display(store);
-      });
+      }, (change: PendingChange) => { this.markLocalTiming(change, 'cloud-confirmed'); });
       if (this.cloud !== cloud) { return; }
       this.consecutiveSyncFailures = 0;
       this.uploadError = '';
@@ -902,6 +912,7 @@ struct Index {
   private async saveQuick(): Promise<void> {
     const store = this.store;
     const rawTitle = this.quickTitle;
+    const inputRevision = this.quickInputRevision;
     const title = rawTitle.trim();
     if (!store || !title || this.busy || this.quickSaving) { return; }
     const drafts = organizeTaskDrafts(title, new Date());
@@ -929,7 +940,7 @@ struct Index {
     }
     if (this.store !== store) { return; }
     if (saved) {
-      const nextTitle = this.quickTitle !== rawTitle ? this.quickTitle : '';
+      const nextTitle = this.quickTitle !== rawTitle || this.quickInputRevision !== inputRevision ? this.quickTitle : '';
       this.clearQuickDraft();
       this.quickTitle = nextTitle;
       this.quickError = '';
@@ -953,6 +964,12 @@ struct Index {
     }
   }
 
+  private changeQuickInput(value: string): void {
+    if (value === this.quickTitle) { return; }
+    this.quickInputRevision++;
+    this.quickTitle = value;
+  }
+
   // The durable queue remains authoritative. Overlay one in-flight edit on any
   // arriving snapshot, render before I/O, then reconcile or rollback after fsync.
   private async commitLocalChange(store: TaskStore, change: PendingChange): Promise<boolean> {
@@ -961,18 +978,18 @@ struct Index {
     try { this.display(store); } catch (_) {
       // A presentation failure must not interrupt the durable local queue.
     }
+    const frame = this.afterLocalFrame(() => { this.markLocalTiming(change, 'rendered'); });
     const prior = this.localSaveTail;
     const work = prior.then(async (): Promise<boolean> => {
       let saved = false;
       try {
-        await this.afterLocalFrame();
+        await frame;
         if (this.store !== store) { return false; }
         await store.waitForLocalWrite();
         if (this.store !== store) { return false; }
-        const current = store.visible().find((task: Todo) => task.id === change.taskId);
-        if ((change.kind === 'edit' || change.kind === 'complete') && !current) { return false; }
-        await store.enqueueAsync(change);
+        await store.enqueueAsync(change, change.kind === 'edit' || change.kind === 'complete');
         saved = true;
+        this.markLocalTiming(change, 'local-saved');
         return true;
       } catch (_) {
         return false;
@@ -1277,12 +1294,13 @@ struct Index {
     this.busy = true;
     const selected = this.selectedList;
     const newId = id || util.generateRandomUUID();
-    this.localChangePreview = { kind: removing ? 'list-remove' : id ? 'list-rename' : 'list-add',
+    const preview: PendingChange = { kind: removing ? 'list-remove' : id ? 'list-rename' : 'list-add',
       taskId: newId, time: new Date().toISOString(), fields: { title: name } };
-    this.display(store);
+    this.localChangePreview = preview;
+    this.display(store, false, !removing);
     let saved = false;
     try {
-      await this.afterLocalFrame();
+      await this.afterLocalFrame(() => { this.markLocalTiming(preview, 'rendered'); });
       if (this.store !== store) { return '账号已变更，请重试。'; }
       await this.localSaveTail;
       await store.waitForLocalWrite();
@@ -1291,13 +1309,14 @@ struct Index {
       else if (id) { await store.renameList(id, name); }
       else { await store.createList(name, newId); }
       saved = true;
+      this.markLocalTiming(preview, 'local-saved');
       return '';
     } catch (error) { return (error as Error).message || '无法保存清单，请重试。'; }
     finally {
       if (this.store === store) {
         this.localChangePreview = null;
         this.busy = false;
-        this.display(store, saved);
+        this.display(store, saved, !removing);
         if (!saved && selected && this.lists.some((list: TodoList) => list.id === selected)) { this.selectedList = selected; }
       }
     }
@@ -3395,7 +3414,7 @@ struct Index {
       Row({ space: 6 }) {
         TextInput({ placeholder: '输入待办，回车保存', text: this.quickTitle }).id('quick-task-title')
           .layoutWeight(1).height(42).borderRadius(20).backgroundColor(NativeTone.quiet).fontSize(14).maxLength(160).defaultFocus(true).enterKeyType(EnterKeyType.Done)
-          .onChange((value: string) => { this.quickTitle = value; })
+          .onChange((value: string) => { this.changeQuickInput(value); })
           .onSubmit(() => { this.saveQuick(); })
         Button('从模板', { type: ButtonType.Normal }).height(42).fontSize(13).borderRadius(10)
           .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)

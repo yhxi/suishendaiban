@@ -252,13 +252,14 @@ export class TaskStore {
     this.persist(this.document.tasks, pending);
   }
 
-  private prepareChange(change: PendingChange): void {
-    if (change.kind === 'edit' && (change.fields.dueDate !== undefined || change.fields.notes !== undefined)) {
-      const prior = this.visible().find((task: Todo) => task.id === change.taskId);
-      if (prior) {
-        change.base = { dueDate: change.fields.dueDate === undefined ? undefined : prior.dueDate,
-          notes: change.fields.notes === undefined ? undefined : prior.notes ?? '' };
-      }
+  private prepareChange(change: PendingChange, requireTask: boolean = false): void {
+    const needsBase = change.kind === 'edit' && (change.fields.dueDate !== undefined || change.fields.notes !== undefined);
+    if (!needsBase && !requireTask) { return; }
+    const prior = this.projectTasks(undefined, [], change.taskId).get(change.taskId);
+    if (!prior && requireTask) { throw new Error('本机待办已变更。'); }
+    if (prior && needsBase) {
+      change.base = { dueDate: change.fields.dueDate === undefined ? undefined : prior.dueDate,
+        notes: change.fields.notes === undefined ? undefined : prior.notes ?? '' };
     }
   }
 
@@ -271,9 +272,9 @@ export class TaskStore {
     while (this.localWrite) { await this.localWrite.catch(() => {}); }
   }
 
-  async enqueueAsync(change: PendingChange): Promise<void> {
+  async enqueueAsync(change: PendingChange, requireTask: boolean = false): Promise<void> {
     if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
-    this.prepareChange(change);
+    this.prepareChange(change, requireTask);
     await this.persistPendingAsync(this.document.pending.concat(change));
   }
 
@@ -564,9 +565,17 @@ export class TaskStore {
   }
 
   visible(preview?: PendingChange, previews: PendingChange[] = []): Todo[] {
+    return Array.from(this.projectTasks(preview, previews).values()).sort((first: Todo, second: Todo) =>
+      Date.parse(second.createdAt) - Date.parse(first.createdAt));
+  }
+
+  private projectTasks(preview?: PendingChange, previews: PendingChange[] = [], onlyId: string = ''): Map<string, Todo> {
     const tasks = new Map<string, Todo>();
-    for (const task of this.document.tasks) {
-      tasks.set(task.id, task);
+    if (onlyId) {
+      const task = this.document.tasks.find((row: Todo) => row.id === onlyId);
+      if (task) { tasks.set(task.id, task); }
+    } else {
+      for (const task of this.document.tasks) { tasks.set(task.id, task); }
     }
     const rejectedLists = new Set<string>();
     for (const change of (preview ? this.document.pending.concat(preview, previews) : this.document.pending.concat(previews))) {
@@ -586,10 +595,11 @@ export class TaskStore {
       }
       if (change.kind === 'import') {
         (change.imported ?? []).forEach((task: Todo) => {
-          if (!tasks.has(task.id)) { tasks.set(task.id, task); }
+          if ((!onlyId || task.id === onlyId) && !tasks.has(task.id)) { tasks.set(task.id, task); }
         });
         continue;
       }
+      if (onlyId && change.taskId !== onlyId) { continue; }
       if (change.kind === 'remove') {
         tasks.delete(change.taskId);
         continue;
@@ -622,8 +632,7 @@ export class TaskStore {
         });
       }
     }
-    return Array.from(tasks.values()).sort((first: Todo, second: Todo) =>
-      Date.parse(second.createdAt) - Date.parse(first.createdAt));
+    return tasks;
   }
 
   private persist(tasks: Todo[], pending: PendingChange[], lastSyncAt: string = this.lastSyncAt,

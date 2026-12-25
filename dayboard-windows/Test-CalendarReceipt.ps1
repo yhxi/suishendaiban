@@ -39,4 +39,27 @@ $script:payload.events=$original
 $script:payload.PSObject.Properties.Remove('snapshotId')
 $null=Receive-PhoneCalendarSnapshot 'synthetic'
 Assert-Receipt ($script:called.Count -eq 1) 'Old backend must remain compatible'
-'PASS: receipt success, retry, dedup, invalid data, empty snapshot and old backend.'
+
+function Get-CloudSession { $script:polls++ }
+$script:polls=0
+$script:account='synthetic'
+$script:filter='CalendarFilter'
+$main=[pscustomobject]@{IsVisible=$true;WindowState='Normal'}
+$script:cards=@{calendar=[pscustomobject]@{IsVisible=$true}}
+$script:phoneCalendarLastCheck=[datetime]::UtcNow.AddSeconds(-11)
+Update-PhoneCalendarSync
+Assert-Receipt ($script:polls -eq 1) 'Foreground calendar did not pull after ten seconds'
+Update-PhoneCalendarSync
+Assert-Receipt ($script:polls -eq 1) 'Foreground calendar pulled again before ten seconds'
+$main.WindowState='Minimized'
+$script:phoneCalendarLastCheck=[datetime]::UtcNow.AddSeconds(-11)
+Update-PhoneCalendarSync
+Assert-Receipt ($script:polls -eq 1) 'Desktop card should retain the slower pull interval'
+$script:phoneCalendarLastCheck=[datetime]::UtcNow.AddSeconds(-61)
+Update-PhoneCalendarSync
+Assert-Receipt ($script:polls -eq 2) 'Visible desktop card stopped polling'
+$script:cards.calendar.IsVisible=$false
+$script:phoneCalendarLastCheck=[datetime]::UtcNow.AddSeconds(-61)
+Update-PhoneCalendarSync
+Assert-Receipt ($script:polls -eq 2) 'Calendar pulled with no calendar surface visible'
+'PASS: receipt success, retry, dedup, invalid data, empty snapshot, old backend and polling cadence.'

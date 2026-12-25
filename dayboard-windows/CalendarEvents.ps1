@@ -39,7 +39,7 @@ function Reset-PhoneCalendar {
     $script:phoneCalendarContentKey=''
     $script:phoneCalendarRevision++
     $script:phoneCalendarStatus=''
-    $script:phoneCalendarNextCheck=[datetime]::MinValue
+    $script:phoneCalendarLastCheck=[datetime]::MinValue
 }
 
 function Update-PhoneCalendarView {
@@ -98,9 +98,14 @@ function Update-PhoneCalendarSync {
     }
     $eventCardOpen = $script:cards -and $script:cards.ContainsKey('nextEvent') -and $script:cards['nextEvent'].IsVisible
     if ($eventCardOpen) { Update-NextEventCard $script:cards['nextEvent'] }
-    if ($script:smokeMode -or (-not $eventCardOpen -and $script:filter -notin @('CalendarFilter','BrowseFilter') -and -not ($script:cards -and $script:cards.ContainsKey('calendar') -and $script:cards['calendar'].IsVisible)) -or -not $script:account -or
-        $script:phoneCalendarWorker -or [datetime]::UtcNow -lt $script:phoneCalendarNextCheck) { return }
-    $script:phoneCalendarNextCheck=[datetime]::UtcNow.AddSeconds(60)
+    $mainCalendarOpen = $script:filter -in @('CalendarFilter','BrowseFilter') -and $main.IsVisible -and $main.WindowState -ne 'Minimized'
+    $calendarCardOpen = $script:cards -and $script:cards.ContainsKey('calendar') -and $script:cards['calendar'].IsVisible
+    if ($script:smokeMode -or (-not $mainCalendarOpen -and -not $eventCardOpen -and -not $calendarCardOpen) -or
+        -not $script:account -or $script:phoneCalendarWorker) { return }
+    $intervalSeconds = if ($mainCalendarOpen) { 10 } else { 60 }
+    $now = [datetime]::UtcNow
+    if (($now - $script:phoneCalendarLastCheck).TotalSeconds -lt $intervalSeconds) { return }
+    $script:phoneCalendarLastCheck=$now
     $engine=$null
     try {
         $session=Get-CloudSession
