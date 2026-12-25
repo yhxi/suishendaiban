@@ -69,7 +69,7 @@
                             </Grid>
                         </Border>
                     </DockPanel>
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <ScrollViewer VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled">
                         <StackPanel x:Name="MiniRows"/>
                     </ScrollViewer>
                 </Grid>
