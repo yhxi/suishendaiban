@@ -31,3 +31,55 @@ Windows 和 HarmonyOS 登录同一账号后共享待办，每个账号有独立�
 - 标签保存在独立的 `task_tags` 表中，保留原 `tasks` 表结构，服务升级自动创建新表。同步快照标明 `tagsSupported: true`。
 - 自定义清单的创建和改名在同一 SQLite 写事务内检查去除首尾空格、忽略大小写后的名称；若与其他清单重名返回 409 和 `field: "listName"`。已经存在的历史重名清单不自动修改，重试同一 ID 的创建与不变更名称的编辑仍然幂等。
 - 升级前备份服务代码及所有账号数据库（应使用 SQLite 在线备份或停服务后复制），安装后核对 `/healthz` 的 `tagsSupported`、`uniqueListNames`。测试：`python -B test_organizer.py`。
+
+## Incremental task synchronization and archives
+
+For backward compatibility, the existing `GET /v1/tasks` and task/list mutations
+without query parameters return complete authoritative task snapshots. A server
+supporting the new protocol advertises `incrementalSupported: true` and
+`archiveSupported: true` (in `/healthz` and snapshot responses). New clients may
+request `?since=N` on GET/tasks and on task/list mutations that return task
+snapshots. Here `N` is the revision of the client's last **authoritative complete
+or materialized snapshot for the same account**, not its optimistic/pending state.
+
+When the base is known, the response includes:
+
+- `delta: true`, `baseRevision: N`, and `revision` (the latest committed revision);
+- `tasks`: latest complete rows for each changed task still present;
+- `removedTaskIds`: IDs deleted since the base and currently absent;
+- `lists`: the complete current custom-list array;
+- the usual capability flags and per-platform receipts.
+
+An unchanged revision can return empty task and removal arrays, while still
+returning valid receipts and list metadata. Apply a delta only to the matching
+base revision and account. If the base is not available locally, the request
+base is invalid/future/older than migration, or the server does not support
+incremental snapshots, request/apply a full snapshot. Materialize the server
+state before overlaying any queued local edits. Do not acknowledge until the
+materialized server snapshot is durably applied. A legacy client never receives
+delta responses unless it specifically sends a base.
+
+Existing SQLite files receive additive tables and triggers during initialization.
+A compact journal stores only the last revision at which each task changed.
+Deleted rows remain tombstones; restoring them produces the latest full row.
+The journal is updated transactionally alongside each mutation. List deletions
+also record affected tasks, and recurring completion records both occurrences.
+No database rebuild is required.
+
+### Completed-task archive
+
+A completed task can be archived via `PATCH /v1/tasks/{id}` with
+`{"archived": true}`; restore to completed-task views via
+`{"archived": false}`. The response row includes `archivedAt`, a server UTC ISO
+timestamp or null. Archive is independent of deletion and does not destroy
+any task, list, tag, recurrence, date or note. Reopening a task automatically
+clears the archive marker. Legacy clients can still see archived completed
+tasks and may edit them; omission of the field does not erase archive status.
+New clients should exclude archived tasks from ordinary active views and group
+them by completion month in an explicit archive view. The existing 3000-task
+workspace limit is unchanged. Import/merge can preserve `archivedAt` for newly
+imported completed tasks; duplicates never overwrite existing remote fields.
+
+Monthly recurrence may include an explicit integer `repeatAnchor` in the range
+1–31 on creation/edit/merge. Other recurrence types do not accept an anchor.
+A date edit without an explicit monthly anchor retains earlier semantics.

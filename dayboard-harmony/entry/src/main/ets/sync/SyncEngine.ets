@@ -2,17 +2,17 @@ import { Cloud, CloudHttpError, Snapshot, SyncState } from './Cloud';
 import { PendingChange, TaskStore } from './TaskStore';
 
 export class SyncEngine {
-  private static apply(cloud: Cloud, change: PendingChange): Promise<Snapshot> {
+  private static apply(cloud: Cloud, change: PendingChange, since?: number): Promise<Snapshot> {
     switch (change.kind) {
-      case 'add': return cloud.add(change.taskId, change.fields);
-      case 'edit': return cloud.edit(change.taskId, change.fields, change.base);
-      case 'complete': return cloud.toggle(change.taskId, !!change.completed);
-      case 'remove': return cloud.remove(change.taskId);
-      case 'restore': return cloud.restore(change.taskId);
-      case 'list-add': return cloud.saveList(change.taskId, change.fields.title ?? '', true);
-      case 'list-rename': return cloud.saveList(change.taskId, change.fields.title ?? '', false);
-      case 'list-remove': return cloud.removeList(change.taskId);
-      case 'import': return cloud.merge(change.imported ?? []);
+      case 'add': return cloud.add(change.taskId, change.fields, since);
+      case 'edit': return cloud.edit(change.taskId, change.fields, change.base, since);
+      case 'complete': return cloud.toggle(change.taskId, !!change.completed, since);
+      case 'remove': return cloud.remove(change.taskId, since);
+      case 'restore': return cloud.restore(change.taskId, since);
+      case 'list-add': return cloud.saveList(change.taskId, change.fields.title ?? '', true, since);
+      case 'list-rename': return cloud.saveList(change.taskId, change.fields.title ?? '', false, since);
+      case 'list-remove': return cloud.removeList(change.taskId, since);
+      case 'import': return cloud.merge(change.imported ?? [], since);
     }
     throw new Error('Unknown pending operation');
   }
@@ -25,7 +25,8 @@ export class SyncEngine {
       while (change && current()) {
         let snapshot: Snapshot;
         try {
-          snapshot = await SyncEngine.apply(cloud, change);
+          snapshot = await SyncEngine.apply(cloud, change, store.deltaBase);
+          if (snapshot.delta && !store.canApplyDelta(snapshot)) { snapshot = await cloud.tasks(); }
         } catch (error) {
           if (!current()) { return; }
           if (!(error instanceof CloudHttpError) || !error.reportedByService ||
@@ -49,7 +50,8 @@ export class SyncEngine {
         change = store.next();
       }
       if (!current()) { return; }
-      const snapshot = await cloud.tasks();
+      let snapshot = await cloud.tasks(store.deltaBase);
+      if (snapshot.delta && !store.canApplyDelta(snapshot)) { snapshot = await cloud.tasks(); }
       if (!current()) { return; }
       await store.waitForLocalWrite();
       if (!current()) { return; }

@@ -6,7 +6,7 @@ $p=$PSScriptRoot
 function Assert($ok,[string]$label){if(-not $ok){throw $label}}
 $tree=[Management.Automation.Language.Parser]::ParseFile("$p\Dayboard.ps1",[ref]$null,[ref]$null)
 $names=@('New-Task','Add-Task','Update-Task','Find-Task','Read-TaskDueDate','New-Brush','Can-UseLists','Can-UseTags',
-    'Assert-UniqueListName','Save-CustomList','Remove-CustomList','Set-ListControls','Set-Editor','Submit-Task','Open-CustomListManager','Add-TaskRows')
+    'Assert-UniqueListName','Save-CustomList','Remove-CustomList','Set-ListControls','Set-Editor','Submit-Task','Open-CustomListManager','Get-TaskRowPage','New-RowPager','Add-TaskRows')
 foreach ($n in $names) {
   $node=$tree.Find({param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $n},$true)
   if(-not $node){throw "Missing $n"}

@@ -119,3 +119,14 @@ assert.equal(conflicts.next().fields.notes,'remote');
 assert.equal(conflicts.next().fields.dueDate,'2026-12-29');
 assert.equal(conflicts.next().base.notes,'remote');
 console.log('PASS: cross-platform backup, safe preview, partial failure isolation, recovery queue and targeted retry.');
+
+const archivedTask={...task,completedAt:timestamp,archivedAt:timestamp,repeat:'monthly',repeatAnchor:31};
+const archivedBackup=makeBackup([archivedTask],[list]);
+assert.equal(archivedBackup.tasks[0].archivedAt,timestamp);
+assert.equal(archivedBackup.tasks[0].repeatAnchor,31);
+const archivePlan=planBackup(archivedBackup,[],[]);
+assert.equal(archivePlan.tasks[0].archivedAt,timestamp);
+assert.equal(archivePlan.tasks[0].repeatAnchor,31);
+assert.equal(planBackup(archivedBackup,[{...archivedTask,archivedAt:null}],[list]).duplicates,0);
+assert.throws(()=>planBackup(makeBackup([{...archivedTask,completedAt:null}],[list]),[],[]),/无效/);
+console.log('PASS: archived history and monthly anchor survive export/import; invalid archive rejected.');

@@ -20,6 +20,7 @@ import { UpdatePanel } from './UpdatePanel';
 import { TodoDrawer } from './TodoDrawer';
 import { NativeTone, nativeIconResource } from './NativeStyle';
 import { TaskRowsSource } from './TaskRowsSource';
+import { ArchiveMonth, archiveMonths } from './ArchiveViews';
 import { AgendaRow, AgendaRowsSource, dayAgenda } from './DayAgenda';
 import { SmartTaskPanel } from './SmartTaskPanel';
 import { organizeTaskDrafts, SmartTaskDraft } from './SmartTaskDrafts';
@@ -41,7 +42,7 @@ import { CalendarDay, compareTasks, dateKey, dayTitle, dueLabel, fromDateKey, ro
   canQuickReschedule, TaskViewCache, sameVisibleTasks, browseRailWindow, parseTags, sameTags, reuseTaskRows } from './TaskViews';
 
 enum AppSection {
-  Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings
+  Main, Settings, Account, Updates, CalendarShare, RecentlyDeleted, Backup, SyncStatus, WidgetSettings, Archive
 }
 
 class LocalEditFrame extends FrameCallback {
@@ -59,6 +60,11 @@ class LocalEditFrame extends FrameCallback {
 @Component
 struct Index {
   @State private tasks: Todo[] = [];
+  @State private archivedTasks: Todo[] = [];
+  @State private archiveSupport: boolean = false;
+  @State private archiveGroups: ArchiveMonth[] = [];
+  @State private archiveMonth: string = '';
+  @State private archiveError: string = '';
   @State private backupMessage: string = '';
   @State private backupPlan: BackupPlan | null = null;
   @State private backupRows: BackupReceiptRow[] = [];
@@ -392,8 +398,13 @@ struct Index {
 
   private display(store: TaskStore, localEdit: boolean = false, listsOnly: boolean = false): void {
     let changed = false;
+    let archivedChanged = false;
     if (!listsOnly) {
-      const nextTasks = store.visible(this.localChangePreview ?? undefined, this.localChangePreviews);
+      const all = store.visible(this.localChangePreview ?? undefined, this.localChangePreviews);
+      const nextTasks = all.filter((task: Todo) => !task.archivedAt);
+      const archived = all.filter((task: Todo) => !!task.archivedAt);
+      archivedChanged = !sameVisibleTasks(this.archivedTasks, archived);
+      if (archivedChanged) { this.archivedTasks = reuseTaskRows(this.archivedTasks, archived); }
       changed = !sameVisibleTasks(this.tasks, nextTasks);
       if (changed) { this.tasks = reuseTaskRows(this.tasks, nextTasks); this.refreshTaskRows(); }
     }
@@ -405,6 +416,8 @@ struct Index {
     this.listSupport = store.listSupport;
     this.tagsSupport = store.tagsSupport;
     this.repeatWorkdaysSupport = store.repeatWorkdaysSupport;
+    this.archiveSupport = store.archiveSupport;
+    if (this.screen === AppSection.Archive && (changed || archivedChanged)) { this.refreshArchive(); }
     if (this.selectedList && !this.lists.some((list: TodoList) => list.id === this.selectedList)) {
       this.selectedList = '';
     }
@@ -688,6 +701,11 @@ struct Index {
     this.listSupport = false;
     this.tagsSupport = false;
     this.repeatWorkdaysSupport = false;
+    this.archiveSupport = false;
+    this.archivedTasks = [];
+    this.archiveGroups = [];
+    this.archiveMonth = '';
+    this.archiveError = '';
     this.bulkMoveTarget = '';
     this.selectedList = '';
     this.syncState = null;
@@ -1133,7 +1151,8 @@ struct Index {
       title: title, dueDate: dueDate, notes: this.editorNotes.trim(), priority: this.editorPriority, tags: tags,
       listId: this.listSupport ? this.editorList || null : undefined,
       repeat: this.listSupport ? this.editorRepeat : undefined,
-      repeatWorkdays: this.repeatWorkdaysSupport && this.editorRepeat === 'daily' ? this.editorWorkdays : undefined
+      repeatWorkdays: this.repeatWorkdaysSupport && this.editorRepeat === 'daily' ? this.editorWorkdays : undefined,
+      repeatAnchor: store.explicitAnchorSupport && this.editorRepeat === 'monthly' ? this.editorMonthAnchor : undefined
     };
     this.editorDraftDirty = true;
     this.flushDrafts();
@@ -1152,6 +1171,7 @@ struct Index {
         if (fields.listId !== undefined && (original.listId ?? null) !== fields.listId) { changes.listId = fields.listId; }
         if (fields.repeat !== undefined && (original.repeat ?? 'none') !== fields.repeat) { changes.repeat = fields.repeat; }
         if (fields.repeatWorkdays !== undefined && !!original.repeatWorkdays !== fields.repeatWorkdays) { changes.repeatWorkdays = fields.repeatWorkdays; }
+        if (fields.repeatAnchor !== undefined && (original.repeatAnchor !== fields.repeatAnchor || original.dueDate !== fields.dueDate)) { changes.repeatAnchor = fields.repeatAnchor; }
         if (fields.tags !== undefined && !sameTags(original.tags, fields.tags)) { changes.tags = fields.tags; }
         if (this.editingFailure) {
           store.retryFailed(this.editingFailure, fields);
@@ -1482,6 +1502,15 @@ struct Index {
     }
   }
 
+  private cancelArchiveFailure(failure: FailedTaskChange): void {
+    const store = this.store;
+    if (!store || this.busy) { return; }
+    try {
+      if (store.cancelRejectedArchive(failure)) { this.display(store, true); }
+      else { this.uploadError = '该归档操作已变更，请重新选择。'; }
+    } catch (_) { this.uploadError = '无法更新本机上传队列'; }
+  }
+
   private retryTaskSync(failure?: FailedTaskChange): void {
     try {
       const store = this.store;
@@ -1550,13 +1579,17 @@ struct Index {
     Column({ space: 7 }) {
       ForEach(this.syncFailures.slice(this.syncPage * 5, this.syncPage * 5 + 5), (failure: FailedTaskChange) => {
         Row({ space: 5 }) {
-          Text(this.failedOperation(failure.kind) + '「' + failure.title + '」 · ' +
+          Text((failure.archived === undefined ? this.failedOperation(failure.kind) : failure.archived ? '归档' : '恢复归档') + '「' + failure.title + '」 · ' +
             (failure.field === 'listName' ? '另一端已有同名清单，请在清单管理中改名。' : failure.conflicts ? '两端修改冲突。' : failure.missingList ? '目标清单已不存在。' : this.syncFieldLabel(failure.field ?? '') ?
             '请检查' + this.syncFieldLabel(failure.field ?? '') + '。' : syncFailureAdvice(failure.status)))
             .fontSize(12).fontColor(NativeTone.danger).layoutWeight(1).maxLines(4)
-          if (!failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
+          if (failure.archived === undefined && !failure.conflicts && (failure.kind === 'add' || failure.kind === 'edit') && this.tasks.some((row: Todo) => row.id === failure.taskId)) {
             Button('修改', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
               .onClick(() => { this.editFailedTask(failure); })
+          }
+          if (failure.archived !== undefined) {
+            Button('取消此项', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
+              .onClick(() => { this.cancelArchiveFailure(failure); })
           }
           if (failure.conflicts) {
             Button('解决冲突', { type: ButtonType.Normal }).fontSize(11).height(32).enabled(!this.busy)
@@ -1899,6 +1932,9 @@ struct Index {
         MenuItem({ content: '改期', builder: () => { this.dateChoices(task); } }).enabled(!this.busy)
         MenuItem({ content: '设置优先级', builder: () => { this.priorityChoices(task); } }).enabled(!this.busy)
       }
+      if (task.completedAt && this.archiveSupport) {
+        MenuItem({ content: '归档已完成待办' }).enabled(!this.busy).onClick(() => { this.setArchived([task.id], true); })
+      }
       if (this.listSupport) {
         MenuItem({ content: '移动清单', builder: () => { this.listChoices(task); } }).enabled(!this.busy)
       }
@@ -2154,10 +2190,14 @@ struct Index {
 
   private changePage(label: string): void {
     if (this.page === label) { return; }
+    const started = Date.now();
     if (this.page === '日历') { this.rememberOffset(this.calendarScroller, this.page); }
     else if (this.page === '清单') { this.rememberOffset(this.listScroller, this.page); }
     else if (!this.browseCards) { this.rememberOffset(this.timelineScroller, this.page); }
     this.page = label;
+    this.afterLocalFrame(() => {
+      hilog.info(0x0000, 'SuishenTiming', '%{public}s %{public}s %{public}dms', 'page-switch', 'rendered', Date.now() - started);
+    }).catch(() => {});
   }
 
   @Builder
@@ -2498,6 +2538,7 @@ struct Index {
     }.width('100%').borderRadius(14).backgroundColor(NativeTone.surface).padding(0).border({ width: 1, color: NativeTone.border })
       .onClick(() => {
         if (target === AppSection.RecentlyDeleted) { this.showRecentlyDeleted(); }
+        else if (target === AppSection.Archive) { this.showArchive(); }
         else {
           this.screen = target;
           if (target === AppSection.Backup && this.store) { this.loadBackupHistory(this.store); }
@@ -2908,6 +2949,100 @@ struct Index {
     }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
+  private refreshArchive(): void {
+    this.archiveGroups = archiveMonths(this.tasks, this.archivedTasks);
+    if (!this.archiveGroups.some((group: ArchiveMonth) => group.key === this.archiveMonth)) {
+      this.archiveMonth = this.archiveGroups[0]?.key ?? '';
+    }
+  }
+
+  private showArchive(): void {
+    this.archiveError = '';
+    this.refreshArchive();
+    this.screen = AppSection.Archive;
+  }
+
+  private archiveOptions(): SelectOption[] {
+    return this.archiveGroups.map((group: ArchiveMonth): SelectOption => ({ value: group.key }));
+  }
+
+  private selectedArchive(): ArchiveMonth {
+    return this.archiveGroups.find((group: ArchiveMonth) => group.key === this.archiveMonth) ??
+      { key: '', completed: [], archived: [] };
+  }
+
+  private async setArchived(ids: string[], archived: boolean): Promise<void> {
+    const store = this.store;
+    if (!store || this.busy || !this.archiveSupport || !ids.length) { return; }
+    this.busy = true;
+    this.archiveError = '';
+    try {
+      await this.localSaveTail;
+      await store.waitForLocalWrite();
+      if (store !== this.store) { return; }
+      const count = await store.archiveTasks(ids, archived);
+      if (store !== this.store) { return; }
+      if (!count) { throw new Error('待办已发生变化，请重新选择。'); }
+      this.display(store, true);
+      this.getUIContext().getPromptAction().showToast({ message: archived ? '已归档 ' + count.toString() + ' 项' : '已恢复 ' + count.toString() + ' 项' });
+    } catch (error) {
+      if (store === this.store) {
+        this.archiveError = (error as Error).message || '无法保存归档操作，请重试。';
+        if (this.screen !== AppSection.Archive) { this.getUIContext().getPromptAction().showToast({ message: this.archiveError }); }
+      }
+    } finally {
+      if (store === this.store) { this.busy = false; this.refreshArchive(); this.display(store, true); }
+    }
+  }
+
+  @Builder
+  private archivePage() {
+    Column({ space: 10 }) {
+      Text('按完成月份整理。归档仅隐藏已完成待办，不删除数据；可随时恢复，备份包含归档。')
+        .fontSize(13).fontColor(NativeTone.secondary).width('100%')
+      if (this.archiveError) { Text(this.archiveError).fontSize(13).fontColor(NativeTone.danger).width('100%') }
+      if (!this.archiveSupport) {
+        Text('当前服务暂不支持归档，已归档记录仅供查看。').fontSize(13).fontColor(NativeTone.secondary)
+      }
+      if (!this.archiveGroups.length) {
+        Text('暂无已完成待办').fontSize(16).fontColor(NativeTone.secondary).margin({ top: 18 })
+      } else {
+        Row({ space: 10 }) {
+          Select(this.archiveOptions()).selected(this.archiveGroups.findIndex((item: ArchiveMonth) => item.key === this.archiveMonth))
+            .value(this.archiveMonth).onSelect((index: number) => { this.archiveMonth = this.archiveGroups[index].key; })
+          Text('已归档 ' + this.selectedArchive().archived.length.toString() + ' 项').fontSize(13).fontColor(NativeTone.secondary)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Button('归档本月已完成 (' + this.selectedArchive().completed.length.toString() + ')', { type: ButtonType.Normal })
+            .height(42).layoutWeight(1).fontSize(13).fontColor(NativeTone.onAction).backgroundColor(NativeTone.action)
+            .enabled(this.archiveSupport && !this.busy && this.selectedArchive().completed.length > 0)
+            .onClick(() => { this.setArchived(this.selectedArchive().completed.map((task: Todo) => task.id), true); })
+          Button('恢复本月归档', { type: ButtonType.Normal }).height(42).fontSize(13)
+            .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet)
+            .enabled(this.archiveSupport && !this.busy && this.selectedArchive().archived.length > 0)
+            .onClick(() => { this.setArchived(this.selectedArchive().archived.map((task: Todo) => task.id), false); })
+        }.width('100%')
+        List({ space: 8 }) {
+          Repeat<Todo>(this.selectedArchive().archived).each((entry: RepeatItem<Todo>) => {
+            ListItem() {
+              Row({ space: 8 }) {
+                Column({ space: 4 }) {
+                  Text(entry.item.title).fontSize(16).fontColor(NativeTone.ink).maxLines(2).width('100%')
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text('完成于 ' + dateKey(new Date(entry.item.completedAt ?? ''))).fontSize(12).fontColor(NativeTone.secondary)
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                Button('恢复', { type: ButtonType.Normal }).height(40).fontSize(13).fontColor(NativeTone.accent)
+                  .backgroundColor(NativeTone.quiet).enabled(this.archiveSupport && !this.busy)
+                  .accessibilityText('恢复归档 ' + entry.item.title)
+                  .onClick(() => { this.setArchived([entry.item.id], false); })
+              }.width('100%').padding(12).borderRadius(12).backgroundColor(NativeTone.surface)
+            }
+          }).key((task: Todo) => this.taskRowKey(task)).virtualScroll()
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+      }
+    }.width('100%').layoutWeight(1)
+  }
+
   private showRecentlyDeleted(): void {
     this.deletedError = '';
     this.deletedTasks = this.store?.recentlyDeleted() ?? [];
@@ -3049,6 +3184,7 @@ struct Index {
           this.settingRow('同步状态', '上次同步、待上传和失败详情', AppSection.SyncStatus)
           Text('数据管理').fontSize(13).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent).width('100%').padding({ left: 4, top: 10 })
           this.settingRow('最近删除', '恢复本机 7 天内删除的待办', AppSection.RecentlyDeleted)
+          if (this.archiveSupport || this.archivedTasks.length) { this.settingRow('完成归档', '按月整理与恢复已完成待办', AppSection.Archive) }
           this.settingRow('联动系统日历', this.calendarSharing ? '已共享到 Windows' :
             this.calendarDisplay ? '已在手机显示' : '选择日历和显示范围',
             AppSection.CalendarShare)
@@ -3493,7 +3629,7 @@ struct Index {
     }
     if (this.screen === AppSection.CalendarShare || this.screen === AppSection.SyncStatus ||
       this.screen === AppSection.WidgetSettings || this.screen === AppSection.RecentlyDeleted ||
-      this.screen === AppSection.Backup || this.screen === AppSection.Updates) {
+      this.screen === AppSection.Backup || this.screen === AppSection.Updates || this.screen === AppSection.Archive) {
       this.screen = AppSection.Settings;
       return true;
     }
@@ -3517,6 +3653,7 @@ struct Index {
     if (this.screen === AppSection.WidgetSettings) { return '负一屏卡片'; }
     if (this.screen === AppSection.RecentlyDeleted) { return '最近删除'; }
     if (this.screen === AppSection.Backup) { return '备份与恢复'; }
+    if (this.screen === AppSection.Archive) { return '完成归档'; }
     if (this.screen === AppSection.Account) {
       return '账号管理';
     }
@@ -3824,6 +3961,9 @@ struct Index {
         this.backupMessage = '待办已发生变化，请核对新的预览。';
         return;
       }
+      if (!store.archiveSupport && current.tasks.some((task: Todo) => !!task.archivedAt)) {
+        throw new Error('当前服务不支持归档备份恢复，请更新后重试。');
+      }
       store.importBackup(current.lists, current.tasks, current.skipped);
       this.backupBatchId = '';
       this.backupFilter = '全部';
@@ -3997,6 +4137,8 @@ struct Index {
           WidgetSettings()
         } else if (this.screen === AppSection.RecentlyDeleted && this.signedIn) {
           this.recentlyDeletedPage()
+        } else if (this.screen === AppSection.Archive && this.signedIn) {
+          this.archivePage()
         } else if (this.screen === AppSection.Backup && this.signedIn) {
           this.backupPanel()
         } else if (this.screen === AppSection.Account || !this.signedIn) {

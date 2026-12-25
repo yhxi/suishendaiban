@@ -227,7 +227,7 @@ export function sameVisibleTasks(left: Todo[], right: Todo[]): boolean {
     const b = right[index];
     return a.id === b.id && a.title === b.title && a.dueDate === b.dueDate &&
       a.notes === b.notes && a.priority === b.priority && a.listId === b.listId && a.repeat === b.repeat && !!a.repeatWorkdays === !!b.repeatWorkdays && a.repeatAnchor === b.repeatAnchor &&
-      a.completedAt === b.completedAt && a.createdAt === b.createdAt && sameTags(a.tags, b.tags);
+      a.completedAt === b.completedAt && (a.archivedAt ?? null) === (b.archivedAt ?? null) && a.createdAt === b.createdAt && sameTags(a.tags, b.tags);
   });
 }
 

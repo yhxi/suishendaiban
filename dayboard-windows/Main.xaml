@@ -73,6 +73,7 @@
                                 <Button x:Name="OverdueFilter" Content="已逾期" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="OpenFilter" Content="待完成" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="DoneFilter" Content="已完成" Style="{DynamicResource RailButton}"/>
+                                <Button x:Name="TaskArchive" Content="归档" Style="{DynamicResource RailButton}" ToolTip="按月归档或恢复已完成待办"/>
                                 <Button x:Name="BrowseFilter" Content="浏览" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="CalendarFilter" Content="日历" Style="{DynamicResource RailButton}"/>
                                 <Button x:Name="ManageLists" Content="管理自定义清单" Style="{DynamicResource RailButton}" ToolTip="新建、重命名或删除自定义清单"/>
@@ -263,6 +264,7 @@
                                         <ComboBoxItem Content="每天"/>
                                         <ComboBoxItem Content="每周"/>
                                         <ComboBoxItem Content="每月"/>
+                                        <ComboBoxItem Content="工作日"/>
                                     </ComboBox>
                                     <ComboBox x:Name="TaskList" Width="108" Margin="6,0,0,0" Style="{DynamicResource TaskOptionCombo}"
                                               DisplayMemberPath="name" SelectedValuePath="id" ToolTip="归属清单" AutomationProperties.Name="归属清单"/>

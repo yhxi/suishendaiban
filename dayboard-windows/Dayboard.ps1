@@ -73,6 +73,10 @@ function Read-Markup($fileName) {
 function Open-Window($fileName) {
     $window = Read-Markup $fileName
     [void]$window.Resources.MergedDictionaries.Add((Read-Markup 'Theme.xaml'))
+    if ($fileName -eq 'Mini.xaml') {
+        $miniScroll=$window.FindName('MiniTaskScroll')
+        if($miniScroll){$miniScroll.Add_PreviewMouseWheel({param($sender,$e)Move-TaskRowsOnWheel $sender $e})}
+    }
     if ($fileName -eq 'Main.xaml') {
         $iconBytes = $DayboardIcon
         if (-not $iconBytes) { $iconBytes = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'Dayboard.ico')) }
@@ -982,7 +986,7 @@ function Open-CustomListManager($owner) {
         param($view,[string]$id)
         $box=$view.FindName('Lists')
         $counts=@{}
-        foreach($task in $script:tasks){$key=[string]$task.listId;if($key){$counts[$key]=1+[int]$counts[$key]}}
+        foreach($task in $script:tasks){if($task.archivedAt){continue};$key=[string]$task.listId;if($key){$counts[$key]=1+[int]$counts[$key]}}
         $box.ItemsSource=@(foreach($list in ($script:lists | Sort-Object name)){
             [pscustomobject]@{id=$list.id;name=$list.name;summary=("{0} 项" -f [int]$counts[[string]$list.id])}
         })
@@ -1041,6 +1045,8 @@ function Set-ListControls {
     $can = Can-UseLists
     $editorList.IsEnabled = $can
     $main.FindName('TaskRepeat').IsEnabled = $can
+    $repeatControl=$main.FindName('TaskRepeat')
+    $repeatControl.Items[4].IsEnabled= -not $script:syncState -or $script:supportsRepeatWorkdays -or $repeatControl.SelectedIndex -eq 4
     $main.FindName('ManageLists').IsEnabled=$can
     $tagInput=$main.FindName('TaskTags')
     $tagInput.IsEnabled=Can-UseTags
@@ -1056,16 +1062,21 @@ function Find-Task([string]$id) {
     $script:tasks | Where-Object { $_.id -eq $id } | Select-Object -First 1
 }
 
-function Add-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0, $listId = $null, [string]$repeat = 'none', [string[]]$tags = @()) {
+function Add-Task([string]$title, $dueDate, [string]$notes = '', [int]$priority = 0, $listId = $null, [string]$repeat = 'none', [string[]]$tags = @(), [bool]$repeatWorkdays = $false) {
     $tags=@(Get-TaskTags $tags)
     $item = New-Task $title $dueDate $notes $priority
     $item | Add-Member -NotePropertyName listId -NotePropertyValue $listId
     $item | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
+    if ($repeatWorkdays -and $repeat -ne 'daily') { throw '工作日重复仅适用于每日重复。' }
+    $item | Add-Member -NotePropertyName repeatWorkdays -NotePropertyValue $repeatWorkdays
+    $item | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue $(if ($repeat -eq 'monthly' -and $dueDate) { ([datetime]$dueDate).Day })
     $item | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
     $body = @{ id = $item.id; title = $item.title; dueDate = $item.dueDate; notes = $item.notes; priority = $item.priority }
     if ($listId) { $body.listId = $listId }
     if ($tags.Count) { $body.tags=$tags }
     if ($repeat -and $repeat -ne 'none') { $body.repeat = $repeat }
+    if ($repeatWorkdays) { $body.repeatWorkdays=$true }
+    if ($item.repeatAnchor -and $script:supportsRepeatWorkdays) { $body.repeatAnchor=$item.repeatAnchor }
     $op = New-SyncOperation 'POST' '/v1/tasks' $body
     Save-Tasks (@($item) + $script:tasks) $op
 }
@@ -1078,11 +1089,18 @@ function Read-TaskDueDate($task) {
     )) { $date }
 }
 
-function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDate, [string]$notes = $task.notes, [int]$priority = $task.priority, $listId = $task.listId, [string]$repeat = [string]$task.repeat, [string[]]$tags = @($task.tags)) {
+function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDate, [string]$notes = $task.notes, [int]$priority = $task.priority, $listId = $task.listId, [string]$repeat = [string]$task.repeat, [string[]]$tags = @($task.tags), [bool]$repeatWorkdays = [bool]$task.repeatWorkdays) {
     $tags=@(Get-TaskTags $tags)
     if (-not $repeat) { $repeat = 'none' }
     if ($repeat -ne 'none' -and -not $dueDate) { throw '重复待办需要到期日期。' }
+    if ($repeat -ne 'daily') { $repeatWorkdays=$false }
+    $anchor = if ($repeat -eq 'monthly' -and $dueDate) {
+        if ($task.repeat -eq 'monthly' -and $task.dueDate -eq $dueDate -and $task.repeatAnchor -ge 1 -and $task.repeatAnchor -le 31) { [int]$task.repeatAnchor }
+        else { ([datetime]$dueDate).Day }
+    }
     $changes = @{}
+    if ($repeatWorkdays -ne [bool]$task.repeatWorkdays -and $repeat -eq 'daily') { $changes.repeatWorkdays=$repeatWorkdays }
+    if ($anchor -and $script:supportsRepeatWorkdays -and ($task.repeat -ne $repeat -or $task.dueDate -ne $dueDate)) { $changes.repeatAnchor=$anchor }
     if ([string]$task.listId -ne [string]$listId) { $changes.listId = $listId }
     if ($repeat -ne $(if ($task.repeat) { $task.repeat } else { 'none' })) { $changes.repeat = $repeat }
     if ($task.title -cne $title) { $changes.title = $title }
@@ -1109,6 +1127,9 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
     $replacement | Add-Member -NotePropertyName listId -NotePropertyValue $listId
     $replacement | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
     $replacement | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
+    $replacement | Add-Member -NotePropertyName repeatWorkdays -NotePropertyValue $repeatWorkdays
+    $replacement | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue $anchor
+    $replacement | Add-Member -NotePropertyName archivedAt -NotePropertyValue $(if ($completedAt) { $task.archivedAt })
     $changed = @(
         foreach ($item in $script:tasks) {
             if ($item.id -eq $task.id) { $replacement } else { $item }
@@ -1119,14 +1140,23 @@ function Update-Task($task, [string]$title, $completedAt, $dueDate = $task.dueDa
         if (-not $existing) {
             $base = [datetime]::ParseExact($dueDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
             $next = switch ($repeat) {
-                'daily' { $base.AddDays(1) }
+                'daily' {
+                    $nextDay=$base.AddDays(1)
+                    if ($repeatWorkdays) { while ($nextDay.DayOfWeek -in @('Saturday','Sunday')) { $nextDay=$nextDay.AddDays(1) } }
+                    $nextDay
+                }
                 'weekly' { $base.AddDays(7) }
-                'monthly' { $base.AddMonths(1) }
+                'monthly' {
+                    $month=$base.AddDays(1-$base.Day).AddMonths(1)
+                    $month.AddDays([Math]::Min([int]$anchor,[datetime]::DaysInMonth($month.Year,$month.Month))-1)
+                }
             }
             $follow = New-Task $title ($next.ToString('yyyy-MM-dd')) $notes $priority
             $follow | Add-Member -NotePropertyName listId -NotePropertyValue $listId
             $follow | Add-Member -NotePropertyName tags -NotePropertyValue $tags -Force
             $follow | Add-Member -NotePropertyName repeat -NotePropertyValue $repeat
+            $follow | Add-Member -NotePropertyName repeatWorkdays -NotePropertyValue $repeatWorkdays
+            $follow | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue $anchor
             $follow | Add-Member -NotePropertyName repeatSource -NotePropertyValue $task.id
             $changed = @($follow) + $changed
         }
@@ -1150,6 +1180,7 @@ function Set-BulkReschedule([string[]]$ids, [datetime]$date) {
     $ops=@(foreach ($task in $orders) {
         $item=$task.PSObject.Copy()
         $item | Add-Member -NotePropertyName dueDate -NotePropertyValue $target -Force
+        if ($item.repeat -eq 'monthly') { $item | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue $date.Day -Force }
         $item | Add-Member -NotePropertyName updatedAt -NotePropertyValue $stamp -Force
         $changed[[string]$task.id]=$item
         New-SyncOperation 'PATCH' ('/v1/tasks/'+$task.id) @{dueDate=$target; base=@{dueDate=$task.dueDate}}
@@ -1157,6 +1188,86 @@ function Set-BulkReschedule([string[]]$ids, [datetime]$date) {
     $items=@(foreach ($task in $script:tasks) { if ($changed.ContainsKey([string]$task.id)) { $changed[[string]$task.id] } else { $task } })
     Save-Tasks $items $ops
     $orders.Count
+}
+
+function Set-TaskArchive([string[]]$ids,[bool]$archived) {
+    if ($script:syncState -and -not $script:supportsArchive) { throw '当前服务暂不支持归档，请先完成同步。' }
+    $changes=@{}
+    $stamp=[DateTimeOffset]::UtcNow.ToString('o')
+    $ops=@(foreach($task in $script:tasks) {
+        if ($task.id -notin $ids -or -not $task.completedAt -or [bool]$task.archivedAt -eq $archived) {continue}
+        $copy=$task.PSObject.Copy()
+        $copy | Add-Member -NotePropertyName archivedAt -NotePropertyValue $(if($archived){$stamp}) -Force
+        $copy | Add-Member -NotePropertyName updatedAt -NotePropertyValue $stamp -Force
+        $changes[[string]$task.id]=$copy
+        New-SyncOperation 'PATCH' ('/v1/tasks/'+$task.id) @{archived=$archived}
+    })
+    if (-not $changes.Count) {return 0}
+    $items=@(foreach($task in $script:tasks) { if($changes.ContainsKey([string]$task.id)){$changes[[string]$task.id]}else{$task} })
+    Save-Tasks $items $ops
+    $changes.Count
+}
+
+function Get-ArchiveMonth($task) {
+    try { ([DateTimeOffset]::Parse([string]$task.completedAt)).ToLocalTime().ToString('yyyy-MM') } catch { '' }
+}
+
+function Refresh-ArchiveDialog($window,[switch]$KeepMonths) {
+    $mode=$window.FindName('ArchiveMode');$month=$window.FindName('ArchiveMonth');$list=$window.FindName('ArchiveRows')
+    $archived=$mode.SelectedIndex -eq 1
+    $tasks=@($script:tasks | Where-Object { $_.completedAt -and [bool]$_.archivedAt -eq $archived })
+    $selected=[string]$month.SelectedItem
+    if (-not $KeepMonths) {
+        $window.Tag.refreshing=$true
+        $month.ItemsSource=@($tasks | ForEach-Object {Get-ArchiveMonth $_} | Where-Object {$_} | Sort-Object -Descending -Unique)
+        $month.SelectedIndex=if ($selected -and $selected -in $month.ItemsSource) {[Array]::IndexOf([object[]]$month.ItemsSource,$selected)}elseif($month.Items.Count){0}else{-1}
+        $window.Tag.refreshing=$false
+    }
+    $list.ItemsSource=@($tasks | Where-Object { (Get-ArchiveMonth $_) -eq [string]$month.SelectedItem } | Sort-Object completedAt -Descending)
+    $window.FindName('ArchiveSummary').Text="本月 $($list.Items.Count) 项 · 归档不会删除待办"
+    $window.FindName('ArchiveSelected').Content=if ($archived) {'恢复选中'}else{'归档选中'}
+    $window.FindName('ArchiveAll').Content=if ($archived) {'恢复本月'}else{'归档本月'}
+    $window.FindName('ArchiveSelected').IsEnabled=$list.SelectedItems.Count -gt 0
+    $window.FindName('ArchiveAll').IsEnabled=$list.Items.Count -gt 0
+}
+
+function Open-TaskArchive($owner) {
+    if($script:syncState -and -not $script:supportsArchive){Set-Status '归档需要新版同步服务，请先完成同步。';return}
+    $markup=@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="待办归档" Width="620" Height="480" MinWidth="500" MinHeight="360" WindowStartupLocation="CenterOwner" Background="#F6F9F6" FontFamily="Microsoft YaHei UI">
+<Grid Margin="20"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+<StackPanel Orientation="Horizontal"><ComboBox x:Name="ArchiveMode" Width="135" SelectedIndex="0" Margin="0,0,12,0"><ComboBoxItem Content="未归档"/><ComboBoxItem Content="已归档"/></ComboBox><ComboBox x:Name="ArchiveMonth" Width="130"/></StackPanel>
+<TextBlock Grid.Row="1" x:Name="ArchiveSummary" Margin="0,12,0,12" Foreground="#536B60"/>
+<ListBox Grid.Row="2" x:Name="ArchiveRows" SelectionMode="Extended" VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True">
+<ListBox.ItemTemplate><DataTemplate><StackPanel Margin="4,6"><TextBlock Text="{Binding title}" FontSize="15" TextWrapping="Wrap"/><TextBlock Text="{Binding dueDate}" Foreground="#586F65" FontSize="12"/></StackPanel></DataTemplate></ListBox.ItemTemplate></ListBox>
+<StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"><Button x:Name="ArchiveSelected" Content="归档选中" Padding="14,7" Margin="0,0,8,0"/><Button x:Name="ArchiveAll" Content="归档本月" Padding="14,7" Margin="0,0,8,0"/><Button x:Name="ArchiveClose" Content="关闭" Padding="14,7"/></StackPanel>
+</Grid></Window>
+"@
+    $window=[Windows.Markup.XamlReader]::Parse($markup);$window.Owner=$owner;$window.Tag=@{refreshing=$false}
+    $window.FindName('ArchiveMode').Tag=$window
+    $window.FindName('ArchiveMode').Add_SelectionChanged({param($sender,$e) if(-not $sender.Tag.Tag.refreshing){Refresh-ArchiveDialog $sender.Tag}})
+    $window.FindName('ArchiveMonth').Tag=$window
+    $window.FindName('ArchiveMonth').Add_SelectionChanged({param($sender,$e) if(-not $sender.Tag.Tag.refreshing){Refresh-ArchiveDialog $sender.Tag -KeepMonths}})
+    $window.FindName('ArchiveRows').Tag=$window
+    $window.FindName('ArchiveRows').Add_SelectionChanged({param($sender,$e) $sender.Tag.FindName('ArchiveSelected').IsEnabled=$sender.SelectedItems.Count -gt 0})
+    foreach($name in @('ArchiveSelected','ArchiveAll')){
+        $button=$window.FindName($name);$button.Tag=$window
+        $button.Add_Click({param($sender,$e)
+            $window=$sender.Tag;$list=$window.FindName('ArchiveRows')
+            $ids=@(if($sender.Name -eq 'ArchiveAll'){$list.Items | ForEach-Object id}else{$list.SelectedItems | ForEach-Object id})
+            if(-not $ids.Count){return}
+            $archived=$window.FindName('ArchiveMode').SelectedIndex -eq 0
+            try {
+                $count=Set-TaskArchive $ids $archived
+                if($count){Refresh-Views;Set-Status "已处理 $count 项归档记录"}
+                Refresh-ArchiveDialog $window
+            } catch {[void][Windows.MessageBox]::Show($window,$_.Exception.Message,'归档未完成')}
+        })
+    }
+    $window.FindName('ArchiveClose').Tag=$window
+    $window.FindName('ArchiveClose').Add_Click({param($sender,$e)$sender.Tag.Close()})
+    Refresh-ArchiveDialog $window
+    [void]$window.ShowDialog()
 }
 
 function Move-TaskToRecentlyDeleted([string]$id) {
@@ -1306,6 +1417,9 @@ function Get-FailedTaskFieldName([string]$field) {
         'dueDate' { '到期日期' }
         'priority' { '优先级' }
         'repeat' { '重复频率' }
+        'repeatWorkdays' { '工作日重复' }
+        'repeatAnchor' { '每月重复日期' }
+        'archived' { '归档状态' }
         'tags' { '标签' }
         { $_ -in @('missing-list','listId') } { '所属清单' }
     }
@@ -1317,7 +1431,7 @@ function Focus-FailedTaskField([string]$field) {
         'notes' { $notesInput }
         'dueDate' { $dateInput }
         'priority' { $priorityInput }
-        'repeat' { $main.FindName('TaskRepeat') }
+        { $_ -in @('repeat','repeatWorkdays','repeatAnchor') } { $main.FindName('TaskRepeat') }
         'tags' { $main.FindName('TaskTags') }
         { $_ -in @('missing-list','listId') } { $main.FindName('TaskList') }
     }
@@ -1368,8 +1482,16 @@ function Resolve-TaskConflict($operation, [bool]$keepLocal) {
     }
     if (-not $hasConflicts) { throw '此冲突已发生变化，请重新打开。' }
     if (-not $keepLocal -and (Test-OperationField $operation.conflicts 'dueDate') -and -not $basis.dueDate -and $operation.body.repeat -in @('daily','weekly','monthly')) {
-        $fields.repeat = 'none'
-        if ($replacement -and -not $replacement.dueDate) { $replacement.repeat = 'none' }
+        $fields.repeat = 'none'; $fields.repeatWorkdays=$false; $fields.repeatAnchor=$null
+        if ($replacement -and -not $replacement.dueDate) {
+            $replacement.repeat = 'none'
+            $replacement | Add-Member -NotePropertyName repeatWorkdays -NotePropertyValue $false -Force
+            $replacement | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue $null -Force
+        }
+    }
+    if (-not $keepLocal -and (Test-OperationField $operation.conflicts 'dueDate') -and $basis.dueDate -and $replacement -and $replacement.repeat -eq 'monthly') {
+        $fields.repeatAnchor=$null
+        $replacement | Add-Member -NotePropertyName repeatAnchor -NotePropertyValue ([datetime]$basis.dueDate).Day -Force
     }
     Repair-SyncOperation $operation $fields $replacement -KeepLaterEdits
     Refresh-Views
@@ -1819,7 +1941,10 @@ function Set-Editor($task) {
     } else { Read-TaskDueDate $task }
     if (-not $task -and $script:filter -eq 'TodayFilter') { $dateInput.SelectedDate = [datetime]::Today }
     $main.FindName('TaskList').SelectedValue = [string]$task.listId
-    $main.FindName('TaskRepeat').SelectedIndex = [Math]::Max(0, [array]::IndexOf(@('none','daily','weekly','monthly'), [string]$task.repeat))
+    $repeatBox=$main.FindName('TaskRepeat')
+    $repeatBox.Items[3].Content=if($task.repeat -eq 'monthly' -and $task.repeatAnchor){"每月（$($task.repeatAnchor)日）"}else{'每月'}
+    $repeatBox.Items[4].IsEnabled= -not $script:syncState -or $script:supportsRepeatWorkdays -or [bool]$task.repeatWorkdays
+    $repeatBox.SelectedIndex = if ($task.repeat -eq 'daily' -and $task.repeatWorkdays) { 4 } else { [Math]::Max(0, [array]::IndexOf(@('none','daily','weekly','monthly'), [string]$task.repeat)) }
     $dateInput.DisplayDate = if ($dateInput.SelectedDate) { $dateInput.SelectedDate } else { [DateTime]::Today }
     $submit.Content = '添加'
     $main.FindName('TaskTemplates').Visibility = if ($task) { 'Collapsed' } else { 'Visible' }
@@ -1851,7 +1976,9 @@ function Submit-Task {
         $priority = [Math]::Max(0, $priorityInput.SelectedIndex)
         $listId = $main.FindName('TaskList').SelectedValue
         if (-not $listId) { $listId = $null }
-        $repeat = @('none','daily','weekly','monthly')[[Math]::Max(0, $main.FindName('TaskRepeat').SelectedIndex)]
+        $repeatIndex=[Math]::Max(0,$main.FindName('TaskRepeat').SelectedIndex)
+        $repeatWorkdays=$repeatIndex -eq 4
+        $repeat = @('none','daily','weekly','monthly','daily')[$repeatIndex]
         $tagInput=$main.FindName('TaskTags')
         $existing=if ($script:editingId) { Find-Task $script:editingId }
         $tags=@(if (-not (Can-UseTags) -or $tagInput.Text -ceq (@($existing.tags) -join '、')) { $existing.tags } else {
@@ -1864,17 +1991,22 @@ function Submit-Task {
             if ($script:editingFailedOperation) {
                 if ($title.Length -gt 160 -or $notes.Length -gt 1000) { throw '标题最多 160 字，备注最多 1000 字。' }
                 $fields = @{ title=$title; dueDate=$dueDate; notes=$notes; priority=$priority; listId=$listId; repeat=$repeat }
+                if ($script:supportsRepeatWorkdays -and $repeat -eq 'daily') { $fields.repeatWorkdays=$repeatWorkdays }
+                if ($script:supportsRepeatWorkdays -and $repeat -eq 'monthly') {
+                    $fields.repeatAnchor=if ($task.repeat -eq 'monthly' -and $task.dueDate -eq $dueDate -and $task.repeatAnchor) { [int]$task.repeatAnchor } else { ([datetime]$dueDate).Day }
+                }
+
                 if ((Can-UseTags) -and (Get-TaskTagKey $task.tags) -cne (Get-TaskTagKey $tags)) { $fields.tags=$tags }
                 $replacement = $task.PSObject.Copy()
                 foreach ($name in $fields.Keys) { $replacement | Add-Member -NotePropertyName $name -NotePropertyValue $fields[$name] -Force }
                 $replacement.updatedAt = [DateTimeOffset]::UtcNow.ToString('o')
                 Repair-SyncOperation $script:editingFailedOperation $fields $replacement
             } else {
-                Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat -tags $tags
+                Update-Task $task $title $task.completedAt $dueDate $notes $priority $listId $repeat -tags $tags -repeatWorkdays $repeatWorkdays
                 if ($task.dueDate -ne $dueDate) { Set-TaskUndo $task 'date' $dueDate }
             }
         } else {
-            Add-Task $title $dueDate $notes $priority $listId $repeat -tags $tags
+            Add-Task $title $dueDate $notes $priority $listId $repeat -tags $tags -repeatWorkdays $repeatWorkdays
             if ($script:filter -eq 'DoneFilter' -or
                 ($script:filter -eq 'TodayFilter' -and $dateInput.SelectedDate -ne [DateTime]::Today) -or
                 ($script:filter -eq 'OverdueFilter' -and (-not $dueDate -or $dateInput.SelectedDate -ge [DateTime]::Today))) {
@@ -1891,7 +2023,13 @@ function Submit-Task {
 }
 
 function New-Brush([string]$color) {
-    [Windows.Media.BrushConverter]::new().ConvertFromString($color)
+    if(-not $script:brushCache){$script:brushCache=@{}}
+    if(-not $script:brushCache.ContainsKey($color)){
+        $brush=[Windows.Media.BrushConverter]::new().ConvertFromString($color)
+        if($brush.CanFreeze){$brush.Freeze()}
+        $script:brushCache[$color]=$brush
+    }
+    $script:brushCache[$color]
 }
 
 function Open-ButtonMenu($button) {
@@ -1913,7 +2051,73 @@ function Confirm-TaskDeletion([string]$id) {
     } catch { Set-Status '无法保存删除操作，请重试。' }
 }
 
+# A bounded row window exposes all results through explicit paging. Keep a separate page for each view.
+# No dispatcher callback is scheduled while rebuilding, and only row controls in the current window exist.
+function Get-TaskRowPage([object[]]$items, [int]$page, [int]$pageSize) {
+    $count=@($items).Count
+    $pages=[Math]::Max(1,[int][Math]::Ceiling($count/[double]$pageSize))
+    $page=[Math]::Max(0,[Math]::Min($page,$pages-1))
+    $start=$page*$pageSize
+    $rows=@(if ($count) { $items[$start..([Math]::Min($count-1,$start+$pageSize-1))] })
+    [pscustomobject]@{page=$page;pages=$pages;count=$count;rows=$rows}
+}
+
+function New-RowPager($state,[scriptblock]$onNavigate) {
+    $pager=[Windows.Controls.StackPanel]::new()
+    $pager.Orientation='Horizontal'
+    $pager.HorizontalAlignment='Center'
+    $pager.Margin=[Windows.Thickness]::new(0,8,0,8)
+    $pager.Tag="$($state.key)|$($state.page)|$($state.pages)|$($state.count)"
+    $previous=[Windows.Controls.Button]::new();$previous.Content='‹ 上一页'
+    $previous.Padding=[Windows.Thickness]::new(8,3,8,3)
+    $previous.IsEnabled=$state.page -gt 0
+    $previous.Tag=@{state=$state;target=$state.page-1}
+    $previous.Add_Click($onNavigate)
+    $next=[Windows.Controls.Button]::new();$next.Content='下一页 ›'
+    $next.Padding=[Windows.Thickness]::new(8,3,8,3)
+    $next.IsEnabled=$state.page -lt $state.pages-1
+    $next.Tag=@{state=$state;target=$state.page+1}
+    $next.Add_Click($onNavigate)
+    $label=[Windows.Controls.TextBlock]::new()
+    $label.Text="/$($state.pages) · 共 $($state.count) 项"
+    $label.VerticalAlignment='Center';$label.Margin=[Windows.Thickness]::new(8,0,8,0)
+    $pageChoice=[Windows.Controls.ComboBox]::new()
+    $pageChoice.ItemsSource=@(1..$state.pages);$pageChoice.SelectedIndex=$state.page
+    $pageChoice.Margin=[Windows.Thickness]::new(8,0,0,0);$pageChoice.Width=55
+    $pageChoice.Tag=@{state=$state;target=$state.page}
+    $pageChoice.Add_SelectionChanged({
+        param($sender,$e)
+        if ($sender.SelectedIndex -lt 0 -or $sender.SelectedIndex -eq $sender.Tag.state.page) {return}
+        $sender.Tag.target=$sender.SelectedIndex
+        if ($sender.Tag.state.key -eq 'browse-groups') {
+            $script:rowPages['browse-groups']=$sender.SelectedIndex
+            $main.FindName('BrowseRows').Tag=$null;Refresh-Views -MainOnly
+            $main.FindName('BrowseScroll').ScrollToTop()
+        } else {
+            $script:rowPages[$sender.Tag.state.key]=$sender.SelectedIndex
+            if ($sender.Tag.state.key -like 'browse/*') {$main.FindName('BrowseRows').Tag=$null}
+            Refresh-Views -MainOnly:(-not $sender.Tag.state.compact)
+            if ($sender.Tag.state.key -like 'main/*') {$main.FindName('MainTaskScroll').ScrollToTop()}
+            elseif($sender.Tag.state.key -eq 'mini' -and $script:mini){$script:mini.FindName('MiniTaskScroll').ScrollToTop()}
+        }
+    })
+    [void]$pager.Children.Add($previous);[void]$pager.Children.Add($pageChoice);[void]$pager.Children.Add($label);[void]$pager.Children.Add($next)
+    $pager
+}
+
 function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
+    # All callers, including browse groups, are bounded; no user data is discarded.
+    if (-not $script:rowPages) { $script:rowPages=@{} }
+    $key=if ($panel.Name -eq 'TaskRows') {
+        $scope=if ($searchBox.Text.Trim() -and $main.FindName('SearchScope').SelectedIndex -eq 1) {'global'}else{$script:filter}
+        $viewDate=if($scope -eq 'CalendarFilter' -and $script:calendarDate){$script:calendarDate.ToString('yyyy-MM-dd')}else{''}
+        "main/$scope/$viewDate/$($searchBox.Text.Trim())"
+    } elseif ($panel.Name -eq 'MiniRows') { 'mini' } elseif ($panel.Tag -is [string]) { $panel.Tag } else { 'browse/other' }
+    if ($script:rowPages.Count -gt 250 -and -not $script:rowPages.ContainsKey($key)) { $script:rowPages.Clear() }
+    $page=Get-TaskRowPage $items ([int]$script:rowPages[$key]) $(if($compact){18}elseif($panel.Name -eq 'TaskRows'){24}else{18})
+    $script:rowPages[$key]=$page.page
+    if ($panel.Name -in @('TaskRows','MiniRows')) { $panel.Tag=@{key=$key;page=$page.page;pages=$page.pages;compact=$compact} }
+    $items=$page.rows
     $cached = @{}
     foreach ($child in $panel.Children) {
         if ($child.Tag -and $child.Tag.id) { $cached[[string]$child.Tag.id] = $child }
@@ -1947,14 +2151,15 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         $tagKey=Get-TaskTagKey $task.tags
         $listName=if($task.listId){$listNames[[string]$task.listId]}
         $reuse=$cached[[string]$task.id]
+        $archiveAvailable=-not $script:syncState -or $script:supportsArchive
         if ($reuse -and $reuse.Tag.day -ceq $day -and $reuse.Tag.title -ceq $task.title -and
             $reuse.Tag.dueDate -ceq $task.dueDate -and $reuse.Tag.completed -eq [bool]$task.completedAt -and
-            $reuse.Tag.notes -ceq $task.notes -and $reuse.Tag.priority -eq $task.priority -and $reuse.Tag.tags -ceq $tagKey -and $reuse.Tag.listId -ceq $task.listId -and $reuse.Tag.listName -ceq $listName) {
+            $reuse.Tag.archiveAvailable -eq $archiveAvailable -and $reuse.Tag.notes -ceq $task.notes -and $reuse.Tag.priority -eq $task.priority -and $reuse.Tag.tags -ceq $tagKey -and $reuse.Tag.listId -ceq $task.listId -and $reuse.Tag.listName -ceq $listName) {
             $wanted.Add($reuse)
             continue
         }
         $row = [Windows.Controls.Border]::new()
-        $row.Tag = @{ id=[string]$task.id; day=$day; title=$task.title; dueDate=$task.dueDate; completed=[bool]$task.completedAt; notes=$task.notes; priority=$task.priority; tags=$tagKey; listId=$task.listId; listName=$listName }
+        $row.Tag = @{ id=[string]$task.id; day=$day; title=$task.title; dueDate=$task.dueDate; completed=[bool]$task.completedAt; notes=$task.notes; priority=$task.priority; tags=$tagKey; listId=$task.listId; listName=$listName; archiveAvailable=$archiveAvailable }
         $row.Background = New-Brush '#FAFCFA'
         $row.BorderBrush = New-Brush '#E2EBE5'
         $row.BorderThickness = [Windows.Thickness]::new(1)
@@ -2003,6 +2208,19 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
             $edit.Tag = $task.id
             $edit.Add_Click($editTask)
             [void]$actions.ContextMenu.Items.Add($edit)
+            if ($task.completedAt -and -not $task.archivedAt -and (-not $script:syncState -or $script:supportsArchive)) {
+                $archive=[Windows.Controls.MenuItem]::new(); $archive.Style=$main.FindResource('TaskMenuItem')
+                $archive.Header='归档';$archive.Tag=$task.id
+                $archive.Add_Click({param($sender,$e)
+                    try {
+                        if (Set-TaskArchive @([string]$sender.Tag) $true) {
+                            if ($script:editingId -eq $sender.Tag) { Set-Editor $null }
+                            Refresh-Views; Set-Status '已归档，可在归档中恢复。'
+                        }
+                    } catch {Set-Status $_.Exception.Message}
+                })
+                [void]$actions.ContextMenu.Items.Add($archive)
+            }
             $move=[Windows.Controls.MenuItem]::new()
             $move.Style=$main.FindResource('TaskMenuItem')
             $move.Icon=[Windows.Controls.TextBlock]::new(); $move.Icon.FontFamily=[Windows.Media.FontFamily]::new('Segoe MDL2 Assets'); $move.Icon.FontSize=13; $move.Icon.Text=[char]0xE8FD
@@ -2191,6 +2409,20 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
         $row.Child = $layout
         $wanted.Add($row)
     }
+    if ($page.pages -gt 1) {
+        $pagerState=@{page=$page.page;pages=$page.pages;count=$page.count;key=$key;compact=$compact}
+        $pagerKey="$key|$($page.page)|$($page.pages)|$($page.count)"
+        $pager=$panel.Children | Where-Object { $_ -is [Windows.Controls.StackPanel] -and $_.Tag -ceq $pagerKey } | Select-Object -First 1
+        if (-not $pager) { $pager=New-RowPager $pagerState {
+            param($sender,$e)
+            $script:rowPages[$sender.Tag.state.key]=$sender.Tag.target
+            if ($sender.Tag.state.key -like 'browse/*') { $main.FindName('BrowseRows').Tag=$null }
+            Refresh-Views -MainOnly:(-not $sender.Tag.state.compact)
+            if ($sender.Tag.state.key -like 'main/*') { $main.FindName('MainTaskScroll').ScrollToTop() }
+            elseif($sender.Tag.state.key -eq 'mini' -and $script:mini){$script:mini.FindName('MiniTaskScroll').ScrollToTop()}
+        } }
+        $wanted.Add($pager)
+    }
     # Keep unchanged row controls (and their focus) in place, rather than rebuilding the list on each sync.
     $keep = [Collections.Generic.HashSet[Windows.UIElement]]::new()
     foreach ($row in $wanted) { [void]$keep.Add($row) }
@@ -2206,15 +2438,39 @@ function Add-TaskRows($panel, [object[]]$items, [bool]$compact) {
     }
 }
 
+# Keep natural wheel navigation between bounded windows; the page dropdown gives direct random access.
+function Move-TaskRowsOnWheel($scroll,$eventArgs) {
+    $panel=if($scroll.Name -eq 'MainTaskScroll'){$main.FindName('TaskRows')}elseif($scroll.Name -eq 'MiniTaskScroll'){$script:mini.FindName('MiniRows')}
+    if(-not $panel -or $panel.Tag -isnot [Collections.IDictionary] -or $panel.Tag.pages -le 1){return}
+    $state=$panel.Tag
+    $direction=if($eventArgs.Delta -lt 0 -and $scroll.VerticalOffset -ge $scroll.ScrollableHeight-1 -and $state.page -lt $state.pages-1){1}
+        elseif($eventArgs.Delta -gt 0 -and $scroll.VerticalOffset -le 1 -and $state.page -gt 0){-1}else{0}
+    if(-not $direction){return}
+    $eventArgs.Handled=$true
+    $script:rowPages[$state.key]=$state.page+$direction
+    Refresh-Views -MainOnly:(-not $state.compact)
+    $scroll.UpdateLayout()
+    if($direction -gt 0){$scroll.ScrollToTop()}else{$scroll.ScrollToBottom()}
+}
+
+function Get-TaskDisplayOrder([object[]]$items,[datetime]$today=[datetime]::Today) {
+    $deadline=$today.AddDays(3).ToString('yyyy-MM-dd')
+    $items | Where-Object { $_ -and -not $_.archivedAt } |
+        Sort-Object @{Expression={if($_.completedAt){3}elseif([int]$_.priority -gt 0){0}elseif($_.dueDate -and $_.dueDate -le $deadline){1}else{2}}},
+            @{Expression={-[int]$_.priority}}, @{Expression={if($_.dueDate){[string]$_.dueDate}else{'9999'}}},
+            @{Expression='createdAt';Descending=$true}, id
+}
 function Refresh-Views([switch]$MainOnly) {
     if ($script:searchRefreshTimer) { $script:searchRefreshTimer.Stop() }
     Set-ListControls
-    $pending = @($script:tasks | Where-Object { -not $_.completedAt })
-    $done = @($script:tasks | Where-Object { $_.completedAt })
+    $ordered=@(Get-TaskDisplayOrder $script:tasks)
+    $pending=@($ordered | Where-Object {-not $_.completedAt})
+    $done=@($ordered | Where-Object {$_.completedAt})
+    $activeCount=$pending.Count+$done.Count
     $main.FindName('Remaining').Text = [string]$pending.Count
-    $main.FindName('CompletedSummary').Text = "已完成 $($done.Count) 项 · 共 $($script:tasks.Count) 项"
+    $main.FindName('CompletedSummary').Text = "已完成 $($done.Count) 项 · 共 $activeCount 项"
     $bar = $main.FindName('Completion')
-    $maximum = [Math]::Max(1, $script:tasks.Count)
+    $maximum = [Math]::Max(1, $activeCount)
     if ($bar.Maximum -ne $maximum) { $bar.Maximum = $maximum }
     if ($bar.Value -ne $done.Count) { $bar.Value = $done.Count }
 
@@ -2344,6 +2600,7 @@ function Add-BrowseGroup($panel, [string]$key, [object[]]$items, [bool]$card, [s
     }
     if ($items.Count -or -not $events.Count) {
         $rows = [Windows.Controls.StackPanel]::new()
+        $rows.Tag="browse/$key"
         Add-TaskRows $rows $items $false
         [void]$body.Children.Add($rows)
     }
@@ -2388,16 +2645,28 @@ function Show-BrowseTasks([object[]]$items) {
     $main.FindName('BrowseCards').FontWeight = if ($cards) { 'SemiBold' } else { 'Normal' }
     $main.FindName('BrowseList').FontWeight = if ($cards) { 'Normal' } else { 'SemiBold' }
     $panel = $main.FindName('BrowseRows')
+    if (-not $script:rowPages) { $script:rowPages=@{} }
     $panel.Children.Clear()
     if ($cards) {
         $key = $script:browseKey
         Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $true $events[$key]
     }
     else {
-        foreach ($key in $script:browseKeys) {
-            if ($groups[$key].Count -gt 0 -or $events.ContainsKey($key)) {
-                Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $false $events[$key]
-            }
+        $dateGroups=@($script:browseKeys | Where-Object { $groups[$_].Count -gt 0 -or $events.ContainsKey($_) })
+        $groupPage=Get-TaskRowPage $dateGroups ([int]$script:rowPages['browse-groups']) 5
+        $script:rowPages['browse-groups']=$groupPage.page
+        foreach ($key in $groupPage.rows) {
+            Add-BrowseGroup $panel $key ($groups[$key].ToArray()) $false $events[$key]
+        }
+        if ($groupPage.pages -gt 1) {
+            $groupState=@{page=$groupPage.page;pages=$groupPage.pages;count=$groupPage.count;key='browse-groups'}
+            [void]$panel.Children.Add((New-RowPager $groupState {
+                param($sender,$e)
+                $script:rowPages['browse-groups']=$sender.Tag.target
+                $main.FindName('BrowseRows').Tag=$null
+                Refresh-Views -MainOnly
+                $main.FindName('BrowseScroll').ScrollToTop()
+            }))
         }
         if (-not $panel.Children.Count) { Add-TaskRows $panel @() $false }
     }
@@ -2465,6 +2734,7 @@ function Show-Calendar($card, [bool]$mainView = $false) {
     $dateCache = @{}
     $selectedTasks = [Collections.Generic.List[string]]::new()
     foreach ($task in $script:tasks) {
+        if ($task.archivedAt) { continue }
         $dateKey = [string]$task.dueDate
         if (-not $dateCache.ContainsKey($dateKey)) { $dateCache[$dateKey] = Read-TaskDueDate $task }
         $due = $dateCache[$dateKey]
@@ -3456,6 +3726,8 @@ try {
             Set-Editor $null
         }
     })
+    $main.FindName('MainTaskScroll').Add_PreviewMouseWheel({param($sender,$e)Move-TaskRowsOnWheel $sender $e})
+    $main.FindName('TaskArchive').Add_Click({ Open-TaskArchive $main })
     foreach ($name in $taskFilters) {
         $main.FindName($name).Add_Click({
             param($sender, $eventArgs)

@@ -14,6 +14,7 @@ interface ListMutation {
 }
 export interface Todo {
   repeatAnchor?: number;
+  archivedAt?: string | null;
   listId?: string | null;
   repeat?: RepeatRule;
   repeatWorkdays?: boolean;
@@ -44,9 +45,16 @@ export interface Snapshot extends SyncState {
   lists?: TodoList[];
   tagsSupported?: boolean;
   repeatWorkdaysSupported?: boolean;
+  archiveSupported?: boolean;
+  incrementalSupported?: boolean;
+  delta?: boolean;
+  baseRevision?: number;
+  removedTaskIds?: string[];
 }
 
 export interface TaskFields {
+  archived?: boolean;
+  repeatAnchor?: number;
   listId?: string | null;
   repeat?: RepeatRule;
   repeatWorkdays?: boolean;
@@ -237,49 +245,54 @@ export class Cloud {
     await this.request('POST', '/v1/auth/logout');
   }
 
-  async tasks(): Promise<Snapshot> {
-    return JSON.parse(await this.request('GET', '/v1/tasks')) as Snapshot;
+  private taskPath(path: string, since?: number): string {
+    return since !== undefined && Number.isSafeInteger(since) && since >= 0 ?
+      path + '?since=' + since.toString() : path;
   }
 
-  async add(id: string, fields: TaskFields): Promise<Snapshot> {
+  async tasks(since?: number): Promise<Snapshot> {
+    return JSON.parse(await this.request('GET', this.taskPath('/v1/tasks', since))) as Snapshot;
+  }
+
+  async add(id: string, fields: TaskFields, since?: number): Promise<Snapshot> {
     const body: NewTodo = {
       id: id, title: fields.title, dueDate: fields.dueDate, notes: fields.notes, priority: fields.priority,
-      listId: fields.listId, repeat: fields.repeat, repeatWorkdays: fields.repeatWorkdays, tags: fields.tags
+      listId: fields.listId, repeat: fields.repeat, repeatWorkdays: fields.repeatWorkdays, repeatAnchor: fields.repeatAnchor, tags: fields.tags
     };
-    return JSON.parse(await this.request('POST', '/v1/tasks', JSON.stringify(body))) as Snapshot;
+    return JSON.parse(await this.request('POST', this.taskPath('/v1/tasks', since), JSON.stringify(body))) as Snapshot;
   }
 
-  async edit(id: string, changes: TaskFields, base?: EditBasis): Promise<Snapshot> {
+  async edit(id: string, changes: TaskFields, base?: EditBasis, since?: number): Promise<Snapshot> {
     const body: EditRequest = { title: changes.title, notes: changes.notes, dueDate: changes.dueDate,
-      listId: changes.listId, repeat: changes.repeat, repeatWorkdays: changes.repeatWorkdays, priority: changes.priority, tags: changes.tags, base: base };
-    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
+      listId: changes.listId, repeat: changes.repeat, repeatWorkdays: changes.repeatWorkdays, priority: changes.priority, tags: changes.tags, archived: changes.archived, repeatAnchor: changes.repeatAnchor, base: base };
+    return JSON.parse(await this.request('PATCH', this.taskPath('/v1/tasks/' + encodeURIComponent(id), since), JSON.stringify(body))) as Snapshot;
   }
 
-  async toggle(id: string, completed: boolean): Promise<Snapshot> {
+  async toggle(id: string, completed: boolean, since?: number): Promise<Snapshot> {
     const body: SetCompleted = { completed: completed };
-    return JSON.parse(await this.request('PATCH', '/v1/tasks/' + encodeURIComponent(id), JSON.stringify(body))) as Snapshot;
+    return JSON.parse(await this.request('PATCH', this.taskPath('/v1/tasks/' + encodeURIComponent(id), since), JSON.stringify(body))) as Snapshot;
   }
 
-  async remove(id: string): Promise<Snapshot> {
-    return JSON.parse(await this.request('DELETE', '/v1/tasks/' + encodeURIComponent(id))) as Snapshot;
+  async remove(id: string, since?: number): Promise<Snapshot> {
+    return JSON.parse(await this.request('DELETE', this.taskPath('/v1/tasks/' + encodeURIComponent(id), since))) as Snapshot;
   }
 
-  async merge(tasks: Todo[]): Promise<Snapshot> {
-    return JSON.parse(await this.request('POST', '/v1/tasks/merge', JSON.stringify({ tasks: tasks }))) as Snapshot;
+  async merge(tasks: Todo[], since?: number): Promise<Snapshot> {
+    return JSON.parse(await this.request('POST', this.taskPath('/v1/tasks/merge', since), JSON.stringify({ tasks: tasks }))) as Snapshot;
   }
 
-  async restore(id: string): Promise<Snapshot> {
-    return JSON.parse(await this.request('POST', '/v1/tasks/' + encodeURIComponent(id) + '/restore')) as Snapshot;
+  async restore(id: string, since?: number): Promise<Snapshot> {
+    return JSON.parse(await this.request('POST', this.taskPath('/v1/tasks/' + encodeURIComponent(id) + '/restore', since))) as Snapshot;
   }
 
-  async saveList(id: string, name: string, creating: boolean): Promise<Snapshot> {
+  async saveList(id: string, name: string, creating: boolean, since?: number): Promise<Snapshot> {
     const body: ListMutation = creating ? { id: id, name: name } : { name: name };
     const path = creating ? '/v1/lists' : '/v1/lists/' + encodeURIComponent(id);
-    return JSON.parse(await this.request(creating ? 'POST' : 'PATCH', path, JSON.stringify(body))) as Snapshot;
+    return JSON.parse(await this.request(creating ? 'POST' : 'PATCH', this.taskPath(path, since), JSON.stringify(body))) as Snapshot;
   }
 
-  async removeList(id: string): Promise<Snapshot> {
-    return JSON.parse(await this.request('DELETE', '/v1/lists/' + encodeURIComponent(id))) as Snapshot;
+  async removeList(id: string, since?: number): Promise<Snapshot> {
+    return JSON.parse(await this.request('DELETE', this.taskPath('/v1/lists/' + encodeURIComponent(id), since))) as Snapshot;
   }
 
   async calendarDelivery(): Promise<CalendarDelivery> {

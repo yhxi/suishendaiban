@@ -82,6 +82,7 @@ try {
 } finally { $wnd.Close() }
 'PASS: unaffected calendar cells retained; count, selected day and phone events refresh.'
 
+. ([scriptblock]::Create((Get-Function $source 'Get-TaskDisplayOrder')))
 . ([scriptblock]::Create((Get-Function $source 'Refresh-Views')))
 function Set-ListControls {}
 function Add-TaskRows($panel,$items,[bool]$compact) {

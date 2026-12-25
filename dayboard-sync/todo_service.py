@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs
 
 
 def now():
@@ -101,6 +102,15 @@ def fields(body, creating=False):
         if type(workdays) is not bool or (workdays and result.get("repeat", "daily") != "daily"):
             raise ApiError("400 Bad Request", "工作日重复仅适用于每日重复。")
         result["repeatWorkdays"] = workdays
+    if "archived" in body:
+        if type(body["archived"]) is not bool or (creating and body["archived"]):
+            raise ApiError("400 Bad Request", "Archive requires a completed task.", field="archived")
+        result["archived"] = body["archived"]
+    if "repeatAnchor" in body and body["repeatAnchor"] is not None:
+        anchor = body["repeatAnchor"]
+        if type(anchor) is not int or not 1 <= anchor <= 31 or result.get("repeat", "monthly") != "monthly":
+            raise ApiError("400 Bad Request", "Invalid monthly repeat anchor.", field="repeatAnchor")
+        result["repeatAnchor"] = anchor
     if creating or "tags" in body:
         result["tags"] = task_tags(body.get("tags", []))
     return result
@@ -248,6 +258,56 @@ class Workspace:
 
         self.setup_repeat_workdays()
         self.setup_calendar_receipt()
+        self.setup_delta_archive()
+
+    def setup_delta_archive(self):
+        # One row per changed id is sufficient: delta sends the latest authoritative row
+        # or tombstone, not historical events. The migration floor forbids deltas from
+        # caches predating journal initialization. Trigger writes share the task mutation
+        # transaction, including rollbacks and writes by legacy service versions.
+        # A completed transactional schema marker avoids taking a write lock on
+        # subsequent Workspace initialization. Account objects are also cached
+        # per service process; this fast path mainly benefits worker restarts.
+        def migrated(db):
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(delta_metadata)")}
+            if "schemaVersion" not in columns:
+                return False
+            row = db.execute("SELECT schemaVersion FROM delta_metadata WHERE singleton=1").fetchone()
+            return bool(row and row["schemaVersion"] == 1)
+
+        with self.transaction() as db:
+            if migrated(db):
+                return
+        with self.transaction(write=True) as db:
+            if migrated(db):
+                return
+            db.execute("""CREATE TABLE IF NOT EXISTS task_archive (
+                          id TEXT PRIMARY KEY, archivedAt TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS task_changes (
+                          id TEXT PRIMARY KEY, revision INTEGER NOT NULL)""")
+            db.execute("CREATE INDEX IF NOT EXISTS task_changes_revision ON task_changes(revision)")
+            db.execute("""CREATE TABLE IF NOT EXISTS delta_metadata (
+                          singleton INTEGER PRIMARY KEY CHECK(singleton=1), floor INTEGER NOT NULL,
+                          schemaVersion INTEGER NOT NULL DEFAULT 0)""")
+            if "schemaVersion" not in {row["name"] for row in db.execute("PRAGMA table_info(delta_metadata)")}:
+                db.execute("ALTER TABLE delta_metadata ADD COLUMN schemaVersion INTEGER NOT NULL DEFAULT 0")
+            db.execute("INSERT OR IGNORE INTO delta_metadata(singleton,floor,schemaVersion) VALUES (1,?,0)",
+                       (self.revision(db),))
+            for table in ("tasks", "task_organization", "task_tags", "deleted_tasks", "task_archive"):
+                for action in ("INSERT", "UPDATE", "DELETE"):
+                    row = "OLD" if action == "DELETE" else "NEW"
+                    db.execute(f"""CREATE TRIGGER IF NOT EXISTS delta_{table}_{action.lower()}
+                                AFTER {action} ON {table} BEGIN
+                                UPDATE task_changes SET revision=(SELECT revision+1 FROM workspace WHERE singleton=1)
+                                  WHERE id={row}.id;
+                                INSERT INTO task_changes(id,revision)
+                                  SELECT {row}.id, (SELECT revision+1 FROM workspace WHERE singleton=1)
+                                  WHERE NOT EXISTS(SELECT 1 FROM task_changes WHERE id={row}.id);
+                                END""")
+            # Even an older service binary must unarchive a reopened occurrence.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS archive_reopen AFTER UPDATE OF completedAt ON tasks
+                          WHEN NEW.completedAt IS NULL BEGIN DELETE FROM task_archive WHERE id=NEW.id; END""")
+            db.execute("UPDATE delta_metadata SET schemaVersion=1 WHERE singleton=1")
 
     def setup_repeat_workdays(self):
         # Preserve positional inserts in the legacy tasks table. The metadata migration
@@ -293,28 +353,41 @@ class Workspace:
     def revision(db):
         return db.execute("SELECT revision FROM workspace WHERE singleton = 1").fetchone()[0]
 
-    def snapshot(self, db, include_tasks=False):
+    def snapshot(self, db, include_tasks=False, since=None):
         snapshot = {"revision": self.revision(db), "windows": None, "harmony": None,
-                    "repeatWorkdaysSupported": True}
+                    "repeatWorkdaysSupported": True, "archiveSupported": True, "incrementalSupported": True}
         for row in db.execute("SELECT platform, revision, checkedAt FROM clients"):
             snapshot[row["platform"]] = {"revision": row["revision"], "checkedAt": row["checkedAt"]}
         if include_tasks:
+            floor = db.execute("SELECT floor FROM delta_metadata WHERE singleton=1").fetchone()[0]
+            delta = type(since) is int and floor <= since <= snapshot["revision"]
+            filter_sql = " AND t.id IN (SELECT id FROM task_changes WHERE revision>? AND revision<=?)" if delta else ""
+            params = (since, snapshot["revision"]) if delta else ()
             tasks = []
             for row in db.execute(
                 """SELECT t.*, o.listId, COALESCE(o.repeat, 'none') AS repeat,
                           COALESCE(o.repeatWorkdays, 0) AS repeatWorkdays,
                           CASE WHEN o.repeat = 'monthly' THEN o.repeatAnchor ELSE NULL END AS repeatAnchor,
-                          COALESCE(g.tags, '[]') AS tags
+                          COALESCE(g.tags, '[]') AS tags,
+                          CASE WHEN t.completedAt IS NOT NULL THEN a.archivedAt ELSE NULL END AS archivedAt
                    FROM tasks t LEFT JOIN task_organization o ON t.id=o.id
                    LEFT JOIN task_tags g ON t.id=g.id
-                   WHERE t.id NOT IN (SELECT id FROM deleted_tasks)
-                   ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id"""
+                   LEFT JOIN task_archive a ON t.id=a.id
+                   WHERE t.id NOT IN (SELECT id FROM deleted_tasks)""" + filter_sql +
+                " ORDER BY t.completedAt IS NOT NULL, t.createdAt DESC, t.id", params
             ):
                 task = dict(row)
                 task["repeatWorkdays"] = task["repeat"] == "daily" and bool(task["repeatWorkdays"])
                 task["tags"] = json.loads(task["tags"])
                 tasks.append(task)
             snapshot["tasks"] = tasks
+            if delta:
+                snapshot.update(delta=True, baseRevision=since)
+                snapshot["removedTaskIds"] = [row["id"] for row in db.execute(
+                    """SELECT c.id FROM task_changes c LEFT JOIN tasks t ON t.id=c.id
+                       LEFT JOIN deleted_tasks d ON d.id=c.id
+                       WHERE c.revision>? AND c.revision<=? AND (t.id IS NULL OR d.id IS NOT NULL)
+                       ORDER BY c.id""", params)]
             snapshot["tagsSupported"] = True
             snapshot["lists"] = [dict(row) for row in db.execute("SELECT id, name FROM lists ORDER BY name, id")]
         return snapshot
@@ -375,9 +448,9 @@ class Workspace:
                 self.ensure_calendar_receipt(db, row)
             return {"events": json.loads(row["events"]) if row else [], **self.calendar_delivery(db, row)}
 
-    def get(self):
+    def get(self, since=None):
         with self.transaction() as db:
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
     @staticmethod
     def valid_list(db, identifier):
@@ -423,7 +496,7 @@ class Workspace:
                db.execute("SELECT name FROM lists WHERE id<>?", (identifier,))):
             raise ApiError("409 Conflict", "已有同名清单，请换一个名称。", field="listName")
 
-    def mutate_list(self, identifier, method, body=None):
+    def mutate_list(self, identifier, method, body=None, since=None):
         identifier = task_id(identifier)
         name = list_name(body) if method != "DELETE" else None
         with self.transaction(write=True) as db:
@@ -455,9 +528,9 @@ class Workspace:
                 changed = True
             if changed:
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
-    def create(self, body):
+    def create(self, body, since=None):
         identifier = task_id(body.get("id"))
         data = fields(body, creating=True)
         with self.transaction(write=True) as db:
@@ -468,7 +541,7 @@ class Workspace:
                 if repeat != "none" and not due:
                     raise ApiError("400 Bad Request", "重复待办须设置日期。")
                 timestamp = now()
-                anchor = date.fromisoformat(due).day if repeat == "monthly" else None
+                anchor = (data.get("repeatAnchor") or date.fromisoformat(due).day) if repeat == "monthly" else None
                 db.execute("""INSERT INTO tasks (id,title,dueDate,completedAt,createdAt,updatedAt,notes,priority)
                               VALUES (?,?,?,NULL,?,?,?,?)""",
                            (identifier, data["title"], due, timestamp, timestamp, data["notes"], data["priority"]))
@@ -476,9 +549,9 @@ class Workspace:
                               data["repeatWorkdays"])
                 self.save_tags(db, identifier, data["tags"])
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
-    def patch(self, identifier, body):
+    def patch(self, identifier, body, since=None):
         data = fields(body)
         base = body.get("base")
         if base is not None:
@@ -494,7 +567,7 @@ class Workspace:
                 raise ApiError("404 Not Found", "这条待办不存在。")
             if db.execute("SELECT 1 FROM deleted_tasks WHERE id = ?", (identifier,)).fetchone():
                 # Acknowledge queued edits from older clients without resurrecting deleted tasks.
-                return self.snapshot(db, include_tasks=True)
+                return self.snapshot(db, include_tasks=True, since=since)
             conflicts = {key: current[key] for key, original in (base or {}).items()
                          if current[key] != original and current[key] != data[key]}
             if conflicts:
@@ -520,14 +593,22 @@ class Workspace:
             workdays = data.get("repeatWorkdays", current_workdays if repeat == "daily" else False)
             if workdays and repeat != "daily":
                 raise ApiError("400 Bad Request", "工作日重复仅适用于每日重复。")
+            if "repeatAnchor" in data and repeat != "monthly":
+                raise ApiError("400 Bad Request", "Invalid monthly repeat anchor.", field="repeatAnchor")
             anchor = None
+            current_anchor = metadata["repeatAnchor"] if metadata and current_repeat == "monthly" else None
             if repeat == "monthly":
-                anchor = metadata["repeatAnchor"] if metadata and due_date == current["dueDate"] else None
+                anchor = data.get("repeatAnchor") or (current_anchor if due_date == current["dueDate"] else None)
                 anchor = anchor or date.fromisoformat(due_date).day
+            archived_row = db.execute("SELECT archivedAt FROM task_archive WHERE id=?", (identifier,)).fetchone()
+            was_archived = archived_row is not None and current["completedAt"] is not None
+            archived = data.get("archived", was_archived) if done else False
+            if data.get("archived") and not done:
+                raise ApiError("409 Conflict", "Only completed tasks can be archived.", field="archived")
             was_done = current["completedAt"] is not None
-            if (title, due_date, done, notes, priority, list_id, repeat, tags, workdays) != (
+            if (title, due_date, done, notes, priority, list_id, repeat, tags, workdays, anchor, archived) != (
                 current["title"], current["dueDate"], was_done, current["notes"], current["priority"],
-                current_list, current_repeat, current_tags, current_workdays
+                current_list, current_repeat, current_tags, current_workdays, current_anchor, was_archived
             ):
                 timestamp = now()
                 completed = (current["completedAt"] or timestamp) if done else None
@@ -548,10 +629,14 @@ class Workspace:
                 self.organize(db, identifier, list_id, repeat, anchor, workdays)
                 if tags != current_tags:
                     self.save_tags(db, identifier, tags)
+                if archived and not was_archived:
+                    db.execute("INSERT OR REPLACE INTO task_archive VALUES (?,?)", (identifier, timestamp))
+                elif not archived:
+                    db.execute("DELETE FROM task_archive WHERE id=?", (identifier,))
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
-    def set_deleted(self, identifier, deleted):
+    def set_deleted(self, identifier, deleted, since=None):
         identifier = task_id(identifier)
         with self.transaction(write=True) as db:
             if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (identifier,)).fetchone():
@@ -567,9 +652,9 @@ class Workspace:
             if change.rowcount:
                 db.execute("UPDATE tasks SET updatedAt = ? WHERE id = ?", (now(), identifier))
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
-    def merge(self, body):
+    def merge(self, body, since=None):
         entries = body.get("tasks")
         if not isinstance(entries, list) or len(entries) > 3000:
             raise ApiError("400 Bad Request", "待办导入内容无效。")
@@ -583,18 +668,22 @@ class Workspace:
                 data["repeat"] != "monthly" or type(imported_anchor) is not int or not 1 <= imported_anchor <= 31
             ):
                 raise ApiError("400 Bad Request", "备份中的每月重复日期无效。")
+            archived_at = imported_timestamp(entry.get("archivedAt"), required=False)
+            completed_at = imported_timestamp(entry.get("completedAt"), required=False)
+            if archived_at is not None and completed_at is None:
+                raise ApiError("400 Bad Request", "Only completed tasks can be archived.", field="archived")
             rows.append((
                 task_id(entry.get("id")), data["title"], data["dueDate"],
-                imported_timestamp(entry.get("completedAt"), required=False),
+                completed_at,
                 imported_timestamp(entry.get("createdAt"), required=True),
                 imported_timestamp(entry.get("updatedAt"), required=True),
                 data["notes"], data["priority"], data["listId"], data["repeat"], data["tags"],
-                data["repeatWorkdays"], imported_anchor,
+                data["repeatWorkdays"], imported_anchor, archived_at,
             ))
         with self.transaction(write=True) as db:
             changes = db.total_changes
             for row in rows:
-                identifier, _, due, _, _, _, _, _, list_id, repeat, tags, workdays, imported_anchor = row
+                identifier, _, due, _, _, _, _, _, list_id, repeat, tags, workdays, imported_anchor, archived_at = row
                 if repeat != "none" and not due:
                     raise ApiError("400 Bad Request", "重复待办须设置日期。")
                 inserted = db.execute("""INSERT OR IGNORE INTO tasks
@@ -604,11 +693,13 @@ class Workspace:
                     anchor = (imported_anchor or date.fromisoformat(due).day) if repeat == "monthly" else None
                     self.organize(db, identifier, self.valid_list(db, list_id), repeat, anchor, workdays)
                     self.save_tags(db, identifier, tags)
+                    if archived_at is not None:
+                        db.execute("INSERT OR REPLACE INTO task_archive VALUES (?,?)", (identifier, archived_at))
             if db.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN (SELECT id FROM deleted_tasks)").fetchone()[0] > 3000:
                 raise ApiError("409 Conflict", "合并后待办数量超出工作区上限。")
             if db.total_changes > changes:
                 db.execute("UPDATE workspace SET revision = revision + 1 WHERE singleton = 1")
-            return self.snapshot(db, include_tasks=True)
+            return self.snapshot(db, include_tasks=True, since=since)
 
     def acknowledge(self, platform, revision):
         with self.transaction(write=True) as db:
@@ -734,10 +825,23 @@ def create_application(path=None, token_hash=None):
         try:
             path = environ["PATH_INFO"]
             method = environ["REQUEST_METHOD"]
+            # Invalid/out-of-range/ambiguous bases fall back to a complete snapshot.
+            query = environ.get("QUERY_STRING", "")
+            since = None
+            if len(query) <= 512:
+                try:
+                    bases = parse_qs(query, keep_blank_values=True, max_num_fields=12).get("since", [])
+                    if len(bases) == 1 and re.fullmatch(r"[0-9]{1,16}", bases[0]):
+                        value = int(bases[0])
+                        if value <= 9007199254740991:
+                            since = value
+                except ValueError:
+                    pass
             if path == "/healthz" and method == "GET":
                 result = {"ready": True, "accountSync": True, "customLists": True, "recurringTasks": True,
                           "systemCalendar": True, "systemCalendarMerge": True, "systemCalendarReceipts": True,
-                          "tagsSupported": True, "uniqueListNames": True, "repeatWorkdaysSupported": True}
+                          "tagsSupported": True, "uniqueListNames": True, "repeatWorkdaysSupported": True,
+                          "archiveSupported": True, "incrementalSupported": True}
             elif path in ("/v1/auth/login", "/v1/auth/register") and method == "POST":
                 result = accounts.session(read_body(environ), register=path.endswith("/register"))
             else:
@@ -751,23 +855,23 @@ def create_application(path=None, token_hash=None):
                 elif path == "/v1/auth/adopt-legacy" and method == "POST":
                     result = accounts.adopt(identifier, read_body(environ).get("proof"), legacy_hash, old_workspace)
                 elif path == "/v1/tasks" and method == "GET":
-                    result = workspace.get()
+                    result = workspace.get(since=since)
                 elif path == "/v1/tasks" and method == "POST":
-                    result = workspace.create(read_body(environ, limit=16384))
+                    result = workspace.create(read_body(environ, limit=16384), since=since)
                 elif path == "/v1/tasks/merge" and method == "POST":
-                    result = workspace.merge(read_body(environ, limit=1024 * 1024))
+                    result = workspace.merge(read_body(environ, limit=1024 * 1024), since=since)
                 elif re.fullmatch(r"/v1/tasks/[^/]+", path) and method == "DELETE":
-                    result = workspace.set_deleted(path.rsplit("/", 1)[1], deleted=True)
+                    result = workspace.set_deleted(path.rsplit("/", 1)[1], deleted=True, since=since)
                 elif re.fullmatch(r"/v1/tasks/[^/]+/restore", path) and method == "POST":
-                    result = workspace.set_deleted(path.split("/")[3], deleted=False)
+                    result = workspace.set_deleted(path.split("/")[3], deleted=False, since=since)
                 elif path.startswith("/v1/tasks/") and method == "PATCH":
-                    result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ, limit=16384))
+                    result = workspace.patch(path[len("/v1/tasks/"):], read_body(environ, limit=16384), since=since)
                 elif path == "/v1/lists" and method == "POST":
                     body = read_body(environ)
-                    result = workspace.mutate_list(body.get("id"), method, body)
+                    result = workspace.mutate_list(body.get("id"), method, body, since=since)
                 elif re.fullmatch(r"/v1/lists/[^/]+", path) and method in ("PATCH", "DELETE"):
                     result = workspace.mutate_list(path.rsplit("/", 1)[1], method,
-                                                   read_body(environ) if method == "PATCH" else None)
+                                                   read_body(environ) if method == "PATCH" else None, since=since)
                 elif path == "/v1/calendar-events" and method in ("GET", "PUT", "PATCH", "DELETE"):
                     if method != "GET" and environ.get("HTTP_X_DEVICE_KIND") != "harmony":
                         raise ApiError("403 Forbidden", "Calendar is read-only on this device.")

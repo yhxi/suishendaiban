@@ -138,6 +138,7 @@ function Invoke-CloudTasks($key, [string]$method, [string]$path, [hashtable]$bod
             try {
                 $details = $responseBody | ConvertFrom-Json
                 $error.Data['field'] = Get-SyncRejectionField ([string]$details.message)
+                if (-not $error.Data['field'] -and $details.field -in @('title','notes','dueDate','priority','repeat','repeatAnchor','repeatWorkdays','tags','archived','listId')) { $error.Data['field']=[string]$details.field }
                 if ($status -eq 409 -and $details.conflicts) { $error.Data['conflicts'] = $details.conflicts }
             } catch {}
         }
@@ -177,6 +178,9 @@ function Disconnect-CloudAccount {
 
 function Write-MainSyncState($state) {
     if (-not $state.ContainsKey('supportsTags')) { $state.supportsTags=[bool]$script:supportsTags }
+    if (-not $state.ContainsKey('supportsRepeatWorkdays')) { $state.supportsRepeatWorkdays=[bool]$script:supportsRepeatWorkdays }
+    if (-not $state.ContainsKey('supportsArchive')) { $state.supportsArchive=[bool]$script:supportsArchive }
+    if (-not $state.ContainsKey('supportsIncremental')) { $state.supportsIncremental=[bool]$script:supportsIncremental }
     if (-not $state.ContainsKey('recentlyDeleted')) { $state.recentlyDeleted=@(Get-RecentDeleted $script:recentlyDeleted) }
     if (-not $state.ContainsKey('backupReceipt')) { $state.backupReceipt = $script:backupReceipt }
     if (-not $state.ContainsKey('backupHistory')) { $state.backupHistory = $script:backupHistory }
@@ -204,6 +208,17 @@ function Open-TaskProfile([string]$path) {
     $script:recentlyDeleted = @()
     $script:supportsLists = [bool]$state.supportsLists
     $script:supportsTags = [bool]$state.supportsTags
+    $script:supportsRepeatWorkdays=[bool]$state.supportsRepeatWorkdays
+    $script:supportsArchive=[bool]$state.supportsArchive
+    $script:supportsIncremental=[bool]$state.supportsIncremental
+    # Never use a persisted optimistic cache as an authoritative delta base after a restart.
+    $script:rowPages=@{}; $script:viewOffsets=@{}
+    $script:authoritativeSnapshot=$null
+    if ($state -and $null -ne $state.revision -and -not @($state.pending).Count -and $script:supportsIncremental) {
+        $script:authoritativeSnapshot=[pscustomobject]@{tasks=@($state.tasks);lists=@($state.lists);
+            revision=$state.revision;incrementalSupported=$true; archiveSupported=$script:supportsArchive;
+            tagsSupported=$script:supportsTags;repeatWorkdaysSupported=$script:supportsRepeatWorkdays}
+    }
     $script:backupReceipt = $state.backupReceipt
     $script:backupHistory = @($state.backupHistory | Where-Object { $_ })
     $script:backupCloudSnapshot = $null
@@ -416,9 +431,30 @@ function Reset-SyncOperationFailures {
     Write-MainSyncState @{ schemaVersion=1; owner=$script:syncState.owner; tasks=$script:tasks; lists=$script:lists; supportsLists=$script:supportsLists; pending=$pending; revision=$null }
 }
 
+# A delta is safe only against the exact clean server revision, never an optimistic UI cache.
+function Convert-TaskSnapshot($response,$base) {
+    if ($null -eq $response -or $null -eq $response.revision -or $null -eq $response.PSObject.Properties['tasks']) { return }
+    if (-not $response.delta) { return $response }
+    if (-not $base -or $null -eq $response.baseRevision -or $response.baseRevision -ne $base.revision -or
+        $response.revision -lt $base.revision -or $null -eq $response.PSObject.Properties['removedTaskIds'] -or
+        $null -eq $response.PSObject.Properties['lists']) { return }
+    $byId=@{}
+    foreach($task in $base.tasks) { if(-not $task.id){return};$byId[[string]$task.id]=$task }
+    foreach($id in $response.removedTaskIds) { $byId.Remove([string]$id) }
+    foreach($task in $response.tasks) { if(-not $task.id){return};$byId[[string]$task.id]=$task }
+    # Match the service ordering, including deterministic ordering on tied timestamps.
+    $tasks=@($byId.Values | Sort-Object @{Expression={ [bool]$_.completedAt }}, @{Expression='createdAt';Descending=$true}, id)
+    $full=$response.PSObject.Copy()
+    $full.tasks=$tasks
+    $full.PSObject.Properties.Remove('delta')
+    $full.PSObject.Properties.Remove('baseRevision')
+    $full.PSObject.Properties.Remove('removedTaskIds')
+    $full
+}
+
 # Only this function runs on the worker. It never reads UI or writes a profile.
-function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$legacyProof, $appliedRevision) {
-    $result = [pscustomobject]@{ sent=0; outcomes=@(); snapshot=$null; seen=$null; errorStatus=$null; legacyHandled=$false; legacyAdopted=$false }
+function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$legacyProof, $appliedRevision, $authoritative=$null) {
+    $result = [pscustomobject]@{ sent=0; outcomes=@(); snapshot=$null; seen=$null; errorStatus=$null; legacyHandled=$false; legacyAdopted=$false; archiveRejected=0 }
     try {
         $blocked=@{}
         for ($i=0; $i -lt $batch.Count; $i++) {
@@ -432,12 +468,26 @@ function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$le
             if ($op.body -is [Collections.IDictionary]) { $body=$op.body }
             elseif ($op.body) { foreach ($field in $op.body.PSObject.Properties) { $body[$field.Name]=$field.Value } }
             try {
-                [void](Invoke-CloudTasks $session.token $op.method $op.path $body)
+                $path=$op.path
+                 if ($authoritative -and $authoritative.incrementalSupported) { $path+='?since='+[string]$authoritative.revision }
+                 $reply=Invoke-CloudTasks $session.token $op.method $path $body
+                 # A mutation can succeed even with an invalid/missing delta response.
+                 # Count the acknowledgement; recover its full authoritative state in the next GET.
+                 if ($authoritative -or ($reply -and $reply.incrementalSupported)) {
+                     $authoritative=Convert-TaskSnapshot $reply $authoritative
+                 }
                 $result.sent++
                 $result.outcomes+=@{index=$i;status=200}
             } catch {
                 $status=[int]$_.Exception.Data['httpStatus']
                 if ($status -notin @(400,404,409,413,422)) { throw }
+                if ($status -eq 409 -and $_.Exception.Data['field'] -eq 'archived' -and $body.archived -eq $true) {
+                    # Task was reopened on the other device. Keep the server's open task rather than
+                    # hiding it in the optimistic archive or retrying an impossible command.
+                    $result.archiveRejected++
+                    $result.outcomes+=@{index=$i;status=200}
+                    continue
+                }
                 $result.outcomes+=@{index=$i;status=$status;field=[string]$_.Exception.Data['field'];conflicts=$_.Exception.Data['conflicts']}
                 foreach ($key in $keys.targets) { $blocked[$key]=$true }
             }
@@ -447,16 +497,21 @@ function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$le
                 [void](Invoke-CloudTasks $session.token 'POST' '/v1/auth/adopt-legacy' @{ proof=$legacyProof })
                 $result.legacyHandled=$true
                 $result.legacyAdopted=$true
+                $authoritative=$null
             } catch {
                 $result.legacyHandled=($_.Exception.Data['httpStatus'] -in @(403,409))
             }
         }
-        if ($mode -ne 'Upload') {
+        if ($mode -ne 'Upload' -or $result.archiveRejected) {
             # An acknowledgement refers only to a snapshot already persisted by this profile.
             if ($null -ne $appliedRevision) {
                 $result.seen=Invoke-CloudTasks $session.token 'POST' '/v1/sync/ack' @{ revision=$appliedRevision }
             }
-            $snap = Invoke-CloudTasks $session.token 'GET' '/v1/tasks'
+            $path='/v1/tasks'
+            if ($authoritative -and $authoritative.incrementalSupported) { $path+='?since='+[string]$authoritative.revision }
+            $reply=Invoke-CloudTasks $session.token 'GET' $path
+            $snap=Convert-TaskSnapshot $reply $authoritative
+            if (-not $snap -and $path -ne '/v1/tasks') { $snap=Convert-TaskSnapshot (Invoke-CloudTasks $session.token 'GET' '/v1/tasks') $null }
             if ($null -eq $snap.tasks -or $null -eq $snap.revision) { throw '无效待办快照。' }
             $result.snapshot=$snap
 
@@ -468,16 +523,16 @@ function Invoke-SyncBatch($session, [object[]]$batch, [string]$mode, [string]$le
 }
 
 function New-SyncWorker([string]$source, $session, [object[]]$batch, [string]$mode, [string]$proof,
-        [string]$profile, [int]$generation, $appliedRevision) {
+        [string]$profile, [int]$generation, $appliedRevision, $authoritative=$null) {
     $engine = [PowerShell]::Create()
     try {
         [void]$engine.AddScript({
-            param($source,$session,$batch,$mode,$proof,$appliedRevision,$useSmokeServer)
+            param($source,$session,$batch,$mode,$proof,$appliedRevision,$useSmokeServer,$authoritative)
             $ErrorActionPreference='Stop'
             $script:smokeMode = $useSmokeServer
             . ([scriptblock]::Create($source))
-            Invoke-SyncBatch $session $batch $mode $proof $appliedRevision
-        }.ToString()).AddArgument($source).AddArgument($session).AddArgument($batch).AddArgument($mode).AddArgument($proof).AddArgument($appliedRevision).AddArgument([bool]$script:smokeMode)
+            Invoke-SyncBatch $session $batch $mode $proof $appliedRevision $authoritative
+        }.ToString()).AddArgument($source).AddArgument($session).AddArgument($batch).AddArgument($mode).AddArgument($proof).AddArgument($appliedRevision).AddArgument([bool]$script:smokeMode).AddArgument($authoritative)
         [pscustomobject]@{ engine=$engine; call=$engine.BeginInvoke(); profile=$profile; generation=$generation; session=$session; batch=$batch; mode=$mode }
     } catch { $engine.Dispose(); throw }
 }
@@ -505,7 +560,7 @@ function Sync-MainTasks([ValidateSet('Auto','Upload','Download','Retry')][string
     $workerMode=if ($batch.Count -eq 4 -and @(Get-RunnableSyncOperations $script:syncState.pending 5).Count -gt 4) { 'Upload' } else { $mode }
     try {
         if (-not $script:cloudWorkerSource) { $script:cloudWorkerSource=Read-AppResource 'CloudTasks.ps1' }
-        $script:syncWorker=New-SyncWorker $script:cloudWorkerSource $script:syncSession $batch $workerMode $proof $script:syncPath $script:syncGeneration $(if (-not $batch.Count) { $script:syncState.revision })
+        $script:syncWorker=New-SyncWorker $script:cloudWorkerSource $script:syncSession $batch $workerMode $proof $script:syncPath $script:syncGeneration $(if (-not $batch.Count) { $script:syncState.revision }) $script:authoritativeSnapshot
         $script:syncWorker.mode=$mode
         $script:syncResultTimer.Start()
         if ($mode -ne 'Auto' -or $batch.Count) { Set-MainSyncStatus '正在后台同步…' }
@@ -546,6 +601,12 @@ function Complete-MainSync {
             $script:attemptedLegacy=$worker.session.accountId
             if ($result.legacyAdopted) { [IO.File]::Delete((Join-Path $dataDirectory 'sync-key.dpapi')) }
         }
+        if ($result.snapshot) {
+            $script:authoritativeSnapshot=$result.snapshot
+            $script:supportsRepeatWorkdays=[bool]$result.snapshot.repeatWorkdaysSupported
+            $script:supportsArchive=[bool]$result.snapshot.archiveSupported
+            $script:supportsIncremental=[bool]$result.snapshot.incrementalSupported
+        }
         if ($remaining.Count -and $result.snapshot -and $script:syncOverlayRevision -ne $result.snapshot.revision) {
             $overlay=Merge-PendingSyncSnapshot $result.snapshot $remaining $script:tasks $script:lists
             if ($overlay) {
@@ -562,7 +623,10 @@ function Complete-MainSync {
             $snap=$result.snapshot
             if ($script:syncNeedsRefresh -or $null -eq $script:syncState.revision -or $script:syncState.revision -ne $snap.revision -or
                 ($null -ne $snap.PSObject.Properties['lists'] -and -not $script:supportsLists) -or
-                ([bool]$snap.tagsSupported -ne [bool]$script:supportsTags)) {
+                ([bool]$snap.tagsSupported -ne [bool]$script:supportsTags) -or
+                ([bool]$script:syncState.supportsRepeatWorkdays -ne $script:supportsRepeatWorkdays) -or
+                ([bool]$script:syncState.supportsArchive -ne $script:supportsArchive) -or
+                ([bool]$script:syncState.supportsIncremental -ne $script:supportsIncremental)) {
                 $tasks=@($snap.tasks)
                 $supports=$null -ne $snap.PSObject.Properties['lists']
                 $lists=if ($supports) { @($snap.lists | Where-Object { $_ }) } else { @($script:lists) }
@@ -574,6 +638,9 @@ function Complete-MainSync {
                 $script:syncNeedsRefresh=$false
                 Refresh-Views
             }
+        }
+        if ($result.archiveRejected) {
+            Set-Status '部分归档未生效：另一端已重新打开相关待办，保留未完成事项。'
         }
         if ($result.snapshot) {
             $script:backupCloudSnapshot = $result.snapshot
@@ -626,6 +693,7 @@ function Start-MainSync($session) {
                         createdAt = $task.createdAt; updatedAt = $task.updatedAt; completedAt = $task.completedAt
                         notes = [string]$task.notes; priority = [int]$task.priority
                         listId = $task.listId; repeat = $(if ($task.repeat) { $task.repeat } else { 'none' }); tags=@(Get-TaskTags $task.tags)
+                        repeatWorkdays=[bool]$task.repeatWorkdays; repeatAnchor=$task.repeatAnchor; archivedAt=$task.archivedAt
                     }
                 }
             )

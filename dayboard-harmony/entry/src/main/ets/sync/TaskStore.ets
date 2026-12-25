@@ -30,6 +30,7 @@ export interface FailedTaskChange {
   missingList?: boolean;
   conflicts?: EditBasis;
   local?: EditBasis;
+  archived?: boolean;
 }
 
 export const DELETED_TASK_RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
@@ -64,12 +65,16 @@ interface TaskDocument {
   templates?: TaskTemplate[];
   tagsSupported?: boolean;
   repeatWorkdaysSupported?: boolean;
+  archiveSupported?: boolean;
+  incrementalSupported?: boolean;
 }
 
 export class TaskStore {
   private path: string;
   private localWrite: Promise<void> | null = null;
   private document: TaskDocument = { version: 1, tasks: [], pending: [] };
+  private projectedDocument: TaskDocument | null = null;
+  private projectedRows: Todo[] = [];
 
   constructor(directory: string, accountId: string) {
     if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(accountId)) {
@@ -117,6 +122,22 @@ export class TaskStore {
   get listSupport(): boolean { return Array.isArray(this.document.lists); }
   get tagsSupport(): boolean { return this.document.tagsSupported === true; }
   get repeatWorkdaysSupport(): boolean { return this.document.repeatWorkdaysSupported === true; }
+  get archiveSupport(): boolean { return this.document.archiveSupported === true; }
+  get explicitAnchorSupport(): boolean { return this.document.incrementalSupported === true; }
+  get deltaBase(): number | undefined { return this.document.incrementalSupported && this.revision >= 0 ? this.revision : undefined; }
+
+  async archiveTasks(ids: string[], archived: boolean): Promise<number> {
+    if (!this.archiveSupport || !ids.length || new Set<string>(ids).size !== ids.length) { return 0; }
+    const selected = new Set<string>(ids);
+    const rows = this.visible().filter((task: Todo) => selected.has(task.id) && !!task.completedAt && !!task.archivedAt !== archived);
+    if (rows.length !== ids.length) { return 0; }
+    const time = new Date().toISOString();
+    const changes = rows.map((task: Todo): PendingChange => ({
+      kind: 'edit', taskId: task.id, time: time, fields: { archived: archived }
+    }));
+    await this.persistPendingAsync(this.document.pending.concat(changes));
+    return rows.length;
+  }
 
   get pendingCount(): number {
     return this.document.pending.length;
@@ -138,7 +159,7 @@ export class TaskStore {
         return {
           taskId: change.taskId, title: change.fields.title ?? change.restored?.title ?? task?.title ??
             initial?.fields.title ?? '本机待办', kind: change.kind, status: change.rejectionStatus ?? 400, time: change.time,
-          field: change.rejectionField, conflicts: change.conflicts,
+          field: change.rejectionField, conflicts: change.conflicts, archived: change.fields.archived,
           local: { dueDate: change.fields.dueDate, notes: change.fields.notes }, missingList: !!change.fields.listId && (change.rejectionField === 'missing-list' ||
             (this.listSupport && !this.lists.some((list: TodoList) => list.id === change.fields.listId)))
         };
@@ -176,6 +197,15 @@ export class TaskStore {
     this.persist(this.document.tasks, pending);
   }
 
+  cancelRejectedArchive(failure: FailedTaskChange): boolean {
+    const request = this.document.pending.find((change: PendingChange) => change.taskId === failure.taskId &&
+      change.time === failure.time && change.kind === 'edit' && change.rejectionStatus !== undefined &&
+      change.fields.archived !== undefined && Object.keys(change.fields).length === 1);
+    if (!request) { return false; }
+    this.persist(this.document.tasks, this.document.pending.filter((change: PendingChange) => change !== request));
+    return true;
+  }
+
   retryWithoutList(failure: FailedTaskChange): void {
     const current = this.failedDetails().find((item: FailedTaskChange) =>
       item.taskId === failure.taskId && item.kind === failure.kind && item.time === failure.time);
@@ -198,11 +228,13 @@ export class TaskStore {
           priority: fields.priority === undefined ? old.priority : undefined,
           repeat: fields.repeat === undefined ? old.repeat : undefined,
           repeatWorkdays: fields.repeatWorkdays === undefined ? old.repeatWorkdays : undefined,
+          repeatAnchor: fields.repeatAnchor === undefined ? old.repeatAnchor : undefined,
+          archived: fields.archived === undefined ? old.archived : undefined,
           listId: fields.listId === undefined ? old.listId : undefined,
           tags: fields.tags === undefined ? old.tags : undefined
         };
         if (remaining.title !== undefined || remaining.notes !== undefined || remaining.dueDate !== undefined ||
-          remaining.priority !== undefined || remaining.repeat !== undefined || remaining.repeatWorkdays !== undefined || remaining.listId !== undefined || remaining.tags !== undefined) {
+          remaining.priority !== undefined || remaining.repeat !== undefined || remaining.repeatWorkdays !== undefined || remaining.repeatAnchor !== undefined || remaining.archived !== undefined || remaining.listId !== undefined || remaining.tags !== undefined) {
           pending.push({ kind: change.kind, taskId: change.taskId, time: change.time, fields: remaining,
             base: { dueDate: remaining.dueDate === undefined ? undefined : change.base?.dueDate,
               notes: remaining.notes === undefined ? undefined : change.base?.notes } });
@@ -214,7 +246,7 @@ export class TaskStore {
         changed = true;
         const replacement: TaskFields = clearList ? {
           title: change.fields.title, notes: change.fields.notes, dueDate: change.fields.dueDate,
-          priority: change.fields.priority, repeat: change.fields.repeat, repeatWorkdays: change.fields.repeatWorkdays, tags: change.fields.tags, listId: null
+          priority: change.fields.priority, repeat: change.fields.repeat, repeatWorkdays: change.fields.repeatWorkdays, repeatAnchor: change.fields.repeatAnchor, archived: change.fields.archived, tags: change.fields.tags, listId: null
         } : fields ?? change.fields;
         pending.push({
           kind: change.kind, taskId: change.taskId, time: change.time, fields: replacement,
@@ -239,7 +271,8 @@ export class TaskStore {
         title: change.fields.title, priority: change.fields.priority, listId: change.fields.listId, tags: change.fields.tags,
         dueDate: dueDate, notes: !keepLocal && remote.notes !== undefined ? remote.notes : change.fields.notes,
         repeat: !keepLocal && remote.dueDate === null && change.fields.repeat ? 'none' : change.fields.repeat,
-        repeatWorkdays: !keepLocal && remote.dueDate === null ? undefined : change.fields.repeatWorkdays
+        repeatWorkdays: !keepLocal && remote.dueDate === null ? undefined : change.fields.repeatWorkdays,
+        repeatAnchor: !keepLocal && remote.dueDate !== undefined ? undefined : change.fields.repeatAnchor, archived: change.fields.archived
       };
       const base: EditBasis = {
         dueDate: remote.dueDate !== undefined ? remote.dueDate : change.base?.dueDate,
@@ -284,7 +317,8 @@ export class TaskStore {
       version: 1, tasks: this.document.tasks, pending: pending,
       lists: this.document.lists, lastSyncAt: this.lastSyncAt, revision: this.document.revision,
       deleted: this.document.deleted, backupReceipt: this.document.backupReceipt,
-      backupHistory: this.document.backupHistory, templates: this.document.templates, tagsSupported: this.document.tagsSupported, repeatWorkdaysSupported: this.document.repeatWorkdaysSupported
+      backupHistory: this.document.backupHistory, templates: this.document.templates, tagsSupported: this.document.tagsSupported, repeatWorkdaysSupported: this.document.repeatWorkdaysSupported,
+      archiveSupported: this.document.archiveSupported, incrementalSupported: this.document.incrementalSupported
     };
     const write = this.writeAsync(doc);
     this.localWrite = write;
@@ -544,7 +578,24 @@ export class TaskStore {
     return true;
   }
 
+  canApplyDelta(snapshot: Snapshot): boolean {
+    if (!snapshot.delta) { return true; }
+    if (snapshot.baseRevision !== this.revision || this.revision < 0 || !Number.isSafeInteger(snapshot.revision) ||
+      snapshot.revision < this.revision || !Array.isArray(snapshot.tasks) || !Array.isArray(snapshot.removedTaskIds)) { return false; }
+    const changed = new Set<string>();
+    for (const row of snapshot.tasks) {
+      if (!row || typeof row.id !== 'string' || changed.has(row.id)) { return false; }
+      changed.add(row.id);
+    }
+    for (const id of snapshot.removedTaskIds) {
+      if (typeof id !== 'string' || changed.has(id)) { return false; }
+      changed.add(id);
+    }
+    return true;
+  }
+
   accept(snapshot: Snapshot, confirmed?: PendingChange): void {
+    if (!this.canApplyDelta(snapshot)) { throw new Error('Incremental snapshot base mismatch'); }
     if (!Array.isArray(snapshot.tasks) || !Number.isInteger(snapshot.revision) || snapshot.revision < 0 || snapshot.revision < this.revision) {
       throw new Error('服务器数据格式有误。');
     }
@@ -555,18 +606,47 @@ export class TaskStore {
       : this.document.pending;
     // A newer server snapshot may show the item restored from another device.
     // Keep a locally queued deletion, but retire older trash after a confirmed remote restoration.
-    const live = new Set<string>(snapshot.tasks.map((task: Todo) => task.id));
+    let tasks = snapshot.tasks;
+    if (snapshot.delta) {
+      const rows = new Map<string, Todo>();
+      this.document.tasks.forEach((task: Todo) => { rows.set(task.id, task); });
+      (snapshot.removedTaskIds ?? []).forEach((id: string) => { rows.delete(id); });
+      snapshot.tasks.forEach((task: Todo) => { rows.set(task.id, task); });
+      tasks = Array.from(rows.values());
+    }
+    const live = new Set<string>(tasks.map((task: Todo) => task.id));
     const removing = new Set<string>(pending.filter((change: PendingChange) => change.kind === 'remove')
       .map((change: PendingChange) => change.taskId));
     const deleted = this.retainDeleted(Date.now()).filter((entry: DeletedTask) =>
       !live.has(entry.task.id) || removing.has(entry.task.id));
-    this.persist(snapshot.tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists,
-      deleted, undefined, undefined, undefined, snapshot.tagsSupported === true, snapshot.repeatWorkdaysSupported === true);
+    // Unchanged delta needs no rewrite of the task file. Only the successful check time changes in memory.
+    if (snapshot.delta && snapshot.revision === this.revision && snapshot.tasks.length === 0 &&
+      (snapshot.removedTaskIds ?? []).length === 0 && !confirmed &&
+      snapshot.archiveSupported === this.document.archiveSupported &&
+      snapshot.incrementalSupported === this.document.incrementalSupported &&
+      snapshot.tagsSupported === this.document.tagsSupported &&
+      snapshot.repeatWorkdaysSupported === this.document.repeatWorkdaysSupported &&
+      JSON.stringify(snapshot.lists ?? this.document.lists) === JSON.stringify(this.document.lists)) {
+      this.document.lastSyncAt = new Date().toISOString();
+      return;
+    }
+    this.persist(tasks, pending, new Date().toISOString(), snapshot.revision, snapshot.lists ?? this.document.lists,
+      deleted, undefined, undefined, undefined, snapshot.tagsSupported === true, snapshot.repeatWorkdaysSupported === true,
+      snapshot.archiveSupported === true, snapshot.incrementalSupported === true);
   }
 
   visible(preview?: PendingChange, previews: PendingChange[] = []): Todo[] {
-    return Array.from(this.projectTasks(preview, previews).values()).sort((first: Todo, second: Todo) =>
+    if (!preview && previews.length === 0 && this.projectedDocument === this.document) {
+      return this.projectedRows.slice();
+    }
+    const rows = Array.from(this.projectTasks(preview, previews).values()).sort((first: Todo, second: Todo) =>
       Date.parse(second.createdAt) - Date.parse(first.createdAt));
+    if (!preview && previews.length === 0) {
+      this.projectedDocument = this.document;
+      this.projectedRows = rows;
+      return rows.slice();
+    }
+    return rows;
   }
 
   private projectTasks(preview?: PendingChange, previews: PendingChange[] = [], onlyId: string = ''): Map<string, Todo> {
@@ -587,7 +667,7 @@ export class TaskStore {
             if (row.listId === change.taskId) {
               tasks.set(row.id, { id: row.id, title: row.title, notes: row.notes, priority: row.priority,
                 dueDate: row.dueDate, createdAt: row.createdAt, updatedAt: change.time, completedAt: row.completedAt,
-                listId: null, repeat: row.repeat, repeatAnchor: row.repeatAnchor, repeatWorkdays: row.repeatWorkdays, tags: row.tags });
+                listId: null, repeat: row.repeat, repeatAnchor: row.repeatAnchor, repeatWorkdays: row.repeatWorkdays, tags: row.tags, archivedAt: row.archivedAt });
             }
           }
         }
@@ -614,7 +694,7 @@ export class TaskStore {
         tasks.set(change.taskId, {
           id: change.taskId, title: fields.title ?? '', completedAt: null, createdAt: change.time,
           updatedAt: change.time, dueDate: fields.dueDate ?? null, notes: fields.notes ?? '',
-          priority: fields.priority ?? 0, listId: fields.listId ?? null, repeat: fields.repeat ?? 'none', repeatWorkdays: fields.repeat === 'daily' && fields.repeatWorkdays === true ? true : undefined, tags: fields.tags
+          priority: fields.priority ?? 0, listId: fields.listId ?? null, repeat: fields.repeat ?? 'none', repeatWorkdays: fields.repeat === 'daily' && fields.repeatWorkdays === true ? true : undefined, repeatAnchor: fields.repeat === 'monthly' ? fields.repeatAnchor : undefined, tags: fields.tags
         });
       } else if (original && change.kind !== 'add') {
         const completedAt = change.kind === 'complete'
@@ -622,12 +702,13 @@ export class TaskStore {
           : original.completedAt;
         tasks.set(original.id, {
           id: original.id, createdAt: original.createdAt, updatedAt: change.time, completedAt: completedAt,
+          archivedAt: !completedAt ? (original.archivedAt === undefined ? undefined : null) : fields.archived === undefined || change.rejectionStatus !== undefined ? original.archivedAt : fields.archived ? original.archivedAt ?? change.time : null,
           title: fields.title ?? original.title, notes: fields.notes ?? original.notes,
           dueDate: fields.dueDate === undefined ? original.dueDate : fields.dueDate,
           priority: fields.priority ?? original.priority,
           listId: fields.listId === undefined ? original.listId : fields.listId,
           repeat: fields.repeat ?? original.repeat,
-          repeatAnchor: (fields.repeat ?? original.repeat) === 'monthly' && (fields.dueDate === undefined || fields.dueDate === original.dueDate) ? original.repeatAnchor : undefined,
+          repeatAnchor: (fields.repeat ?? original.repeat) === 'monthly' ? fields.repeatAnchor ?? ((fields.dueDate === undefined || fields.dueDate === original.dueDate) ? original.repeatAnchor : undefined) : undefined,
           repeatWorkdays: (fields.repeat ?? original.repeat) === 'daily' && (fields.dueDate === undefined ? original.dueDate : fields.dueDate) ? fields.repeatWorkdays ?? original.repeatWorkdays : undefined, tags: fields.tags === undefined ? original.tags : fields.tags
         });
       }
@@ -640,11 +721,14 @@ export class TaskStore {
     deleted: DeletedTask[] = this.retainDeleted(Date.now()), backupReceipt: BackupReceiptEntry[] | undefined = this.document.backupReceipt,
     backupHistory: BackupBatch[] | undefined = this.document.backupHistory, templates: TaskTemplate[] | undefined = this.document.templates,
     tagsSupported: boolean | undefined = this.document.tagsSupported,
-    repeatWorkdaysSupported: boolean | undefined = this.document.repeatWorkdaysSupported): void {
+    repeatWorkdaysSupported: boolean | undefined = this.document.repeatWorkdaysSupported,
+    archiveSupported: boolean | undefined = this.document.archiveSupported,
+    incrementalSupported: boolean | undefined = this.document.incrementalSupported): void {
     if (this.localWrite) { throw new Error('本机正在保存，请稍后再试。'); }
     const document: TaskDocument = { version: 1, tasks: tasks, pending: pending, lastSyncAt: lastSyncAt,
       lists: lists, revision: revision >= 0 ? revision : undefined, deleted: deleted.length ? deleted : undefined,
-      backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates, tagsSupported: tagsSupported, repeatWorkdaysSupported: repeatWorkdaysSupported };
+      backupReceipt: backupReceipt, backupHistory: backupHistory, templates: templates, tagsSupported: tagsSupported, repeatWorkdaysSupported: repeatWorkdaysSupported,
+      archiveSupported: archiveSupported, incrementalSupported: incrementalSupported };
     const temporary = this.path + '.tmp';
     const bytes = new util.TextEncoder().encodeInto(JSON.stringify(document));
     const file = fileIo.openSync(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);

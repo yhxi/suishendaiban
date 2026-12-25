@@ -48,6 +48,7 @@ function Get-TaskBackup {
                 createdAt=$task.createdAt; updatedAt=$task.updatedAt; notes=[string]$task.notes; priority=[int]$task.priority
                 tags=@(Get-TaskTags $task.tags)
                 repeat=$(if ($task.repeat) { $task.repeat } else { 'none' })
+                repeatWorkdays=[bool]$task.repeatWorkdays; repeatAnchor=$task.repeatAnchor; archivedAt=$task.archivedAt
                 listId=$(if ($task.listId -in $listIds) { $task.listId } else { $null })
             }
         }
@@ -96,6 +97,9 @@ function Get-TaskBackupPlan($backup) {
             -not (Test-BackupTimestamp $task.createdAt) -or -not (Test-BackupTimestamp $task.updatedAt) -or
             ($null -ne $task.completedAt -and -not (Test-BackupTimestamp $task.completedAt))) { throw '备份中的待办无效。' }
         if ($null -ne $task.tags -and $task.tags -isnot [array]) { throw '备份中的标签无效。' }
+        if ($null -ne $task.repeatWorkdays -and ($task.repeatWorkdays -isnot [bool] -or ($task.repeatWorkdays -and $task.repeat -ne 'daily'))) { throw '备份中的工作日重复无效。' }
+        if ($null -ne $task.repeatAnchor -and ($task.repeat -ne 'monthly' -or $task.repeatAnchor -isnot [ValueType] -or [int]$task.repeatAnchor -ne $task.repeatAnchor -or $task.repeatAnchor -lt 1 -or $task.repeatAnchor -gt 31)) { throw '备份中的月重复日期无效。' }
+        if ($null -ne $task.archivedAt -and (-not $task.completedAt -or -not (Test-BackupTimestamp $task.archivedAt))) { throw '备份中的归档日期无效。' }
         $tags = @(Get-TaskTags $task.tags)
         $seen[[string]$task.id] = $true
         $restoredId = Get-BackupId 'task' $task.id
@@ -108,6 +112,8 @@ function Get-TaskBackupPlan($backup) {
             if ($current.title -ceq $task.title -and [string]$current.notes -ceq $task.notes -and
                 [string]$current.dueDate -eq [string]$task.dueDate -and [bool]$current.completedAt -eq [bool]$task.completedAt -and
                 [int]$current.priority -eq $task.priority -and $(if ($current.repeat) { $current.repeat } else { 'none' }) -eq $task.repeat -and
+                [bool]$current.repeatWorkdays -eq [bool]$task.repeatWorkdays -and
+                [int]$current.repeatAnchor -eq [int]$task.repeatAnchor -and [bool]$current.archivedAt -eq [bool]$task.archivedAt -and
                 [string]::Equals([string]$currentList,[string]$backupList,[StringComparison]::OrdinalIgnoreCase) -and
                 (Get-TaskTagKey $current.tags) -ceq (Get-TaskTagKey $tags)) {
                 $duplicates++
@@ -121,6 +127,7 @@ function Get-TaskBackupPlan($backup) {
         $newTasks += [pscustomobject]@{
             id=$restoredId; title=$task.title.Trim(); notes=$task.notes; dueDate=$task.dueDate; priority=[int]$task.priority
             completedAt=$task.completedAt; createdAt=$task.createdAt; updatedAt=$task.updatedAt; repeat=$task.repeat; listId=$listId; tags=$tags
+            repeatWorkdays=[bool]$task.repeatWorkdays; repeatAnchor=$task.repeatAnchor; archivedAt=$task.archivedAt
         }
     }
     if ($existingLists.Count + $newLists.Count -gt 100 -or $script:tasks.Count + $newTasks.Count -gt 3000) {

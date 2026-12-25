@@ -51,7 +51,7 @@ function copyTask(task: Todo, id: string, listId: string | null): Todo {
   return {
     id: id, title: task.title.trim(), notes: task.notes ?? '', priority: task.priority ?? 0,
     dueDate: task.dueDate ?? null, completedAt: task.completedAt ?? null, listId: listId,
-    createdAt: task.createdAt, updatedAt: task.updatedAt, repeat: task.repeat ?? 'none', repeatWorkdays: task.repeatWorkdays, repeatAnchor: task.repeatAnchor, tags: task.tags
+    createdAt: task.createdAt, updatedAt: task.updatedAt, repeat: task.repeat ?? 'none', repeatWorkdays: task.repeatWorkdays, repeatAnchor: task.repeatAnchor, tags: task.tags, archivedAt: task.archivedAt ?? null
   };
 }
 
@@ -99,6 +99,7 @@ export function planBackup(backup: BackupDocument, tasks: Todo[], lists: TodoLis
       ![0, 1, 2].includes(task.priority) || !['none','daily','weekly','monthly'].includes(task.repeat ?? '') ||
       (task.repeatAnchor !== undefined && task.repeatAnchor !== null && (!Number.isInteger(task.repeatAnchor) || task.repeatAnchor < 1 || task.repeatAnchor > 31 || task.repeat !== 'monthly')) ||
       (task.repeatWorkdays !== undefined && (typeof task.repeatWorkdays !== 'boolean' || (task.repeatWorkdays && task.repeat !== 'daily'))) ||
+      (task.archivedAt !== undefined && task.archivedAt !== null && (!task.completedAt || !validStamp(task.archivedAt))) ||
       (task.dueDate !== null && !validBulkDate(task.dueDate)) || (task.repeat !== 'none' && !task.dueDate) ||
       (task.listId !== null && (!task.listId || !validId(task.listId) || !source.has(task.listId.toLowerCase()))) ||
       !validStamp(task.createdAt) || !validStamp(task.updatedAt) || (task.completedAt !== null && !validStamp(task.completedAt))) {
@@ -119,7 +120,10 @@ export function planBackup(backup: BackupDocument, tasks: Todo[], lists: TodoLis
       const backupList = task.listId ? source.get(task.listId.toLowerCase())?.name ?? '' : '';
       if (current.title === task.title && (current.notes ?? '') === task.notes && current.dueDate === task.dueDate &&
         !!current.completedAt === !!task.completedAt && current.priority === task.priority &&
-        (current.repeat ?? 'none') === task.repeat && !!current.repeatWorkdays === !!task.repeatWorkdays && currentList === backupList &&
+        (current.repeat ?? 'none') === task.repeat && !!current.repeatWorkdays === !!task.repeatWorkdays &&
+        (current.repeatAnchor ?? (current.repeat === 'monthly' ? Number(current.dueDate?.slice(8, 10)) : 0)) ===
+        (task.repeatAnchor ?? (task.repeat === 'monthly' ? Number(task.dueDate?.slice(8, 10)) : 0)) &&
+        !!current.archivedAt === !!task.archivedAt && currentList === backupList &&
         JSON.stringify(current.tags ?? []) === JSON.stringify(task.tags ?? [])) {
         plan.duplicates++;
         plan.skipped.push({ id: current.id, kind: 'task', title: task.title, outcome: 'duplicate' });
