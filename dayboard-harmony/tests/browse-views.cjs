@@ -49,13 +49,23 @@ assert.equal(canQuickReschedule(t('undated', null, 0), '2026-12-30'), false);
 assert.equal(canQuickReschedule(t('done', '2026-12-31', 0, '2026-12-30T12:00:00'), '2026-12-30'), false);
 
 const indexSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
-const quickMethods = ['openQuickReschedule','rescheduleTo','finishQuickDate','commitLocalChange'].map(name => {
+const swipeStartHooks = indexSource.match(/start: (?:item\.task|task)\.completedAt \? undefined : \(\) => \{ this\.swipeRescheduleAction\((?:item\.task as Todo|task)\); \}/g);
+assert.equal(swipeStartHooks.length, 3, 'only vertical own task lists gain right swipe; completed tasks excluded');
+assert.equal((indexSource.match(/\.swipeAction\(\{ end: \(\) => \{ this\.deleteAction\(task\); \}/g)||[]).length, 1, 'horizontal carousel retains its previous actions');
+const swipeButtons = indexSource.slice(indexSource.indexOf('  private swipeDateButton'),indexSource.indexOf('  private deleteAction'));
+assert.match(swipeButtons,/\.onClick\(\(\) => \{ this\.reschedule\(task, choice\); \}\)/);
+assert.match(swipeButtons,/this\.swipeDateButton\(task, '今天', 0\)/);
+assert.match(swipeButtons,/this\.swipeDateButton\(task, '明天', 1\)/);
+assert.match(swipeButtons,/this\.swipeDateButton\(task, '下周一', 2\)/);
+assert.doesNotMatch(swipeButtons,/actionAreaDistance|onAction\s*:/, 'swipe never commits without a date choice');
+
+const quickMethods = ['openQuickReschedule','reschedule','rescheduleTo','finishQuickDate','commitLocalChange'].map(name => {
   const start = indexSource.indexOf('  private '+ (['finishQuickDate','commitLocalChange'].includes(name)?'async ':'')+name+'(');
   assert.notEqual(start,-1);
   return indexSource.slice(start,indexSource.indexOf('\n  }',start)+4);
 });
 const quickCode=ts.transpileModule('class Index { '+quickMethods.join('\n')+' }',{compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
-const QuickIndex=new Function('dateKey',quickCode+'\nreturn Index;')(dateKey);
+const QuickIndex=new Function('dateKey','quickRescheduleDate',quickCode+'\nreturn Index;')(dateKey,quickRescheduleDate);
 QuickIndex.prototype.markLocalTiming = () => {};
 const quickIndex=new QuickIndex();
 const savedDates=[], messages=[];
@@ -104,6 +114,23 @@ async function checkQuick(){
   await quickIndex.localSaveTail;await tick();
   assert.equal(quickIndex.tasks.find(item=>item.id==='overdue').dueDate,'2026-12-26');
   assert.equal(messages.length,1);
+  // A swipe date is based on the current local day, not the old due date.
+  const undated=t('undated',null,0), later=t('far-future','2099-01-01',0), completed=t('done','2099-01-01',0,'2026-12-22T10:00:00');
+  diskRows.push(undated,later,completed); quickIndex.display();
+  const currentDay=dateKey(new Date());
+  quickIndex.store.enqueueAsync=async change=>{savedDates.push([change.taskId,change.fields.dueDate]);diskRows=diskRows.map(row=>row.id===change.taskId?{...row,dueDate:change.fields.dueDate}:row);};
+  const beforeSwipeCount=savedDates.length;
+  quickIndex.reschedule(undated,0);
+  quickIndex.reschedule(later,1);
+  quickIndex.reschedule(completed,2);
+  assert.equal(quickIndex.tasks.find(row=>row.id==='undated').dueDate,currentDay);
+  assert.equal(quickIndex.tasks.find(row=>row.id==='far-future').dueDate,quickRescheduleDate(currentDay,1));
+  assert.equal(quickIndex.tasks.find(row=>row.id==='done').dueDate,'2099-01-01');
+  assert.equal(savedDates.length,beforeSwipeCount,'swipe button previews synchronously before disk');
+  await quickIndex.localSaveTail;
+  quickIndex.reschedule(later,2);
+  await quickIndex.localSaveTail;
+  assert.deepEqual(savedDates.slice(beforeSwipeCount),[['undated',currentDay],['far-future',quickRescheduleDate(currentDay,1)],['far-future',quickRescheduleDate(currentDay,2)]]);
   console.log('PASS: multi-row and same-row immediate previews, stale snapshot protection, ordered persistence and rollback.');
 }
 checkQuick().catch(error=>{console.error(error);process.exitCode=1;});

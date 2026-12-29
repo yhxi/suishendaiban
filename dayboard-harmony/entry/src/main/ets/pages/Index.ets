@@ -1618,6 +1618,23 @@ struct Index {
   }
 
   @Builder
+  private swipeDateButton(task: Todo, caption: string, choice: number) {
+    Button(caption, { type: ButtonType.Normal }).fontSize(12).width(57).height('100%')
+      .borderRadius(10).backgroundColor(NativeTone.accent).fontColor(NativeTone.onAction)
+      .accessibilityText('改期到' + caption + ' ' + task.title).enabled(!this.busy)
+      .onClick(() => { this.reschedule(task, choice); })
+  }
+
+  @Builder
+  private swipeRescheduleAction(task: Todo) {
+    Row({ space: 4 }) {
+      this.swipeDateButton(task, '今天', 0)
+      this.swipeDateButton(task, '明天', 1)
+      this.swipeDateButton(task, '下周一', 2)
+    }.height('100%').padding({ right: 4 })
+  }
+
+  @Builder
   private deleteAction(task: Todo) {
     Button('删除', { type: ButtonType.Normal }).fontSize(14).width(70).height('100%')
       .borderRadius(10).backgroundColor(NativeTone.dangerSolid).fontColor(NativeTone.onAction)
@@ -2286,7 +2303,8 @@ struct Index {
                     .fontSize(11).fontColor(NativeTone.accent).width('100%').padding({ left: 13, top: 10 })
                   this.taskRow(item.task)
                 }.width('100%').borderRadius(12).backgroundColor(NativeTone.surface)
-              }.swipeAction({ end: () => { this.deleteAction(item.task as Todo); }, edgeEffect: SwipeEdgeEffect.None })
+              }.swipeAction({ start: item.task.completedAt ? undefined : () => { this.swipeRescheduleAction(item.task as Todo); },
+                end: () => { this.deleteAction(item.task as Todo); }, edgeEffect: SwipeEdgeEffect.None })
             } else if (item.event) {
               ListItem() {
                 Column({ space: 2 }) {
@@ -2299,7 +2317,8 @@ struct Index {
         } else {
           LazyForEach(this.taskRowsSource, (task: Todo) => {
             ListItem() { this.taskRow(task) }
-              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
+              .swipeAction({ start: task.completedAt ? undefined : () => { this.swipeRescheduleAction(task); },
+                end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
           }, (task: Todo) => this.taskRowKey(task))
         }
 
@@ -2527,7 +2546,8 @@ struct Index {
               } else {
                 ForEach(entry.item.tasks, (task: Todo) => {
                   ListItem() { this.taskRow(task, true) }
-              .swipeAction({ end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
+              .swipeAction({ start: task.completedAt ? undefined : () => { this.swipeRescheduleAction(task); },
+                end: () => { this.deleteAction(task); }, edgeEffect: SwipeEdgeEffect.None })
                 }, (task: Todo) => this.taskRowKey(task))
               }
               if (entry.item.events.length) {
