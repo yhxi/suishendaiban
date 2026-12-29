@@ -16,6 +16,7 @@
             <Border BorderBrush="#E3E8E5" BorderThickness="0,0,0,1" Background="#F9FAF9">
                 <DockPanel Margin="18,0,7,0">
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="CommandPalette" Content="命令" Style="{DynamicResource RailButton}" AutomationProperties.Name="快捷命令面板" ToolTip="打开快捷命令面板（可在设置中修改快捷键）" Margin="0,0,6,0" Padding="8,4" Height="31"/>
                         <Button x:Name="DesktopCards" Style="{DynamicResource RailButton}" AutomationProperties.Name="桌面卡片"
                                 ToolTip="显示或隐藏桌面卡片" Margin="0,0,12,0" Padding="8,4" Height="31">
                             <Button.ContextMenu>

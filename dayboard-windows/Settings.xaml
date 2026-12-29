@@ -75,6 +75,7 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <WrapPanel Grid.ColumnSpan="2" Margin="0,3,0,7">
                             <CheckBox x:Name="ShowOverview" Content="显示主窗口概览" Margin="0,0,13,5"/>
@@ -116,6 +117,11 @@
                         <Slider x:Name="OpacityLevel" Grid.Row="5" Grid.Column="1" Minimum="0.55" Maximum="1" TickFrequency="0.05"
                                 Margin="0,4,0,3" VerticalAlignment="Center" IsSnapToTickEnabled="True"
                                 AutomationProperties.Name="卡片背景不透明度"/>
+                        <Label Grid.Row="6" Target="{Binding ElementName=PaletteHotkey}" Content="命令面板快捷键" Style="{StaticResource SettingLabel}"/>
+                        <StackPanel Grid.Row="6" Grid.Column="1" Margin="0,0,0,4">
+                            <TextBox x:Name="PaletteHotkey" Padding="8,4" AutomationProperties.Name="命令面板快捷键"/>
+                            <TextBlock Text="仅主窗口生效；如 Ctrl+K、Ctrl+Shift+P，留空关闭。" TextWrapping="Wrap" FontSize="11" Foreground="#586F65" Margin="0,4,0,0"/>
+                        </StackPanel>
                     </Grid>
                 </ScrollViewer>
             </TabItem>
