@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$HARMONY_SDK_URL" || ! "$HARMONY_SDK_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
-            echo "::error::Set HARMONY_SDK_URL and HARMONY_SDK_SHA256 using an authorized official Huawei 26.0.0.851 Linux x64 download. See .github/BUILD.md."
+            echo "::error::Set HARMONY_SDK_URL and HARMONY_SDK_SHA256 using an authorized official Huawei 26.0.0.865 Linux x64 download. See .github/BUILD.md."
             exit 1
           fi
           [[ "$HARMONY_SDK_URL" == https://* ]]
@@ -50,7 +50,7 @@ jobs:
           rm -f "$zip"
           sdk="$RUNNER_TEMP/huawei-sdk/command-line-tools"
           test -f "$sdk/version.txt"
-          grep -F '26.0.0.851' "$sdk/version.txt"
+          grep -F '26.0.0.865' "$sdk/version.txt"
           test -f "$sdk/bin/hvigorw"
           chmod +x "$sdk/bin/hvigorw" "$sdk/bin/ohpm"
           echo "DEVECO_SDK_HOME=$sdk/sdk" >> "$GITHUB_ENV"
