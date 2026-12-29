@@ -455,7 +455,7 @@ function Get-DefaultLayout {
     [pscustomobject]@{
         overview = $true; pinned = $false; onDesktop = $false; opacity = 0.85; theme = 0; trayOnClose = $false
         left = $null; top = $null; width = 330; height = 248
-        openCards = @(); paletteHotkey = "Ctrl+K"
+        openCards = @(); bossHotkey = "Ctrl+Alt+H"
         monitorProfiles = [pscustomobject]@{}
         calendar = [pscustomobject]@{ left = $null; top = $null; width = 350; height = 330 }
         search = [pscustomobject]@{ left = $null; top = $null; width = 310; height = 140 }
@@ -649,7 +649,8 @@ function Open-Preferences {
     }
     Show-LayoutEditor $window $script:layout
     $window.FindName('GlobalQuickHotkey').SelectedIndex = [int]$script:layout.quickHotkey
-    $window.FindName('PaletteHotkey').Text = [string]$script:layout.paletteHotkey
+    $window.FindName('BossHotkey').Text = [string]$script:layout.bossHotkey
+    $window.FindName('BossHotkeyStatus').Text = if (-not $script:layout.bossHotkey) { '老板键已关闭' } elseif ($script:bossKeyRegistration -and $script:bossKeyRegistration.CurrentShortcut) { '当前生效：'+$script:bossKeyRegistration.CurrentShortcut } else { '老板键未生效，可能已被其他程序占用。' }
     $window.FindName('ExportTasksBackup').Add_Click({ param($sender,$e) Export-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('ImportTasksBackup').Add_Click({ param($sender,$e) Import-TaskBackup ([Windows.Window]::GetWindow($sender)) })
     $window.FindName('ViewTasksBackupReceipt').Add_Click({ param($sender,$e) Show-TaskBackupReceipt ([Windows.Window]::GetWindow($sender)) })
@@ -711,7 +712,7 @@ function Open-Preferences {
         $dialog = [Windows.Window]::GetWindow($sender)
         Show-LayoutEditor $dialog (Get-DefaultLayout)
         $dialog.FindName('GlobalQuickHotkey').SelectedIndex = 1
-        $dialog.FindName('PaletteHotkey').Text = 'Ctrl+K'
+        $dialog.FindName('BossHotkey').Text = 'Ctrl+Alt+H'
         $dialog.FindName('AutoStart').IsChecked = $false
     })
     $window.FindName('Save').Add_Click({
@@ -725,11 +726,17 @@ function Open-Preferences {
         $draft.theme = $dialog.FindName('Theme').SelectedIndex
         $draft.opacity = $dialog.FindName('OpacityLevel').Value
         $draft.quickHotkey = $dialog.FindName('GlobalQuickHotkey').SelectedIndex
-        try { $draft.paletteHotkey = ConvertTo-PaletteShortcut $dialog.FindName('PaletteHotkey').Text }
-        catch { [void][Windows.MessageBox]::Show($dialog,$_.Exception.Message,'快捷键无效'); return }
+        try { $draft.bossHotkey = [BossKeyHotkey]::Normalize($dialog.FindName('BossHotkey').Text) }
+        catch { [void][Windows.MessageBox]::Show($dialog,'请输入 Ctrl+Alt+字母（不含 N）、Ctrl+Alt+F1～F11 或 Ctrl+Shift+F1～F11；留空关闭。','老板键无效'); return }
+        $previousBoss = if ($script:bossKeyRegistration) { $script:bossKeyRegistration.CurrentShortcut } else { '' }
         $previousHotkey = [int]$script:registeredQuickHotkey
         if (-not (Set-GlobalQuickHotkey $draft.quickHotkey)) {
             [void][Windows.MessageBox]::Show($dialog, '这个快捷键已被占用，请选择另一个。', '随身待办')
+            return
+        }
+        if (-not (Set-GlobalBossHotkey $draft.bossHotkey)) {
+            [void](Set-GlobalQuickHotkey $previousHotkey)
+            [void][Windows.MessageBox]::Show($dialog,'所选老板键被占用，原有老板键不变。请选择其他组合。','老板键冲突')
             return
         }
         try {
@@ -740,6 +747,7 @@ function Open-Preferences {
             $dialog.Close()
         } catch {
             [void](Set-GlobalQuickHotkey $previousHotkey)
+            [void](Set-GlobalBossHotkey $previousBoss)
             [void][Windows.MessageBox]::Show($dialog, '无法保存布局设置。', '随身待办')
         }
     })
@@ -831,6 +839,21 @@ function Restore-MainWindow {
     if ($main.WindowState -eq 'Minimized') { $main.WindowState = 'Normal' }
     if ($script:trayIcon) { $script:trayIcon.Visible = $false }
     [void]$main.Activate()
+}
+
+# The existing tray path preserves the main HWND, cards, timers, edit state and sync.
+function Toggle-MainWindowBossKey {
+    if ($script:closingMain -or $script:exitRequested) { return }
+    try {
+        if (-not $main.IsVisible -or $main.WindowState -eq 'Minimized') {
+            Restore-MainWindow
+            if ($script:quickHotkeyHandle -and -not $main.IsActive) {
+                [void][QuickEntryHotkey]::SetForegroundWindow($script:quickHotkeyHandle)
+            }
+        } else {
+            Hide-MainWindowInTray
+        }
+    } catch { Set-Status '无法切换主窗口，请稍后重试。' }
 }
 
 function Exit-Dayboard {
@@ -1685,6 +1708,11 @@ function Set-GlobalQuickHotkey([int]$choice) {
     return $false
 }
 
+function Set-GlobalBossHotkey([string]$choice) {
+    if ($script:smokeMode -or -not $script:bossKeyRegistration) { return $true }
+    return $script:bossKeyRegistration.TryChange($choice)
+}
+
 function Add-QuickTaskBatch([string[]]$titles, $due, $listId) {
     $entries = @(foreach ($title in $titles) { @{ title = $title; notes = ''; priority = 0 } })
     Add-TaskBatch $entries $due $listId
@@ -1931,195 +1959,6 @@ function Add-QuickTaskShortcut($window) {
         }
     })
 }
-
-
-# Main-window scoped; never RegisterHotKey, therefore does not steal shortcuts from browsers or other apps.
-function ConvertTo-PaletteShortcut([string]$value) {
-    $value = $value.Trim()
-    if (-not $value -or $value -eq '关闭') { return '' }
-    $value = $value.ToUpperInvariant() -replace '\s+',''
-    if ($value -notmatch '^CTRL(?:(\+SHIFT|\+ALT))?\+([A-Z]|F([1-9]|1[0-2]))$') {
-        throw '请输入 Ctrl+K、Ctrl+Shift+字母、Ctrl+Alt+字母或 Ctrl+F1～F12 等组合；留空可关闭。'
-    }
-    $mod = [string]$Matches[1]; $keyName = $Matches[2]
-    if ($keyName -eq 'N' -or ($mod -eq '' -and $keyName -notmatch '^F\d+$' -and $keyName -notin @('K','J','L','M','U'))) {
-        throw '此组合可能与快速新增、编辑或常用操作冲突，请选择 Ctrl+Shift+其他字母或 Ctrl+Alt+其他字母。'
-    }
-    $prefix = if ($mod -eq '+SHIFT') { 'Ctrl+Shift+' } elseif ($mod -eq '+ALT') { 'Ctrl+Alt+' } else { 'Ctrl+' }
-    return $prefix + $keyName
-}
-
-function Add-CommandPaletteShortcut($window) {
-    $window.Add_PreviewKeyDown({
-        param($sender,$e)
-        if ($e.Handled -or $e.IsRepeat -or -not $script:layout.paletteHotkey) { return }
-        $gesture = [Windows.Input.KeyGestureConverter]::new().ConvertFromInvariantString([string]$script:layout.paletteHotkey)
-        if ($gesture.Matches($sender,$e)) {
-            $e.Handled = $true
-            Open-CommandPalette $sender
-        }
-    })
-}
-
-function Get-PaletteRows([string]$query, [string]$listId = '') {
-    $rows = @()
-    if (-not $listId) {
-        foreach($item in @(
-            @('全部待办','AllFilter'),@('今天到期','TodayFilter'),@('待完成','OpenFilter'),
-            @('已逾期','OverdueFilter'),@('已完成','DoneFilter'),@('日历','CalendarFilter'),@('浏览','BrowseFilter'),
-            @('快速新增待办','quick'),@('管理自定义清单','ManageLists'),@('设置','Preferences')
-        )) {
-            $rows += [pscustomobject]@{Label=$item[0]; Hint='命令'; Kind='command'; Id=$item[1]}
-        }
-        foreach ($list in @($script:lists | Sort-Object name)) {
-            $rows += [pscustomobject]@{Label=('清单 · '+$list.name); Hint='查看该清单的待办'; Kind='list'; Id=[string]$list.id}
-        }
-    }
-    $needle = $query.Trim()
-    foreach ($row in $rows) {
-        if (-not $needle -or ($row.Label+' '+$row.Hint).IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0) { $row }
-    }
-    $listNames = @{}
-    foreach($list in @($script:lists)){if($list.id){$listNames[[string]$list.id]=[string]$list.name}}
-    $matches = @(
-        foreach ($task in @($script:tasks)) {
-            if ($task.archivedAt -or ($listId -and $task.listId -ne $listId)) { continue }
-            $listName = [string]$listNames[[string]$task.listId]
-            $haystack = "$($task.title) $($task.notes) $listName $(@($task.tags) -join ' ')"
-            if ($needle -and $haystack.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-            $hint = if ($task.completedAt) { '已完成' } else { '待办' }
-            if ($listName) { $hint += ' · '+$listName }
-            if ($task.dueDate) { $hint += ' · '+$task.dueDate }
-            [pscustomobject]@{Label=[string]$task.title; Hint=$hint; Kind='task'; Id=[string]$task.id; Done=[bool]$task.completedAt}
-        }
-    )
-    $matches | Sort-Object Done,Label | Select-Object -First 80
-}
-
-function New-CommandPaletteWindow($owner,[string]$title,[string]$hint) {
-    $palette = [Windows.Markup.XamlReader]::Parse(@'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Width="530" Height="470" MinWidth="440" MinHeight="340" WindowStartupLocation="CenterOwner" ShowInTaskbar="False" FontFamily="Microsoft YaHei UI" Background="#F4F7F5">
- <Grid Margin="20">
-  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-  <TextBlock x:Name="Heading" FontSize="20" Foreground="#243A32" Margin="0,0,0,8"/>
-  <TextBox x:Name="Query" Grid.Row="1" FontSize="16" Padding="10,7" Margin="0,0,0,12" AutomationProperties.Name="搜索命令或待办"/>
-  <ListBox x:Name="Results" Grid.Row="2" Background="White" BorderBrush="#DCE5DF" HorizontalContentAlignment="Stretch" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="命令结果">
-   <ListBox.ItemTemplate><DataTemplate><StackPanel Margin="9,5"><TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" FontSize="14"/><TextBlock Text="{Binding Hint}" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis"/></StackPanel></DataTemplate></ListBox.ItemTemplate>
-  </ListBox>
-  <DockPanel Grid.Row="3" Margin="0,12,0,0"><Button x:Name="Choose" Content="执行" Width="70" Height="32" DockPanel.Dock="Right" IsDefault="True"/><TextBlock x:Name="Footer" VerticalAlignment="Center" Foreground="#526B60" TextWrapping="Wrap"/></DockPanel>
- </Grid>
-</Window>
-'@)
-    $palette.Resources.MergedDictionaries.Add((Read-Markup "Theme.xaml"))
-    $palette.FindName("Choose").SetResourceReference([Windows.Controls.Control]::StyleProperty,"PrimaryButton")
-    if ($owner) { $palette.Owner = $owner }
-    $palette.Title = $title
-    $palette.FindName('Heading').Text=$title
-    $palette.FindName('Footer').Text=$hint
-    return $palette
-}
-
-function Update-PaletteResults($palette) {
-    $state=$palette.Tag
-    $q=$palette.FindName('Query').Text
-    $results=$palette.FindName('Results')
-    $rows=if($state.actions) {
-        @($state.actions | Where-Object { -not $q -or $_.Label.IndexOf($q,[StringComparison]::OrdinalIgnoreCase) -ge 0 })
-    } else { @(Get-PaletteRows $q $state.listId) }
-    $results.ItemsSource = @($rows)
-    if ($results.Items.Count) { $results.SelectedIndex=0 }
-    $palette.FindName('Choose').IsEnabled = $results.Items.Count -gt 0
-}
-
-function Select-PaletteRow($owner,[string]$title,[string]$listId='', [object[]]$actions=@()) {
-    $palette = New-CommandPaletteWindow $owner $title '↑ ↓ 选择 · Enter 执行 · Esc 返回'
-    $palette.Tag=@{listId=$listId; actions=$actions; choice=$null}
-    $palette.FindName('Query').Add_TextChanged({param($sender,$e)Update-PaletteResults ([Windows.Window]::GetWindow($sender))})
-    $palette.FindName('Choose').Add_Click({
-        param($sender,$e)
-        $w=[Windows.Window]::GetWindow($sender)
-        $w.Tag.choice=$w.FindName('Results').SelectedItem
-        if($w.Tag.choice){ $w.Close() }
-    })
-    $palette.FindName('Results').Add_MouseDoubleClick({
-        param($sender,$e)
-        if ($sender.SelectedItem) {
-            $w=[Windows.Window]::GetWindow($sender); $w.Tag.choice=$sender.SelectedItem; $w.Close()
-        }
-    })
-    $palette.Add_PreviewKeyDown({
-        param($sender,$e)
-        $list=$sender.FindName('Results')
-        if($e.Key -eq 'Escape'){$e.Handled=$true; $sender.Close(); return}
-        if ($e.Key -in @('Up','Down') -and $list.Items.Count) {
-            $e.Handled=$true
-            $step=if($e.Key -eq 'Up'){-1}else{1}
-            $list.SelectedIndex=[Math]::Min($list.Items.Count-1,[Math]::Max(0,$list.SelectedIndex+$step))
-            $list.ScrollIntoView($list.SelectedItem)
-        } elseif($e.Key -eq 'Return' -and $list.SelectedItem) {
-            $e.Handled=$true; $sender.Tag.choice=$list.SelectedItem; $sender.Close()
-        }
-    })
-    $palette.Add_ContentRendered({param($sender,$e)[void]$sender.FindName('Query').Focus()})
-    Update-PaletteResults $palette
-    [void]$palette.ShowDialog()
-    return $palette.Tag.choice
-}
-
-function Invoke-PaletteTaskAction([string]$id,[string]$action) {
-    $task=Find-Task $id
-    if (-not $task -or $task.archivedAt) { Set-Status '该待办已不存在或已归档。'; return }
-    if ($action -eq 'edit') { Set-Editor $task; return }
-    if ($task.completedAt) { Set-Status '该待办已完成。'; return }
-    if ($script:editingId -eq $id) { Set-Status '请先保存或取消正在编辑的待办。'; return }
-    if ($action -eq 'complete') {
-        $now=[DateTimeOffset]::UtcNow.ToString('o')
-        Update-Task $task $task.title $now
-        Set-TaskUndo $task 'completion' $true
-    } else {
-        $due = switch($action) {
-            'today' { [datetime]::Today.ToString('yyyy-MM-dd') }
-            'tomorrow' { [datetime]::Today.AddDays(1).ToString('yyyy-MM-dd') }
-            'monday' { (Get-NextMonday ([datetime]::Today)).ToString('yyyy-MM-dd') }
-            default { throw '未知操作。' }
-        }
-        if ($task.dueDate -eq $due) { return }
-        Update-Task $task $task.title $task.completedAt $due
-        Set-TaskUndo $task 'date' $due
-    }
-    Refresh-Views
-    Set-Status $(if ($script:syncState) {'已保存，等待同步'}else{'已保存到本机'})
-}
-
-function Open-CommandPalette($owner) {
-    $row=Select-PaletteRow $owner '快捷命令面板'
-    if(-not $row){return}
-    if($row.Kind -eq 'list'){
-        $row=Select-PaletteRow $owner $row.Label $row.Id
-        if(-not $row){return}
-    }
-    if($row.Kind -eq 'command'){
-        if($row.Id -eq 'quick'){Open-QuickTaskEntry $owner;return}
-        $button=$owner.FindName($row.Id)
-        if($button -and $button.IsEnabled){$button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))}
-        return
-    }
-    if($row.Kind -eq 'task'){
-        $actions=@([pscustomobject]@{Label='打开编辑';Hint='查看并编辑待办详情';Id='edit'})
-        if(-not $row.Done){
-            $actions+=@(
-                [pscustomobject]@{Label='标为完成';Hint='保存到本机，可撤销';Id='complete'},
-                [pscustomobject]@{Label='改期到今天';Hint='保存到本机，可撤销';Id='today'},
-                [pscustomobject]@{Label='改期到明天';Hint='保存到本机，可撤销';Id='tomorrow'},
-                [pscustomobject]@{Label='改期到下周一';Hint='保存到本机，可撤销';Id='monday'}
-            )
-        }
-        $choice=Select-PaletteRow $owner $row.Label '' $actions
-        if($choice){try { Invoke-PaletteTaskAction $row.Id $choice.Id } catch { Set-Status $_.Exception.Message }}
-    }
-}
-
 
 function Set-Editor($task) {
     $script:editingFailedOperation = $null
@@ -3715,13 +3554,18 @@ try {
             $script:layout.trayOnClose = [bool]$savedLayout.minimizeOnClose
         }
     }
-    try { $script:layout.paletteHotkey = ConvertTo-PaletteShortcut $script:layout.paletteHotkey } catch { $script:layout.paletteHotkey = 'Ctrl+K' }
+    try { $script:layout.bossHotkey = [BossKeyHotkey]::Normalize([string]$script:layout.bossHotkey) }
+    catch { $script:layout.bossHotkey = 'Ctrl+Alt+H' }
     $main = Open-Window 'Main.xaml'
     $main.Add_SourceInitialized({
             $source = [Windows.PresentationSource]::FromVisual($main)
             $script:quickHotkeyHandle = $source.Handle
             if (-not $script:smokeMode -and -not (Set-GlobalQuickHotkey ([int]$script:layout.quickHotkey))) {
                 Set-Status '全局速记快捷键已被占用。可在设置中更换。'
+            }
+            $script:bossKeyRegistration = [BossKeyHotkey]::new($source.Handle)
+            if (-not $script:smokeMode -and -not (Set-GlobalBossHotkey $script:layout.bossHotkey)) {
+                Set-Status '老板键已被占用。请在设置中更换老板键。'
             }
             $source.AddHook([Windows.Interop.HwndSourceHook]{
                 param($handle, $message, $wParam, $lParam, [ref]$handled)
@@ -3734,6 +3578,16 @@ try {
                         [void]$main.Dispatcher.InvokeAsync([Action]{
                             $script:quickEntryScheduled = $false
                             Open-QuickTaskEntry $null
+                        })
+                    }
+                } elseif ($message -eq [QuickEntryHotkey]::Message -and $script:bossKeyRegistration -and
+                    $script:bossKeyRegistration.Matches($wParam.ToInt32(),$lParam)) {
+                    $handled.Value = $true
+                    if (-not $script:bossToggleScheduled -and -not $script:closingMain) {
+                        $script:bossToggleScheduled = $true
+                        [void]$main.Dispatcher.InvokeAsync([Action]{
+                            $script:bossToggleScheduled = $false
+                            Toggle-MainWindowBossKey
                         })
                     }
                 } elseif (('InstanceHandoff' -as [type]) -and $message -eq [InstanceHandoff]::RestoreMessage) {
@@ -3870,8 +3724,6 @@ try {
     $main.FindName('SyncRetry').Add_Click({ Invoke-ManualSync 'Download' })
     $main.FindName('SyncReconnect').Add_Click({ Open-Account -Reauthenticate })
     Add-QuickTaskShortcut $main
-    Add-CommandPaletteShortcut $main
-    $main.FindName('CommandPalette').Add_Click({ Open-CommandPalette $main })
     $inputBox.ToolTip = '快速新增待办（Ctrl+N）'
     $script:taskUndoTimer = [Windows.Threading.DispatcherTimer]::new()
     $script:taskUndoTimer.Interval = [TimeSpan]::FromSeconds(8)
@@ -3968,6 +3820,7 @@ try {
     })
     $main.Add_Closed({
         [void](Set-GlobalQuickHotkey 0)
+        if ($script:bossKeyRegistration) { $script:bossKeyRegistration.Dispose() }
         $script:closingMain = $true
         $dayTimer.Stop()
         $cardMonitorTimer.Stop()
@@ -4205,6 +4058,14 @@ try {
         }
         $script:trayOpenItem.PerformClick()
         if (-not $main.IsVisible -or $script:trayIcon.Visible) { throw '托盘菜单未恢复主窗口。' }
+
+        Toggle-MainWindowBossKey
+        if ($main.IsVisible -or -not $script:trayIcon.Visible -or -not $script:mini.IsVisible -or $script:closingMain) { throw '老板键未隐藏主窗口或影响卡片。' }
+        Toggle-MainWindowBossKey
+        if (-not $main.IsVisible -or $script:trayIcon.Visible) { throw '老板键未恢复主窗口。' }
+        $main.WindowState = 'Minimized'
+        Toggle-MainWindowBossKey
+        if (-not $main.IsVisible -or $main.WindowState -eq 'Minimized') { throw '老板键未恢复最小化窗口。' }
 
         Open-Card 'calendar'
         Open-Card 'search'

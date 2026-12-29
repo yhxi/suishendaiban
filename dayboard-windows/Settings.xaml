@@ -117,10 +117,11 @@
                         <Slider x:Name="OpacityLevel" Grid.Row="5" Grid.Column="1" Minimum="0.55" Maximum="1" TickFrequency="0.05"
                                 Margin="0,4,0,3" VerticalAlignment="Center" IsSnapToTickEnabled="True"
                                 AutomationProperties.Name="卡片背景不透明度"/>
-                        <Label Grid.Row="6" Target="{Binding ElementName=PaletteHotkey}" Content="命令面板快捷键" Style="{StaticResource SettingLabel}"/>
+                        <Label Grid.Row="6" Target="{Binding ElementName=BossHotkey}" Content="全局老板键" Style="{StaticResource SettingLabel}"/>
                         <StackPanel Grid.Row="6" Grid.Column="1" Margin="0,0,0,4">
-                            <TextBox x:Name="PaletteHotkey" Padding="8,4" AutomationProperties.Name="命令面板快捷键"/>
-                            <TextBlock Text="仅主窗口生效；如 Ctrl+K、Ctrl+Shift+P，留空关闭。" TextWrapping="Wrap" FontSize="11" Foreground="#586F65" Margin="0,4,0,0"/>
+                            <TextBox x:Name="BossHotkey" Padding="8,4" AutomationProperties.Name="全局老板键"/>
+                            <TextBlock Text="应用运行时一键隐藏/恢复主窗口；默认 Ctrl+Alt+H，留空关闭。" TextWrapping="Wrap" FontSize="11" Foreground="#586F65" Margin="0,4,0,0"/>
+                            <TextBlock x:Name="BossHotkeyStatus" TextWrapping="Wrap" FontSize="11" Foreground="#586F65" Margin="0,4,0,0"/>
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>
