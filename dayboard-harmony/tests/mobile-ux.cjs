@@ -16,7 +16,7 @@ function load(name) {
 }
 const { TaskViewCache } = load('TaskViews');
 const { HolidayCalendar } = load('Holidays');
-const { syncNotice,syncFailureAdvice,copyTaskDraft } = load('MobileUx');
+const { syncNotice,showMainSyncWarning,syncFailureAdvice,copyTaskDraft } = load('MobileUx');
 const today='2027-02-05';
 const done={id:'a',title:'例行任务',completedAt:'2027-02-05T04:00:00Z',createdAt:'2027-02-01T04:00:00Z',
   updatedAt:'2027-02-02T04:00:00Z',notes:'内容',priority:1,listId:'work',dueDate:today,repeat:'weekly',tags:['工作']};
@@ -28,6 +28,11 @@ assert.equal(syncNotice(false,0,0,'offline',true,true),'offline');
 assert.equal(syncNotice(false,0,1,'offline',true,true),'pending');
 assert.equal(syncNotice(false,1,1,'offline',true,true),'failed');
 assert.equal(syncNotice(true,1,1,'offline',true,true),'signin');
+assert.equal(showMainSyncWarning(false,0,''),false);
+assert.equal(showMainSyncWarning(true,0,''),true);
+assert.equal(showMainSyncWarning(false,1,''),true);
+assert.equal(showMainSyncWarning(false,0,'offline'),true);
+
 assert.match(syncFailureAdvice(413),/另存/);
 assert.match(syncFailureAdvice(404),/找不到/);
 const cache=new TaskViewCache();
@@ -127,3 +132,11 @@ assert.match(sectionOf('navigation','headerTitle'),/this\.changePage\(label\)/);
 for(const fg of [NativeTone.ink,NativeTone.secondary,NativeTone.accent]) assert(contrast(fg,NativeTone.subduedSurface)>=4.5);
 assert(contrast(NativeTone.onAction,NativeTone.action)>=4.5);
 console.log('PASS: coherent main surfaces and settings grouping; navigation and calendar switches retained.');
+
+// Routine cloud confirmation is no longer a permanent homepage row.
+assert.match(indexSource,/if \(showMainSyncWarning\(this\.syncAuthRequired, this\.failed, this\.uploadError\)\) \{\s*this\.syncBar\(\)/);
+assert.match(indexSource,/this\.settingRow\('同步状态', this\.syncStatusHeading\(\), AppSection\.SyncStatus\)/);
+assert.match(indexSource,/this\.calendarView\.listToday\(this\.calendarEvents, this\.today, this\.calendarDisplay,/);
+assert.match(indexSource,/this\.todayCalendarRows\.length > 0[\s\S]*?Text\('今日日程'\)[\s\S]*?this\.calendarEventRow\(event, this\.today\)/);
+assert.doesNotMatch(todaySummary,/todayCalendarRows/);
+console.log('PASS: routine sync status moved to settings, separate read-only today calendar section and independent task progress.');

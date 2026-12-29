@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "xyz.yhxi.suishendaiban",
     "vendor": "yhxi",
-    "versionCode": 58,
-    "versionName": "1.1.43",
+    "versionCode": 59,
+    "versionName": "1.1.44",
     "configuration": "$profile:configuration",
     "icon": "$media:app_icon",
     "label": "$string:app_name"

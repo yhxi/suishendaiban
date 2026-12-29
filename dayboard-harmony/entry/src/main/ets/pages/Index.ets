@@ -12,7 +12,7 @@ import { WidgetSettings } from './WidgetSettings';
 import { BulkMovePanel } from './BulkMovePanel';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, PendingChange, TaskStore } from '../sync/TaskStore';
 import { bulkCandidates, bulkSearch } from '../sync/BulkReschedule';
-import { copyTaskDraft, describeSyncProblem, syncFailureAdvice, syncNotice, SyncNotice } from './MobileUx';
+import { copyTaskDraft, describeSyncProblem, syncFailureAdvice, syncNotice, showMainSyncWarning, SyncNotice } from './MobileUx';
 import { SyncEngine } from '../sync/SyncEngine';
 import { LocalReminders } from '../reminders/LocalReminders';
 import { BackupDocument, BackupPlan, exportBackup, makeBackup, openBackup, planBackup } from '../sync/TaskBackup';
@@ -114,6 +114,7 @@ struct Index {
   @State private focusStatus: string = 'idle';
   @State private focusSeconds: number = 25 * 60;
   @State @Watch('refreshTaskRows') private calendarEvents: SharedCalendarEvent[] = [];
+  @State private todayCalendarRows: SharedCalendarEvent[] = [];
   @State private calendarLocalPhase: CalendarLocalPhase = 'unread';
   @State private calendarLocalReadAt: number = 0;
   @State private calendarRecurringIncomplete: boolean = false;
@@ -1651,6 +1652,13 @@ struct Index {
     // Explicitly rebuild the filtered projection (ArkUI proxies can retain identity).
     if (!property || property === 'tasks') { this.viewCache.invalidateTasks(); }
     if (property === 'calendarEvents') { this.calendarView.invalidateEvents(); }
+    if (!property || ['calendarEvents', 'calendarDisplay', 'today', 'page', 'filter', 'selectedList', 'query'].includes(property)) {
+      const todayRows = this.calendarView.listToday(this.calendarEvents, this.today, this.calendarDisplay,
+        this.page, this.filter, this.selectedList, this.query);
+      if (JSON.stringify(this.todayCalendarRows) !== JSON.stringify(todayRows)) {
+        this.todayCalendarRows = todayRows;
+      }
+    }
     if (property === 'upcomingNow' && (this.page !== '清单' || this.filter !== '即将提醒')) { return; }
     if ((property === 'calendarEvents' || property === 'calendarDisplay') && this.page !== '日历') { return; }
     if (property === 'selectedDay' && this.page !== '日历') { return; }
@@ -2220,6 +2228,19 @@ struct Index {
             }.width('100%').padding({ left: 10, right: 5 }).borderRadius(14).backgroundColor(NativeTone.surface).border({ width: 1, color: NativeTone.border })
           }
           ListItem() { this.filters() }
+          if (this.todayCalendarRows.length > 0) {
+            ListItem() {
+              Row() {
+                Text('今日日程').fontSize(18).fontWeight(FontWeight.Medium).fontColor(NativeTone.ink).layoutWeight(1)
+                Text(this.todayCalendarRows.length.toString() + ' 项 · 只读')
+                  .fontSize(12).fontColor(NativeTone.calendarInk)
+              }.width('100%').padding({ top: 8, bottom: 3 })
+            }
+            ForEach(this.todayCalendarRows, (event: SharedCalendarEvent) => {
+              ListItem() { this.calendarEventRow(event, this.today) }
+            }, (event: SharedCalendarEvent) => JSON.stringify([this.today, event.id, event.title,
+              event.startMs, event.endMs, event.allDay, event.allDayStart, event.allDayEnd]))
+          }
           if (this.tasks.some((task: Todo) => !task.completedAt)) {
             ListItem() {
               Row() {
@@ -3131,6 +3152,9 @@ struct Index {
           } else if (this.lastSyncProblem && !this.syncNowRunning) {
             Text('本机待办可继续使用，应用会自动重试。').fontSize(13).fontColor(NativeTone.secondary).width('100%')
           }
+          if (this.syncStatusHeading() !== this.syncLabel()) {
+            Text(this.syncLabel()).fontSize(13).fontColor(NativeTone.secondary).width('100%')
+          }
           Text('上次成功同步 · ' + (this.localTimeLabel(this.lastSyncAt) || '暂无记录'))
             .fontSize(13).fontColor(NativeTone.secondary).width('100%')
           Button(this.syncAuthRequired ? '重新登录' : '立即同步', { type: ButtonType.Normal })
@@ -3181,7 +3205,7 @@ struct Index {
         this.settingRow('账号管理', this.syncAuthRequired ? '云端需要重新登录' :
           this.signedIn ? this.username : '登录或注册随身待办', AppSection.Account)
         if (this.signedIn) {
-          this.settingRow('同步状态', '上次同步、待上传和失败详情', AppSection.SyncStatus)
+          this.settingRow('同步状态', this.syncStatusHeading(), AppSection.SyncStatus)
           Text('数据管理').fontSize(13).fontWeight(FontWeight.Medium).fontColor(NativeTone.accent).width('100%').padding({ left: 4, top: 10 })
           this.settingRow('最近删除', '恢复本机 7 天内删除的待办', AppSection.RecentlyDeleted)
           if (this.archiveSupport || this.archivedTasks.length) { this.settingRow('完成归档', '按月整理与恢复已完成待办', AppSection.Archive) }
@@ -4144,7 +4168,9 @@ struct Index {
         } else if (this.screen === AppSection.Account || !this.signedIn) {
           Scroll() { this.account() }.width('100%').layoutWeight(1).align(Alignment.Top)
         } else {
-          this.syncBar()
+          if (showMainSyncWarning(this.syncAuthRequired, this.failed, this.uploadError)) {
+            this.syncBar()
+          }
           if (this.page === '清单' && this.filter === '逾期' && !this.query.trim()) {
             Button('整理逾期待办', { type: ButtonType.Normal }).height(34)
               .fontColor(NativeTone.accent).backgroundColor(NativeTone.quiet).enabled(!this.busy)

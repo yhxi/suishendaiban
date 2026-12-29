@@ -52,6 +52,14 @@ export class CalendarReadView {
     return rows;
   }
 
+  // The main task list shows only today's system calendar events as a separate read-only section.
+  listToday(events: SharedCalendarEvent[], today: string, display: boolean,
+    page: string, filter: string, selectedList: string, query: string): SharedCalendarEvent[] {
+    if (!display || page !== '清单' || selectedList || query.trim() ||
+      (filter !== '全部' && filter !== '今天')) { return []; }
+    return this.day(events, today);
+  }
+
   next(events: SharedCalendarEvent[], now: number): SharedCalendarEvent | null {
     this.ensureSource(events);
     if (this.now !== now) {

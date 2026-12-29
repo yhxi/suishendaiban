@@ -40,6 +40,24 @@ assert.equal(view.day(rows,'2026-12-19').length,0);
 assert.deepEqual(view.day(rows,'2026-12-18').map(r=>r.id),['all','over']);
 assert.strictEqual(view.day(rows,today),view.day(rows,today));
 assert.notStrictEqual(view.day(rows,today),view.day([...rows],today));
+// Read-only home agenda: only current day's events, independent of task filters/counts.
+for (const filter of ['全部','今天']) {
+  assert.deepEqual(view.listToday(rows,today,true,'清单',filter,'','').map(r=>r.id),['over','next']);
+}
+assert.deepEqual(view.listToday(rows,'2026-12-18',true,'清单','今天','','').map(r=>r.id),['all','over']);
+for (const filter of ['逾期','重要','待完成','已完成','即将提醒','tag:工作']) {
+  assert.deepEqual(view.listToday(rows,today,true,'清单',filter,'',''),[]);
+}
+assert.deepEqual(view.listToday(rows,today,false,'清单','全部','',''),[]);
+assert.deepEqual(view.listToday(rows,today,true,'日历','全部','',''),[]);
+assert.deepEqual(view.listToday(rows,today,true,'清单','全部','work',''),[]);
+assert.deepEqual(view.listToday(rows,today,true,'清单','全部','','会议'),[]);
+assert.deepEqual(view.listToday([],today,true,'清单','今天','',''),[]);
+const replaced=[{...rows[2],title:'改名后的会议'}];
+view.invalidateEvents();
+assert.equal(view.listToday(replaced,today,true,'清单','全部','','')[0].title,'改名后的会议');
+assert.equal(view.listToday(replaced,'2026-12-17',true,'清单','全部','','').length,0);
+
 assert.strictEqual(view.monthWeeks(today),view.monthWeeks('2026-12-17'));
 assert.notStrictEqual(view.monthWeeks(today),view.monthWeeks('2027-01-01'));
 const range=calendarWindow(new Date(at(16)),7,45);

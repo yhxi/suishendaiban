@@ -28,6 +28,11 @@ export function syncNotice(loginRequired: boolean, failed: number, pending: numb
   return 'quiet';
 }
 
+// Routine sync progress belongs in settings; only actionable errors interrupt the main page.
+export function showMainSyncWarning(loginRequired: boolean, failed: number, error: string): boolean {
+  return loginRequired || failed > 0 || !!error;
+}
+
 export function syncFailureAdvice(status: number): string {
   switch (status) {
     case 404: return '云端找不到这条待办。先下拉刷新；如云端已删除，可把本机内容复制成新待办。';
