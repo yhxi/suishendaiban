@@ -41,6 +41,30 @@ Assert ([object]::ReferenceEquals($script:detailOwner,$win)) 'failure dialog own
 $script:syncState=@{pending=@()};$main.FindName('MainSyncStatus').Text='两端数据已同步';Update-SettingsSyncControls $win
 Assert ($win.FindName('SettingsSyncPending').Text -eq '0' -and $win.FindName('SettingsSyncFailed').Text -eq '0') 'live display update'
 Assert ($win.FindName('SettingsTabs').Items.Count -eq 6) 'new settings tab'
+# The settings window must have room for the general tab and stay scrollable
+# without painting a scrollbar, including when a high-DPI monitor constrains it.
+Assert ($win.Width -eq 640 -and $win.Height -eq 500) 'roomier settings window'
+[void]$win.Resources.MergedDictionaries.Add((Read-XamlFixture (Join-Path $p 'Theme.xaml')))
+$tabs=$win.FindName('SettingsTabs')
+foreach($tab in $tabs.Items){
+    $scroll=$tab.Content
+    Assert ($scroll -is [Windows.Controls.ScrollViewer]) 'settings tab keeps scroll viewer'
+    Assert ($scroll.VerticalScrollBarVisibility -eq 'Hidden' -and $scroll.HorizontalScrollBarVisibility -eq 'Disabled') 'hide scrollbars but retain vertical scrolling'
+}
+$general=$tabs.Items[0].Content
+$win.FindName('BossHotkey').Text='Ctrl+Alt+H'
+$win.FindName('BossHotkeyStatus').Text='A shortcut may be unavailable if another application already uses it.'
+$general.Measure([Windows.Size]::new(600,390))
+$general.Arrange([Windows.Rect]::new(0,0,600,390))
+$general.UpdateLayout()
+Assert ($general.ScrollableHeight -lt 1) 'general settings fit at normal size'
+$general.Measure([Windows.Size]::new(440,180))
+$general.Arrange([Windows.Rect]::new(0,0,440,180))
+$general.UpdateLayout()
+Assert ($general.ScrollableHeight -gt 0) 'small-screen content remains scrollable'
+$general.ScrollToEnd()
+$general.UpdateLayout()
+Assert ($general.VerticalOffset -gt 0) 'hidden scrollbar still allows vertical scrolling'
 $win.FindName('SettingsSyncHeading').Tag.Stop()
 $win.FindName('SettingsSyncHeading').Tag.Tag=$null
 $win.FindName('SettingsSyncHeading').Tag=$null
