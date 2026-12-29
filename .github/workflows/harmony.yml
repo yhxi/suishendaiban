@@ -85,6 +85,8 @@ jobs:
         with:
           name: harmony-package
           path: ci-output
+      - name: Test release safety offline
+        run: python3 -m unittest discover -s .github/scripts -p test_publish.py
       - name: Verify and publish release
         env:
           GH_TOKEN: ${{ github.token }}

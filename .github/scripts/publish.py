@@ -35,14 +35,23 @@ assert not any(r["ref"] == f"refs/tags/{tag}" for r in refs), "Tag already exist
 notes = os.environ.get("RELEASE_NOTES", "").strip() or f"{platform} {version}: GitHub Actions build and regression tests passed. Device/interactive verification is not implied."
 subprocess.run(["gh", "release", "create", tag, *[str(out/n) for n in names], "--repo", repo, "--target", sha,
                 "--title", tag, "--notes", notes, "--draft"], check=True)
+# Drafts need not be returned by the public release-by-tag endpoint.
+pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+matches = [r for page in pages for r in page if r["tag_name"] == tag]
+assert len(matches) == 1 and matches[0]["draft"] and matches[0]["target_commitish"] == sha, "Expected exact draft"
+release_id = int(matches[0]["id"])
 for _ in range(12):
-    assets = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))["assets"]
-    if {a["name"]: a.get("digest") for a in assets} == digests:
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases/{release_id}/assets?per_page=100"))
+    assets = [a for page in pages for a in page]
+    if ({a["name"]: a.get("digest") for a in assets} == digests
+            and all(a["state"] == "uploaded" and a["size"] == (out/a["name"]).stat().st_size for a in assets)):
         break
     time.sleep(5)
 else:
     raise SystemExit("Release asset SHA-256 verification failed; left draft unpublished.")
-subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--latest"], check=True)
-result = json.loads(gh("release", "view", tag, "--repo", repo, "--json", "isDraft,isPrerelease,url"))
-assert not result["isDraft"] and not result["isPrerelease"]
-print(result["url"])
+subprocess.run(["gh", "api", "-X", "PATCH", f"repos/{repo}/releases/{release_id}",
+                "-F", "draft=false", "-f", "make_latest=true", "--silent"], check=True)
+result = json.loads(gh("api", f"repos/{repo}/releases/{release_id}"))
+assert not result["draft"] and not result["prerelease"] and result["tag_name"] == tag
+assert {a["name"]: a.get("digest") for a in result["assets"]} == digests
+print(result["html_url"])
