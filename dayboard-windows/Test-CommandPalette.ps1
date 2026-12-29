@@ -81,4 +81,3 @@ Open-CommandPalette $navigation
 Assert-True ($script:mutation[0] -eq 'a' -and $script:undo[1] -eq 'date') 'Task command did not dispatch selected action'
 $navigation.Close()
 Write-Output 'Command palette tests passed.'
-
