@@ -2,18 +2,29 @@ import { common } from '@kit.AbilityKit';
 import { formBindingData, formProvider } from '@kit.FormKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 
+class SnapshotDay {
+  lines: string = '';
+  taskIds: string = '';
+}
+
+export interface WidgetTaskRow {
+  date: string;
+  title: string;
+  id: string;
+}
+
 class Snapshot {
   day: string = '';
   lines: string = '';
   taskIds: string = '';
   total: number = 0;
   pendingByDate: Record<string, number> = {};
+  rowsByDate: Record<string, SnapshotDay> = {};
 }
 
 export interface WidgetOptions {
   countOnly: boolean;
   showOverdue: boolean;
-  showEmptyMessage: boolean;
 }
 
 export class TodoWidget {
@@ -74,12 +85,11 @@ export class TodoWidget {
   static options(context: common.Context): WidgetOptions {
     const path = TodoWidget.dir(context) + '/options.json';
     try {
-      if (!fs.accessSync(path)) { return { countOnly: false, showOverdue: true, showEmptyMessage: false }; }
+      if (!fs.accessSync(path)) { return { countOnly: false, showOverdue: true }; }
       const saved = JSON.parse(fs.readTextSync(path)) as WidgetOptions;
-      return { countOnly: saved.countOnly !== false, showOverdue: saved.showOverdue !== false,
-        showEmptyMessage: saved.showEmptyMessage === true };
+      return { countOnly: saved.countOnly !== false, showOverdue: saved.showOverdue !== false };
     } catch (_) {
-      return { countOnly: true, showOverdue: true, showEmptyMessage: false };
+      return { countOnly: true, showOverdue: true };
     }
   }
 
@@ -122,17 +132,27 @@ export class TodoWidget {
   static binding(context: common.Context, rows: number = 3): formBindingData.FormBindingData {
     let snapshot = new Snapshot();
     try {
-      snapshot = JSON.parse(fs.readTextSync(TodoWidget.dir(context) + '/snapshot.json')) as Snapshot;
+      const saved = JSON.parse(fs.readTextSync(TodoWidget.dir(context) + '/snapshot.json')) as Snapshot;
+      if (saved && typeof saved.day === 'string') { snapshot = saved; }
     } catch (_) {}
     const options = TodoWidget.options(context);
-    const current = snapshot.day === new Date().toDateString();
-    const lines = current && typeof snapshot.lines === 'string' ? snapshot.lines : '';
-    const available = lines ? lines.split('\n') : [];
-    const total = current && Number.isInteger(snapshot.total) ? Math.max(available.length, snapshot.total) : available.length;
     const now = new Date();
+    const current = snapshot.day === now.toDateString();
     const today = now.getFullYear().toString() + '-' + (now.getMonth() + 1).toString().padStart(2, '0') +
       '-' + now.getDate().toString().padStart(2, '0');
     const counts = snapshot.pendingByDate ?? {};
+    // A durable snapshot covers all pending dates, even if the app was closed at midnight.
+    // Legacy snapshots know counts but may not have the new day's titles yet.
+    const hasCounts = !!snapshot.day && !!snapshot.pendingByDate && typeof snapshot.pendingByDate === 'object';
+    const known = (current && Number.isInteger(snapshot.total)) || hasCounts;
+    const savedLines = current ? snapshot.lines : snapshot.rowsByDate?.[today]?.lines;
+    const savedIds = current ? snapshot.taskIds : snapshot.rowsByDate?.[today]?.taskIds;
+    const lines = typeof savedLines === 'string' ? savedLines : '';
+    const available = lines ? lines.split('\n') : [];
+    const datedCount = counts[today];
+    const total = Math.max(available.length, current && Number.isInteger(snapshot.total) ? snapshot.total :
+      Number.isInteger(datedCount) && datedCount > 0 ? datedCount : 0);
+    const countOnly = options.countOnly || (total > 0 && available.length === 0);
     let overdue = 0;
     for (const day of Object.keys(counts)) {
       if (options.showOverdue && /^\d{4}-\d{2}-\d{2}$/.test(day) && day < today && Number.isInteger(counts[day]) && counts[day] > 0) {
@@ -140,14 +160,14 @@ export class TodoWidget {
       }
     }
     return formBindingData.createFormBindingData({
-      lines: options.countOnly ? '' : available.slice(0, rows).join('\n'),
-      taskIds: options.countOnly || !current || !snapshot.taskIds ? '' : snapshot.taskIds.split('\n').slice(0, rows).join('\n'),
-      extra: options.countOnly ? 0 : Math.max(0, total - rows),
+      lines: countOnly ? '' : available.slice(0, rows).join('\n'),
+      taskIds: countOnly || !savedIds ? '' : savedIds.split('\n').slice(0, rows).join('\n'),
+      extra: countOnly ? 0 : Math.max(0, total - rows),
       overdue: overdue,
       rows: rows,
       total: total,
-      countOnly: options.countOnly,
-      emptyLabel: options.showEmptyMessage && current ? '今天没有待办' : '打开应用查看'
+      countOnly: countOnly,
+      emptyLabel: known ? '今天没有待办' : '待办尚未加载'
     });
   }
   static register(context: common.Context, id: string, rows: number = 3): void {
@@ -175,15 +195,28 @@ export class TodoWidget {
     }, 800 * TodoWidget.retryCount);
   }
 
-  static async update(context: common.Context, titles: string[], pendingDates: string[] = [], ids: string[] = []): Promise<void> {
+  static async update(context: common.Context, titles: string[], pendingDates: string[] = [], ids: string[] = [],
+    futureRows: WidgetTaskRow[] = [], forceRefresh: boolean = false): Promise<void> {
     const snapshot = new Snapshot();
     snapshot.day = new Date().toDateString();
     snapshot.total = titles.length;
     snapshot.taskIds = titles.slice(0, 4).map((_title: string, index: number) => /^[a-zA-Z0-9_-]{1,100}$/.test(ids[index] ?? '') ? ids[index] : '').join('\n');
     for (const day of pendingDates) { snapshot.pendingByDate[day] = (snapshot.pendingByDate[day] ?? 0) + 1; }
     snapshot.lines = titles.slice(0, 4).map((title: string) => '• ' + title.replace(/\s+/g, ' ').slice(0, 25)).join('\n');
+    // Retain at most four rows per future due date in the existing private snapshot.
+    // No future titles are sent to the form until their local calendar date arrives.
+    for (const task of futureRows) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(task.date)) { continue; }
+      const day = snapshot.rowsByDate[task.date] ?? new SnapshotDay();
+      if (day.lines && day.lines.split('\n').length >= 4) { continue; }
+      const line = '• ' + task.title.replace(/\s+/g, ' ').slice(0, 25);
+      const id = /^[a-zA-Z0-9_-]{1,100}$/.test(task.id) ? task.id : '';
+      day.taskIds += (day.lines ? '\n' : '') + id;
+      day.lines += (day.lines ? '\n' : '') + line;
+      snapshot.rowsByDate[task.date] = day;
+    }
     const data = JSON.stringify(snapshot);
-    if (TodoWidget.last === data) { return; }
+    if (TodoWidget.last === data && !forceRefresh) { return; }
     clearTimeout(TodoWidget.retryTimer);
     TodoWidget.retryCount = 0;
     const generation = ++TodoWidget.generation;

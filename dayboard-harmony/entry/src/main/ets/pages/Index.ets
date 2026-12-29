@@ -7,7 +7,7 @@ import { AccountSession, Cloud, loadSession, saveSession, clearSession, LOGIN_RE
   SyncState, TaskFields, TodoList, RepeatRule, CloudHttpError } from '../sync/Cloud';
 import { SystemCalendar, CalendarSource, WHOLE_CALENDAR_REQUIRED } from '../sync/SystemCalendar';
 import { CalendarDelivery, BrowseDay, SharedCalendarEvent, calendarUploadConfirmed, eventTimeLabel } from '../sync/CalendarEvents';
-import { TodoWidget } from '../widget/TodoWidget';
+import { TodoWidget, WidgetTaskRow } from '../widget/TodoWidget';
 import { WidgetSettings } from './WidgetSettings';
 import { BulkMovePanel } from './BulkMovePanel';
 import { BackupBatch, BackupReceiptRow, DeletedTask, FailedTaskChange, PendingChange, TaskStore } from '../sync/TaskStore';
@@ -322,6 +322,7 @@ struct Index {
     this.tickFocus();
     this.ensureFocusTicker();
     this.today = dateKey(new Date());
+    if (this.ready) { this.updateWidget(true); }
     if (this.clock < 0) {
       this.clock = setInterval(() => {
         this.upcomingNow = Date.now();
@@ -476,14 +477,17 @@ struct Index {
     }).catch(() => {});
   }
 
-  private updateWidget(): void {
+  private updateWidget(forceRefresh: boolean = false): void {
     if (this.localChangePreviews.length || this.localChangePreview) { return; }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const today = dateKey(new Date());
-    const todayRows = this.tasks.filter((task: Todo) => !task.completedAt && task.dueDate === today).sort(compareTasks);
-    const dates = this.tasks.filter((task: Todo) => !task.completedAt && !!task.dueDate)
-      .map((task: Todo) => task.dueDate as string);
-    TodoWidget.update(context, todayRows.map((task: Todo) => task.title), dates, todayRows.map((task: Todo) => task.id));
+    const pending = this.tasks.filter((task: Todo) => !task.completedAt && !!task.dueDate);
+    const todayRows = pending.filter((task: Todo) => task.dueDate === today).sort(compareTasks);
+    const dates = pending.map((task: Todo) => task.dueDate as string);
+    const futureRows = pending.filter((task: Todo) => (task.dueDate as string) > today).sort(compareTasks)
+      .map((task: Todo): WidgetTaskRow => ({ date: task.dueDate as string, title: task.title, id: task.id }));
+    TodoWidget.update(context, todayRows.map((task: Todo) => task.title), dates, todayRows.map((task: Todo) => task.id),
+      futureRows, forceRefresh);
   }
 
   private async sync(cloud: Cloud, store: TaskStore): Promise<void> {

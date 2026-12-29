@@ -5,7 +5,7 @@ import { TodoWidget, WidgetOptions } from '../widget/TodoWidget';
 
 @Component
 export struct WidgetSettings {
-  @State private options: WidgetOptions = { countOnly: false, showOverdue: true, showEmptyMessage: false };
+  @State private options: WidgetOptions = { countOnly: false, showOverdue: true };
   @State private rows: number = 2;
   @State private emptyPreview: boolean = false;
   @State private saving: boolean = false;
@@ -21,8 +21,7 @@ export struct WidgetSettings {
     if (this.saving) { return; }
     const next: WidgetOptions = {
       countOnly: field === 'countOnly' ? value : this.options.countOnly,
-      showOverdue: field === 'showOverdue' ? value : this.options.showOverdue,
-      showEmptyMessage: field === 'showEmptyMessage' ? value : this.options.showEmptyMessage
+      showOverdue: field === 'showOverdue' ? value : this.options.showOverdue
     };
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.saving = true;
@@ -76,7 +75,7 @@ export struct WidgetSettings {
               lines: this.emptyPreview || this.options.countOnly ? '' : this.examples.slice(0, this.rows).join('\n'),
               extra: this.emptyPreview || this.options.countOnly ? 0 : 5 - this.rows,
               overdue: this.emptyPreview || !this.options.showOverdue ? 0 : 1,
-              emptyLabel: this.options.showEmptyMessage ? '今天没有待办' : '打开应用查看' })
+              emptyLabel: '今天没有待办' })
           }.width(this.rows === 2 ? 150 : '100%').constraintSize({ maxWidth: 320 })
             .height(this.rows === 4 ? 300 : 150).borderRadius(18).clip(true)
           Row() {
@@ -90,8 +89,6 @@ export struct WidgetSettings {
           this.option('仅显示数量', '在负一屏隐藏待办标题', 'countOnly', this.options.countOnly)
           Divider().color(NativeTone.border)
           this.option('显示逾期提示', '显示逾期待办数量和快捷入口', 'showOverdue', this.options.showOverdue)
-          Divider().color(NativeTone.border)
-          this.option('空卡片显示「今天没有待办」', '关闭后显示「打开应用查看」', 'showEmptyMessage', this.options.showEmptyMessage)
           if (this.refreshNeeded) {
             Text('设置已保存，部分卡片仍待更新。').fontSize(13).fontColor(NativeTone.danger).width('100%')
             Button('重试更新卡片', { type: ButtonType.Normal }).enabled(!this.saving)

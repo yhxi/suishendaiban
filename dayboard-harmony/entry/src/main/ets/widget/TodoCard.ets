@@ -11,7 +11,7 @@ export struct TodoCard {
   @Prop rows: number = 3;
   @Prop total: number = 0;
   @Prop countOnly: boolean = false;
-  @Prop emptyLabel: string = '打开应用查看';
+  @Prop emptyLabel: string = '待办尚未加载';
   onOpen: () => void = () => {};
   onTask: (id: string) => void = (_id: string) => {};
   onAdd: () => void = () => {};

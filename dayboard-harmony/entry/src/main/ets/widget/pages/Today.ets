@@ -21,7 +21,7 @@ struct Today {
   @LocalStorageProp('rows') private rows: number = 3;
   @LocalStorageProp('total') private total: number = 0;
   @LocalStorageProp('countOnly') private countOnly: boolean = false;
-  @LocalStorageProp('emptyLabel') private emptyLabel: string = '打开应用查看';
+  @LocalStorageProp('emptyLabel') private emptyLabel: string = '待办尚未加载';
 
   private launch(quick: boolean, overdue: boolean = false, taskId: string = ''): void {
     const action: LaunchAction = {
