@@ -28,7 +28,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Installer packaging failed' }
 $setup = Join-Path $project "dist\suishendaiban-windows-v$version-x64-setup.exe"
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Installer missing' }
 $setupInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($setup)
-if ($setupInfo.FileVersion -ne "$version.0") { throw 'Installer version mismatch' }
+$setupVersion = [Version]::new($setupInfo.FileMajorPart, $setupInfo.FileMinorPart, $setupInfo.FileBuildPart, $setupInfo.FilePrivatePart)
+if ($setupVersion -ne [Version]"$version.0") { throw "Installer numeric version mismatch: $setupVersion" }
 $out = Join-Path $root 'ci-output'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 Copy-Item -LiteralPath $portable[0].FullName -Destination (Join-Path $out "suishendaiban-windows-v$version-x64.exe")
