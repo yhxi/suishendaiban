@@ -1,0 +1,48 @@
+"""Only run from a trusted main-branch manual dispatch after a successful build."""
+import hashlib, json, os, pathlib, re, subprocess, sys, time
+
+def gh(*args):
+    return subprocess.check_output(["gh", *args], text=True).strip()
+
+platform = sys.argv[1]
+version = os.environ["RELEASE_VERSION"]
+sha, repo = os.environ["GITHUB_SHA"], os.environ["GITHUB_REPOSITORY"]
+assert platform in ("windows", "harmony")
+assert os.environ["GITHUB_REF"] == "refs/heads/main"
+assert os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+assert re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version)
+assert re.fullmatch(r"[0-9a-f]{40}", sha)
+tag = f"{platform}-v{version}"
+names = ([f"suishendaiban-windows-v{version}-x64.exe", f"suishendaiban-windows-v{version}-x64-setup.exe"]
+         if platform == "windows" else [f"suishendaiban-harmony-v{version}-unsigned.hap"])
+out = pathlib.Path("ci-output")
+assert sorted(p.name for p in out.iterdir()) == sorted(names), "Unexpected release files"
+digests = {n: "sha256:" + hashlib.sha256((out / n).read_bytes()).hexdigest() for n in names}
+assert all((out/n).stat().st_size > 0 for n in names)
+# Do not create a downgrade or overwrite any existing tag/release.
+pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+releases = [dict(tagName=r["tag_name"], isDraft=r["draft"], isPrerelease=r["prerelease"], assets=r["assets"]) for page in pages for r in page]
+for r in releases:
+    m = re.fullmatch(rf"(?:{platform}-)?v(\d+)\.(\d+)\.(\d+)", r["tagName"])
+    if r["tagName"] == tag:
+        raise SystemExit(f"Release {tag} already exists; no changes made.")
+    # Shared old tags can be for either platform, so compare platform-specific releases.
+    if m and (r["tagName"].startswith(platform+"-") or any(a["name"].startswith("suishendaiban-"+platform+"-") for a in r["assets"])) and not r["isPrerelease"] and not r["isDraft"]:
+        assert tuple(map(int, version.split("."))) > tuple(map(int, m.groups())), "Release version must increase"
+refs = json.loads(gh("api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
+assert not any(r["ref"] == f"refs/tags/{tag}" for r in refs), "Tag already exists"
+# Create a draft first; the updater cannot observe an incomplete upload.
+notes = os.environ.get("RELEASE_NOTES", "").strip() or f"{platform} {version}: GitHub Actions build and regression tests passed. Device/interactive verification is not implied."
+subprocess.run(["gh", "release", "create", tag, *[str(out/n) for n in names], "--repo", repo, "--target", sha,
+                "--title", tag, "--notes", notes, "--draft"], check=True)
+for _ in range(12):
+    assets = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))["assets"]
+    if {a["name"]: a.get("digest") for a in assets} == digests:
+        break
+    time.sleep(5)
+else:
+    raise SystemExit("Release asset SHA-256 verification failed; left draft unpublished.")
+subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--latest"], check=True)
+result = json.loads(gh("release", "view", tag, "--repo", repo, "--json", "isDraft,isPrerelease,url"))
+assert not result["isDraft"] and not result["isPrerelease"]
+print(result["url"])

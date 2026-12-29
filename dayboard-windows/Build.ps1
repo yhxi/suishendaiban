@@ -1,9 +1,11 @@
-﻿param([string]$OutputName, [switch]$ShowUiSmoke, [string]$ReleaseVersion)
+﻿param([string]$OutputName, [switch]$ShowUiSmoke, [string]$ReleaseVersion, [switch]$UseSourceVersion)
 
 if ($PSBoundParameters.ContainsKey('ReleaseVersion') -and
     ($OutputName -or $ReleaseVersion -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')) {
     throw 'Specify a stable MAJOR.MINOR.PATCH ReleaseVersion without OutputName.'
 }
+
+if ($UseSourceVersion -and ($OutputName -or $ReleaseVersion -or $ShowUiSmoke)) { throw 'UseSourceVersion is for exact noninteractive CI builds.' }
 
 $ErrorActionPreference = 'Stop'
 
@@ -23,7 +25,8 @@ try {
     try { $locked = $buildMutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw '另一个随身待办打包正在运行。' }
 
-    $previous = [Version]([IO.File]::ReadAllText($versionFile).Trim())
+    $sourceVersion = [Version]([IO.File]::ReadAllText($versionFile).Trim())
+    $previous = $sourceVersion
     foreach ($published in Get-ChildItem -LiteralPath $destination -Filter '随身待办-v*.exe') {
         if ($published.BaseName -match '^随身待办-v(\d+\.\d+\.\d+)$') {
             $publishedVersion = [Version]$Matches[1]
@@ -31,6 +34,10 @@ try {
         }
     }
     $version = [Version]::new($previous.Major, $previous.Minor, $previous.Build + 1)
+    if ($UseSourceVersion) {
+        if ($previous -ne $sourceVersion) { throw 'Existing build newer than source version' }
+        $version = $sourceVersion
+    }
     if ($ReleaseVersion) {
         $version = [Version]$ReleaseVersion
         if ($version -le $previous) {
@@ -159,7 +166,7 @@ using System.Reflection;
         if (-not $ShowUiSmoke) { Write-Verbose 'Background build: interactive UI smoke was not run.' }
         [IO.File]::Move($compiledPath, $outputPath)
     }
-    if ($release) {
+    if ($release -and -not $UseSourceVersion) {
         [IO.File]::WriteAllText($versionFile, "$version" + [Environment]::NewLine)
     }
     Get-Item -LiteralPath $outputPath

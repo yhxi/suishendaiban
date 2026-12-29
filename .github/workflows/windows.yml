@@ -1,0 +1,74 @@
+name: Windows build and release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish new GitHub Release after tests (source version must be bumped)"
+        type: boolean
+        default: false
+      notes:
+        description: "Release notes (optional)"
+        type: string
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install verified Inno Setup and Chinese translation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno installer SHA256 mismatch' }
+          $dir = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          $p = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/SP-','/NORESTART',"/DIR=$dir") -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno installer failed: $($p.ExitCode)" }
+          $lang = Join-Path $dir 'Languages\ChineseSimplified.isl'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_4/Files/Languages/Unofficial/ChineseSimplified.isl' -OutFile $lang
+          if ((git hash-object --no-filters $lang).Trim() -ne 'd6a11c4490de07dad443ade668289fc954dfa1ed') { throw 'Chinese translation fingerprint mismatch' }
+          "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Run Windows regression suites and package
+        id: build
+        shell: pwsh
+        run: |
+          ./.github/scripts/build-windows.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-package
+          path: ci-output/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-package
+          path: ci-output
+      - name: Verify and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: python3 .github/scripts/publish.py windows
